@@ -1572,8 +1572,10 @@ export const api = {
     );
   },
 
-  avatarUrl(version: number): string {
-    return `${BASE}/me/avatar?v=${version}`;
+  avatarUrl(userId: number, version: number): string {
+    // Include the user id so a shared browser cache cannot reuse another
+    // account's image when both accounts happen to have the same version.
+    return `${BASE}/me/avatar?u=${userId}&v=${version}`;
   },
 
   customCssUrl(version: number): string {

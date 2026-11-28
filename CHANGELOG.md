@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.9 - 2026-11-29
+
+### Fixed
+
+- Switching accounts no longer shows the previous account's avatar: the avatar URL now includes the user id, and login clears stale preferences before loading the new account.
+
 ## v0.2.8 - 2026-11-28
 
 ### Added

@@ -970,6 +970,10 @@
     user = auth.user;
     userRemote = auth.remote ?? null;
     csrf = auth.csrf_token;
+    // Never show the previous account's preferences (including avatar_version)
+    // while the new account's preferences are loading.
+    preferences = null;
+    avatarFailures = {};
     if (auth.user.must_change_password) {
       initialized = true;
       loading = false;
@@ -4450,7 +4454,7 @@
           onclick={() => (accountOpen = true)}
         >
           {#if preferences && preferences.avatar_version > 0}
-            <img src={api.avatarUrl(preferences.avatar_version)} alt="" />
+            <img src={api.avatarUrl(user.id, preferences.avatar_version)} alt="" />
           {:else}
             {user.username.slice(0, 1).toUpperCase()}
           {/if}
@@ -5839,7 +5843,7 @@
     <AccountDialog
       {user}
       avatarUrl={preferences && preferences.avatar_version > 0
-        ? api.avatarUrl(preferences.avatar_version)
+        ? api.avatarUrl(user.id, preferences.avatar_version)
         : ''}
       onSettings={() => {
         appView = 'settings';

@@ -103,7 +103,7 @@
     <div class="profile-row">
       <button type="button" class="avatar-button" onclick={() => avatarInput?.click()}>
         {#if preferences.avatar_version > 0}
-          <img src={api.avatarUrl(preferences.avatar_version)} alt={t($language, '头像')} />
+          <img src={api.avatarUrl(user.id, preferences.avatar_version)} alt={t($language, '头像')} />
         {:else}
           {user.username.slice(0, 1).toUpperCase()}
         {/if}
