@@ -660,6 +660,29 @@ impl Db {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub async fn federation_rename_mount_token(
+        &self,
+        mount_id: i64,
+        user_id: i64,
+        token_name: &str,
+    ) -> anyhow::Result<bool> {
+        let token_name = token_name.to_owned();
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE federation_mount_tokens SET token_name = ?1, updated_at = ?2 \
+                 WHERE token_key = (\
+                   SELECT mt.token_key FROM federation_mount_tokens mt \
+                   JOIN federation_mounts m ON m.id = mt.mount_id \
+                   WHERE mt.mount_id = ?3 AND m.user_id = ?4\
+                 ) AND mount_id IN (SELECT id FROM federation_mounts WHERE user_id = ?4)",
+                params![token_name, unix_now(), mount_id, user_id],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn federation_create_mount(
         &self,
         user_id: i64,

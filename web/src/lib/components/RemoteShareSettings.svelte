@@ -28,6 +28,10 @@
   let grantPath = $state('');
   let grantLabel = $state('');
   let grantMode = $state<'ro' | 'rw'>('ro');
+  let grantBrowseOpen = $state(false);
+  let grantBrowsePath = $state('');
+  let grantBrowseDirs = $state<string[]>([]);
+  let grantBrowseBusy = $state(false);
 
   let tokenOpen = $state(false);
   let tokenName = $state('');
@@ -102,6 +106,49 @@
 
   function grantModeOf(id: number): 'ro' | 'rw' {
     return grants.find((grant) => grant.id === id)?.mode ?? 'ro';
+  }
+
+  async function openGrantBrowser(): Promise<void> {
+    if (grantRoot === null) return;
+    grantBrowseOpen = true;
+    grantBrowsePath = grantPath.trim().replace(/^\/+|\/+$/g, '');
+    await loadGrantBrowser();
+  }
+
+  async function loadGrantBrowser(): Promise<void> {
+    if (grantRoot === null) return;
+    grantBrowseBusy = true;
+    error = '';
+    try {
+      const result = await api.list(grantRoot, grantBrowsePath, 'name', 'asc', false);
+      grantBrowseDirs = result.entries.filter((entry) => entry.is_dir).map((entry) => entry.name);
+    } catch (value) {
+      error = message(value);
+    } finally {
+      grantBrowseBusy = false;
+    }
+  }
+
+  function grantBrowseInto(name: string): void {
+    grantBrowsePath = grantBrowsePath ? `${grantBrowsePath}/${name}` : name;
+    void loadGrantBrowser();
+  }
+
+  function grantBrowseUp(): void {
+    const index = grantBrowsePath.lastIndexOf('/');
+    grantBrowsePath = index < 0 ? '' : grantBrowsePath.slice(0, index);
+    void loadGrantBrowser();
+  }
+
+  function chooseGrantBrowse(): void {
+    grantPath = grantBrowsePath;
+    grantBrowseOpen = false;
+  }
+
+  function toggleAddDir(id: number, checked: boolean): void {
+    addDirSelected = checked
+      ? [...addDirSelected, id]
+      : addDirSelected.filter((item) => item !== id);
   }
 
   async function createGrant(): Promise<void> {
@@ -422,8 +469,45 @@
           </select>
         </label>
         <label class="field"><span>{t($language, '路径')}</span>
-          <input bind:value={grantPath} placeholder="/" />
+          <div
+            class="path-input"
+            role="button"
+            tabindex="0"
+            onclick={() => void openGrantBrowser()}
+            onkeydown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') void openGrantBrowser();
+            }}
+          >
+            <input bind:value={grantPath} placeholder="/" readonly />
+            <span class="chevron">⌄</span>
+          </div>
         </label>
+        {#if grantBrowseOpen}
+          <div class="path-panel">
+            <div class="panel-head">
+              <code>/{grantBrowsePath}</code>
+              <button type="button" disabled={grantBrowseBusy || !grantBrowsePath} onclick={grantBrowseUp}>
+                {t($language, '上一级')}
+              </button>
+            </div>
+            <div class="panel-list">
+              {#each grantBrowseDirs as name (name)}
+                <button type="button" disabled={grantBrowseBusy} onclick={() => grantBrowseInto(name)}>
+                  {name}/
+                </button>
+              {/each}
+              {#if grantBrowseDirs.length === 0}
+                <span class="hint">{t($language, '没有子目录')}</span>
+              {/if}
+            </div>
+            <div class="panel-actions">
+              <button type="button" onclick={() => (grantBrowseOpen = false)}>{t($language, '取消')}</button>
+              <button type="button" class="primary" disabled={grantBrowseBusy} onclick={chooseGrantBrowse}>
+                {t($language, '选择此目录')}
+              </button>
+            </div>
+          </div>
+        {/if}
         <label class="field"><span>{t($language, '名称')}</span>
           <input bind:value={grantLabel} />
         </label>
@@ -475,11 +559,19 @@
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
         <header><h2>{t($language, '添加目录')}</h2><span class="hint">{addDirToken.name}</span></header>
         <div class="grant-picker">
-          {#each grants.filter((grant) => !addDirToken?.grant_ids.includes(grant.id)) as grant (grant.id)}
-            <label class="check-row">
-              <input type="checkbox" bind:group={addDirSelected} value={grant.id} />
-              <span>{grant.label}</span>
+          {#each grants as grant (grant.id)}
+            {@const authorized = addDirToken?.grant_ids.includes(grant.id) ?? false}
+            <label class="check-row" class:disabled={authorized}>
+              <input
+                type="checkbox"
+                disabled={authorized}
+                checked={authorized || addDirSelected.includes(grant.id)}
+                onchange={(event) => toggleAddDir(grant.id, event.currentTarget.checked)}
+              />
+              <span class="check-name">{grant.label}</span>
+              <span class="check-path">{displayPath(grant)}</span>
               <span class="mode">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+              {#if authorized}<span class="tag">{t($language, '已授权')}</span>{/if}
             </label>
           {/each}
         </div>
@@ -556,8 +648,9 @@
   .grant-row, .token-card { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
   .grant-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
   .meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
-  .meta strong { font-size: 13px; }
+  .meta strong { font-size: 14px; font-weight: 600; }
   .path, .count { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+  .path { display: block; }
   .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
   .token-card { padding: 10px 12px; display: grid; gap: 8px; }
   .token-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -574,10 +667,26 @@
   footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
   .field { display: grid; gap: 6px; }
+  .path-input { display: flex; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+  .path-input input { flex: 1; border: 0; background: transparent; cursor: pointer; }
+  .chevron { padding-right: 10px; color: var(--text-2); }
+  .path-panel { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .panel-head code { overflow-wrap: anywhere; }
+  .panel-head button, .panel-actions button { padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
+  .panel-list { display: grid; gap: 4px; max-height: 180px; overflow: auto; }
+  .panel-list button { padding: 6px 8px; border: 0; border-radius: 4px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
+  .panel-list button:hover { background: var(--hover); }
+  .panel-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .panel-actions .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
   .field > span { color: var(--text-2); font-size: .85rem; }
   input, select { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
   .grant-picker { display: grid; gap: 4px; max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
   .check-row { display: flex; align-items: center; gap: 8px; padding: 6px; font-size: 12px; }
+  .check-row.disabled { opacity: .55; }
+  .check-name { font-size: 13px; }
+  .check-path { color: var(--text-2); font-size: 11px; overflow-wrap: anywhere; }
+  .tag { margin-left: auto; color: var(--text-2); font-size: 11px; }
   .details { display: grid; gap: 2px; max-height: 320px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
   .detail-row { display: grid; grid-template-columns: 120px 70px minmax(0, 1fr) 120px 80px; gap: 8px; font-size: 11px; color: var(--text-2); padding: 4px 6px; }
   .token-value { padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow-wrap: anywhere; }

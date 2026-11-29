@@ -43,6 +43,8 @@
   let addressBusy = $state(false);
   let editingId = $state<number | null>(null);
   let editingAlias = $state('');
+  let editingGroupKey = $state<string | null>(null);
+  let editingGroupName = $state('');
   type AvailableGrant = { id: number; label: string; mode: 'ro' | 'rw'; mounted: boolean };
   let availableByGroup = $state<Record<string, AvailableGrant[]>>({});
   let attachBusy = $state(false);
@@ -200,6 +202,33 @@
     }
   }
 
+  function beginGroupRename(group: Group): void {
+    editingGroupKey = group.key;
+    editingGroupName = group.name;
+  }
+
+  async function finishGroupRename(group: Group): Promise<void> {
+    if (editingGroupKey !== group.key) return;
+    const name = editingGroupName.trim();
+    editingGroupKey = null;
+    if (!name || name === group.name) return;
+    const mount = group.mounts[0];
+    if (!mount) return;
+    try {
+      await api.remoteRenameMountToken(mount.id, name, csrf);
+      await load();
+    } catch (value) {
+      error = message(value);
+    }
+  }
+
+  function applyInvite(value: string): void {
+    const url = value.match(/https?:\/\/[^\s]+/);
+    const token = value.match(/fhfed_[A-Za-z0-9_-]+/);
+    if (url) wizardUrl = url[0].replace(/[),.;]+$/, '');
+    if (token) wizardToken = token[0];
+  }
+
   async function confirmRemove(): Promise<void> {
     const mount = removeTarget;
     removeTarget = null;
@@ -329,9 +358,24 @@
         {#if loading}<p class="hint">{t($language, '加载中…')}</p>{/if}
 
         {#each groups as group (group.key)}
+          {@const ping = latency[group.key]}
           <section class="group">
             <div class="group-head">
-              <strong>{group.name}</strong>
+              {#if editingGroupKey === group.key}
+                <input
+                  class="alias-input"
+                  bind:value={editingGroupName}
+                  onblur={() => void finishGroupRename(group)}
+                  onkeydown={(event) => {
+                    if (event.key === 'Enter') event.currentTarget.blur();
+                    if (event.key === 'Escape') editingGroupKey = null;
+                  }}
+                />
+              {:else}
+                <button type="button" class="group-name" onclick={() => beginGroupRename(group)}>
+                  {group.name}<Icon name="pencil" size={12} />
+                </button>
+              {/if}
               <span class="server">{group.baseUrl}</span>
               <button
                 type="button"
@@ -344,12 +388,16 @@
                 <span class="addr-count">+{group.addresses.length - 1}</span>
               {/if}
               {#if group.version}<span class="badge">v{group.version}</span>{/if}
+              {#if ping !== undefined}
+                <span
+                  class="latency"
+                  class:good={ping < 200}
+                  class:warn={ping >= 200 && ping < 800}
+                  class:bad={ping >= 800}
+                >{ping}ms</span>
+              {/if}
               <button type="button" class="link" onclick={() => void test(group)}>
-                {testingKey === group.key
-                  ? t($language, '测试中…')
-                  : latency[group.key]
-                    ? `${latency[group.key]}ms`
-                    : t($language, '测试链接')}
+                {testingKey === group.key ? t($language, '测试中…') : t($language, '测试链接')}
               </button>
             </div>
             {#each group.mounts as mount (mount.id)}
@@ -396,7 +444,7 @@
                   class="add-mount"
                   disabled={attachBusy}
                   onclick={() => void attach(group, grant.id)}
-                >{t($language, '添加挂载')}</button>
+                >{t($language, '挂载目录')}</button>
               </div>
             {/each}
           </section>
@@ -412,13 +460,13 @@
             onclick={() => {
               resetWizard();
               view = 'wizard';
-            }}>{t($language, '添加挂载')}</button
+            }}>+ {t($language, '添加实例')}</button
           >
         </footer>
       {:else}
         <header>
           <div>
-            <h2>{wizardStep === 1 ? t($language, '连接远程服务器') : t($language, '挂载远程目录')}</h2>
+            <h2>{wizardStep === 1 ? t($language, '添加 FileHub 实例') : t($language, '挂载远程目录')}</h2>
             {#if wizardStep === 1}
               <p>{t($language, '先校验地址，未保存的令牌不会发送。')}</p>
             {/if}
@@ -431,12 +479,20 @@
         {#if wizardStep === 1}
           <label class="field">
             <span>{t($language, '服务器地址')}</span>
-            <input bind:value={wizardUrl} placeholder="https://nas.example.com" />
+            <input
+              bind:value={wizardUrl}
+              placeholder="https://nas.example.com"
+              oninput={(event) => applyInvite(event.currentTarget.value)}
+            />
           </label>
           <label class="field">
             <span>{t($language, '令牌')}</span>
             <div class="token-row">
-              <input type={showToken ? 'text' : 'password'} bind:value={wizardToken} />
+              <input
+                type={showToken ? 'text' : 'password'}
+                bind:value={wizardToken}
+                oninput={(event) => applyInvite(event.currentTarget.value)}
+              />
               <button type="button" onclick={() => (showToken = !showToken)}>
                 {showToken ? t($language, '隐藏') : t($language, '显示')}
               </button>
@@ -563,7 +619,7 @@
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
   }
-  .group-head strong { font-size: 14px; }
+  .group-name { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; padding: 0; }
   .server { color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
   .plus {
     display: grid;
@@ -584,7 +640,12 @@
     color: var(--text-2);
     font-size: 11px;
   }
-  .link { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; font-size: 12px; }
+  .link { border: none; background: transparent; color: var(--text-2); cursor: pointer; font-size: 12px; }
+  .group-head .link { margin-left: auto; }
+  .latency { font-size: 12px; }
+  .latency.good { color: var(--success); }
+  .latency.warn { color: var(--warning); }
+  .latency.bad { color: var(--danger); }
   .mount-row {
     display: flex;
     align-items: center;

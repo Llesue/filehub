@@ -682,6 +682,17 @@ export const api = {
     }, csrf);
   },
 
+  remoteRenameMountToken(
+    id: number,
+    name: string,
+    csrf: string,
+  ): Promise<{ id: number; name: string }> {
+    return request(`/remote/mounts/${id}/token-name`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }, csrf);
+  },
+
   remoteMountGrants(id: number): Promise<{
     mount_id: number;
     base_url: string;

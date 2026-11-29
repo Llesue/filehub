@@ -1800,6 +1800,35 @@ pub struct RenameMountRequest {
     alias: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RenameTokenRequest {
+    name: String,
+}
+
+pub async fn rename_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(request): Json<RenameTokenRequest>,
+) -> Result<Json<Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
+    require_outbound(&state, &current.user)?;
+    let name = request.name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(AppError::bad_request("name must contain 1-64 characters"));
+    }
+    let changed = state
+        .db
+        .federation_rename_mount_token(id, current.user.id, name)
+        .await
+        .map_err(AppError::internal)?;
+    if !changed {
+        return Err(AppError::NotFound);
+    }
+    Ok(Json(json!({ "id": id, "name": name })))
+}
+
 pub async fn rename(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
