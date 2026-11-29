@@ -865,6 +865,56 @@ async fn federation_contract_round_trip() {
         .join("users/admin/shared/local-up.txt");
     assert_eq!(std::fs::read(&remote_copy).unwrap(), b"local body");
 
+    // A file larger than a single upload chunk exercises the concurrent chunk
+    // pipeline and the peer's bitmap merge. The byte pattern catches misplaced
+    // or overlapping writes.
+    let big_name = "large-upload.bin";
+    let big_len = 17 * 1024 * 1024 + 123;
+    let big: Vec<u8> = (0..big_len).map(|index| (index % 251) as u8).collect();
+    std::fs::write(
+        mount_instance
+            ._dir
+            .path()
+            .join("users/admin")
+            .join(big_name),
+        &big,
+    )
+    .unwrap();
+    let big_job = send_json(
+        &mount_instance.router,
+        Method::POST,
+        "/api/v1/fs/transfer-jobs",
+        Some(&mount_instance.cookie),
+        Some(&mount_instance.csrf),
+        json!({
+            "source_root": mount_instance.root_id,
+            "paths": [big_name],
+            "dest_root": remote_root,
+            "dest_path": "",
+            "move_items": false,
+        }),
+    )
+    .await;
+    assert_eq!(
+        big_job.status(),
+        StatusCode::OK,
+        "large upload submit failed"
+    );
+    let big_job = json_body(big_job).await;
+    wait_job(&mount_instance, big_job["job_id"].as_str().unwrap()).await;
+    assert_eq!(
+        std::fs::read(
+            peer_instance
+                ._dir
+                .path()
+                .join("users/admin/shared")
+                .join(big_name)
+        )
+        .unwrap(),
+        big,
+        "large multi-chunk upload differs"
+    );
+
     std::fs::write(
         mount_instance
             ._dir

@@ -17,6 +17,7 @@
 - Sidebar directory reordering uses a live placement animation and the normal pointer cursor. The selection summary no longer repeats directory counts and 0 B.
 - Copy, move and upload progress show the transfer speed; the cancel action sits below the progress bar.
 - Media, archives and other pre-compressed downloads skip gzip, and byte sizes scale automatically from KB through TB.
+- Copying to a remote directory uploads 8 MB chunks over three parallel requests, so large files are no longer capped by per-chunk round trips.
 
 ### Fixed
 

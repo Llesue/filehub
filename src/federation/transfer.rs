@@ -4,6 +4,7 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 use tokio_util::io::StreamReader;
 
 use crate::db::Root;
@@ -16,7 +17,12 @@ use crate::state::AppState;
 
 const MAX_ENTRIES: usize = 20_000;
 const MAX_DEPTH: usize = 64;
-const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+/// Remote copy uploads large files in 8 MB chunks and keeps several PUTs in
+/// flight, so per-request latency (auth, SQLite progress, file open/seek) does
+/// not cap throughput. The peer writes chunks by offset and tracks them in a
+/// bitmap, so completion order does not matter.
+const UPLOAD_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+const UPLOAD_CONCURRENCY: usize = 3;
 const COPY_BUFFER: usize = 256 * 1024;
 
 #[derive(Debug)]
@@ -191,6 +197,7 @@ struct RemoteWriter {
     chunk_size: usize,
     buffer: Vec<u8>,
     index: u32,
+    inflight: JoinSet<Result<(), AppError>>,
 }
 
 impl RemoteWriter {
@@ -198,31 +205,64 @@ impl RemoteWriter {
         self.buffer.extend_from_slice(data);
         while self.buffer.len() >= self.chunk_size {
             let chunk: Vec<u8> = self.buffer.drain(..self.chunk_size).collect();
-            self.client
-                .put_chunk(&self.upload_id, self.index, chunk)
-                .await
-                .map_err(|error| error.into_app())?;
-            self.index += 1;
+            self.spawn_chunk(chunk);
+            self.reap_to_limit().await?;
         }
         Ok(())
+    }
+
+    fn spawn_chunk(&mut self, chunk: Vec<u8>) {
+        let client = Arc::clone(&self.client);
+        let upload_id = self.upload_id.clone();
+        let index = self.index;
+        self.index += 1;
+        self.inflight.spawn(async move {
+            client
+                .put_chunk(&upload_id, index, chunk)
+                .await
+                .map_err(|error| error.into_app())
+        });
+    }
+
+    async fn reap_to_limit(&mut self) -> Result<(), AppError> {
+        while self.inflight.len() >= UPLOAD_CONCURRENCY {
+            self.reap_one().await?;
+        }
+        Ok(())
+    }
+
+    async fn reap_one(&mut self) -> Result<(), AppError> {
+        match self.inflight.join_next().await {
+            Some(Ok(Ok(()))) => Ok(()),
+            Some(Ok(Err(error))) => Err(error),
+            Some(Err(error)) => Err(AppError::internal(anyhow::anyhow!(
+                "upload task failed: {error}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     async fn finish(mut self) -> Result<(), AppError> {
         if !self.buffer.is_empty() {
             let chunk = std::mem::take(&mut self.buffer);
-            self.client
-                .put_chunk(&self.upload_id, self.index, chunk)
-                .await
-                .map_err(|error| error.into_app())?;
+            self.spawn_chunk(chunk);
         }
-        self.client
-            .complete_upload(&self.upload_id)
-            .await
-            .map_err(|error| error.into_app())?;
+        while !self.inflight.is_empty() {
+            if let Err(error) = self.reap_one().await {
+                self.abort().await;
+                return Err(error);
+            }
+        }
+        if let Err(error) = self.client.complete_upload(&self.upload_id).await {
+            self.abort().await;
+            return Err(error.into_app());
+        }
         Ok(())
     }
 
-    async fn abort(&self) {
+    async fn abort(&mut self) {
+        self.inflight.abort_all();
+        while self.inflight.join_next().await.is_some() {}
         let _ = self.client.cancel_upload(&self.upload_id).await;
     }
 }
@@ -275,7 +315,7 @@ impl Writer {
         }
     }
 
-    async fn abort(&self) {
+    async fn abort(&mut self) {
         match self {
             Self::Local(writer) => writer.abort().await,
             Self::Remote(writer) => writer.abort().await,
@@ -333,7 +373,7 @@ async fn copy_one(
                 parent,
                 filename,
                 size as i64,
-                CHUNK_SIZE as i64,
+                UPLOAD_CHUNK_SIZE as i64,
                 None,
                 None,
                 None,
@@ -348,13 +388,14 @@ async fn copy_one(
         let chunk_size = created
             .get("chunk_size")
             .and_then(Value::as_u64)
-            .unwrap_or(CHUNK_SIZE as u64) as usize;
+            .unwrap_or(UPLOAD_CHUNK_SIZE as u64) as usize;
         Writer::Remote(RemoteWriter {
             client,
             upload_id,
             chunk_size,
             buffer: Vec::with_capacity(chunk_size),
             index: 0,
+            inflight: JoinSet::new(),
         })
     } else {
         let resolved =

@@ -1861,7 +1861,7 @@ pub async fn upload_chunk(
 ) -> Result<Response, AppError> {
     let auth = authenticate(&state, &headers).await?;
     let _ = idempotency_key(&headers)?;
-    let mut upload = peer_upload(&state, &auth, &id).await?;
+    let upload = peer_upload(&state, &auth, &id).await?;
     let index = index as i64;
     let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
     if index < 0 || index >= chunks {
@@ -1890,32 +1890,9 @@ pub async fn upload_chunk(
     tokio::task::spawn_blocking(move || fsops::write_upload_chunk(&temp, offset, &data))
         .await
         .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
-    if let Some(value) = upload.chunk_bitmap.get_mut(byte_index) {
-        *value |= bit;
-    }
-    let received = (0..chunks)
-        .filter(|chunk| {
-            upload
-                .chunk_bitmap
-                .get((chunk / 8) as usize)
-                .is_some_and(|value| value & (1_u8 << (chunk % 8)) != 0)
-        })
-        .map(|chunk| {
-            if chunk == chunks - 1 {
-                upload.total_size - chunk * upload.chunk_size
-            } else {
-                upload.chunk_size
-            }
-        })
-        .sum::<i64>();
     state
         .db
-        .update_upload_progress(
-            &upload.id,
-            upload.user_id,
-            received,
-            upload.chunk_bitmap.clone(),
-        )
+        .mark_upload_chunk(&upload.id, upload.user_id, index)
         .await
         .map_err(AppError::internal)?;
     Ok(StatusCode::NO_CONTENT.into_response())

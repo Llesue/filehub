@@ -1609,6 +1609,65 @@ impl Db {
         .await
     }
 
+    /// Merge one received chunk into the bitmap and recompute the received
+    /// byte count in a single serialized write.
+    ///
+    /// Concurrent chunk PUTs would otherwise write back stale bitmap copies and
+    /// drop the bits set by other requests, which makes `complete_upload` fail
+    /// even though every chunk reached the peer.
+    pub async fn mark_upload_chunk(
+        &self,
+        id: &str,
+        user_id: i64,
+        chunk_index: i64,
+    ) -> anyhow::Result<()> {
+        let id = id.to_owned();
+        self.call_serialized(move |connection| {
+            let transaction = connection.transaction()?;
+            let (total_size, chunk_size, mut bitmap): (i64, i64, Vec<u8>) = transaction.query_row(
+                "SELECT total_size, chunk_size, chunk_bitmap FROM upload_sessions \
+                     WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            if chunk_size <= 0 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let chunks = (total_size + chunk_size - 1) / chunk_size;
+            if chunk_index < 0 || chunk_index >= chunks {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let byte_index = (chunk_index / 8) as usize;
+            let bit = 1_u8 << (chunk_index % 8);
+            let byte = bitmap
+                .get_mut(byte_index)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            *byte |= bit;
+            let received = (0..chunks)
+                .filter(|chunk| {
+                    bitmap
+                        .get((chunk / 8) as usize)
+                        .is_some_and(|value| value & (1_u8 << (chunk % 8)) != 0)
+                })
+                .map(|chunk| {
+                    if chunk == chunks - 1 {
+                        total_size - chunk * chunk_size
+                    } else {
+                        chunk_size
+                    }
+                })
+                .sum::<i64>();
+            transaction.execute(
+                "UPDATE upload_sessions SET received = ?1, chunk_bitmap = ?2, updated_at = ?3 \
+                 WHERE id = ?4 AND user_id = ?5",
+                params![received, bitmap, unix_now(), id, user_id],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn delete_upload(&self, id: &str, user_id: i64) -> anyhow::Result<()> {
         let id = id.to_owned();
         self.call(move |connection| {
