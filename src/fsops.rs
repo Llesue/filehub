@@ -1125,15 +1125,19 @@ pub fn copy_path_parallel(
                         break;
                     }
                     let (source_path, target_path, permissions) = &files[index];
+                    let mut report_bytes = |delta: u64| {
+                        bytes_done.fetch_add(delta, Ordering::Relaxed);
+                        let _ = sender.send(());
+                    };
                     match copy_file_worker(
                         source_path,
                         target_path,
                         permissions,
                         cancel,
                         &mut buffer,
+                        &mut report_bytes,
                     ) {
-                        Ok(copied) => {
-                            bytes_done.fetch_add(copied, Ordering::Relaxed);
+                        Ok(_) => {
                             files_done.fetch_add(1, Ordering::Relaxed);
                             let _ = sender.send(());
                         }
@@ -1189,12 +1193,14 @@ fn copy_file_worker(
     permissions: &std::fs::Permissions,
     cancel: &CancellationToken,
     buffer: &mut [u8],
+    report_bytes: &mut dyn FnMut(u64),
 ) -> Result<u64, AppError> {
     let mut input = std::fs::File::open(source).map_err(io_error)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     let mut output = options.open(target).map_err(io_error)?;
     let mut copied = 0_u64;
+    let mut reported = 0_u64;
     loop {
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
@@ -1205,6 +1211,16 @@ fn copy_file_worker(
         }
         output.write_all(&buffer[..read]).map_err(io_error)?;
         copied = copied.saturating_add(read as u64);
+        // Report large files while they are being copied. Sending one tick per
+        // megabyte would flood the job channel; 8 MiB keeps the UI moving
+        // without adding measurable overhead.
+        if copied.saturating_sub(reported) >= 8 * 1024 * 1024 {
+            report_bytes(copied - reported);
+            reported = copied;
+        }
+    }
+    if copied > reported {
+        report_bytes(copied - reported);
     }
     output.sync_all().map_err(io_error)?;
     std::fs::set_permissions(target, permissions.clone()).map_err(io_error)?;

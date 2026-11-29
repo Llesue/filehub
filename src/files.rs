@@ -949,7 +949,10 @@ pub(crate) async fn serve_file(
             )
             .header(header::CONTENT_LENGTH, length.to_string());
         builder
-            .body(Body::from_stream(ReaderStream::new(reader)))
+            .body(Body::from_stream(ReaderStream::with_capacity(
+                reader,
+                256 * 1024,
+            )))
             .map_err(|err| AppError::internal(anyhow::Error::from(err)))?
     } else if headers.get(header::RANGE).is_some() {
         return Ok((
@@ -963,7 +966,10 @@ pub(crate) async fn serve_file(
             .map_err(|err| AppError::internal(anyhow::Error::from(err)))?;
         builder = builder.header(header::CONTENT_LENGTH, effective_size.to_string());
         builder
-            .body(Body::from_stream(ReaderStream::new(file)))
+            .body(Body::from_stream(ReaderStream::with_capacity(
+                file,
+                256 * 1024,
+            )))
             .map_err(|err| AppError::internal(anyhow::Error::from(err)))?
     };
 
@@ -1148,7 +1154,10 @@ pub(crate) fn zip_response(
             ),
         )
         .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from_stream(ReaderStream::new(reader)))
+        .body(Body::from_stream(ReaderStream::with_capacity(
+            reader,
+            256 * 1024,
+        )))
         .map_err(|err| AppError::internal(anyhow::Error::from(err)))
 }
 

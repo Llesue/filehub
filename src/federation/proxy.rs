@@ -1124,6 +1124,9 @@ pub async fn zip_files(
             "attachment; filename*=UTF-8''filehub.zip",
         )
         .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from_stream(ReaderStream::new(reader)))
+        .body(Body::from_stream(ReaderStream::with_capacity(
+            reader,
+            256 * 1024,
+        )))
         .map_err(|error| AppError::internal(anyhow::anyhow!(error)))
 }
