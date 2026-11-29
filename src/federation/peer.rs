@@ -36,6 +36,7 @@ pub const CAPABILITIES: &[&str] = &[
     "delete",
     "uploads",
     "unzip",
+    "archive-zip",
     "audio-info",
 ];
 
@@ -551,6 +552,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/move", post(move_items))
         .route("/delete", post(delete))
         .route("/unzip", post(unzip))
+        .route("/archive-zip", post(archive_zip))
         .route("/audio-info", get(audio_info))
         .route("/thumb-warm", post(thumb_warm))
         .layer(axum::middleware::map_response(
@@ -1487,6 +1489,110 @@ pub async fn audio_info(
         "default_track": default_track,
         "has_supported_track": has_supported_track,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ArchiveZipRequest {
+    grant: i64,
+    #[serde(default)]
+    dir: String,
+    paths: Vec<String>,
+    name: String,
+}
+
+pub async fn archive_zip(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ArchiveZipRequest>,
+) -> Result<Json<Value>, AppError> {
+    let auth = authenticate(&state, &headers).await?;
+    if !state
+        .public_rate
+        .allow(&format!("federation:archive-zip:{}", auth.token.id), 5, 60)
+    {
+        return Err(AppError::TooManyRequests);
+    }
+    let grant = auth.grant(&state, request.grant).await?;
+    if grant.mode != "rw" {
+        return Err(AppError::Forbidden);
+    }
+    let user = state
+        .db
+        .find_user_by_id(auth.token.user_id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::Unauthorized)?;
+    let root = state
+        .db
+        .find_root(grant.root_id, user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::GrantRevoked)?;
+    let dir = request.dir.trim_matches(['/', '\\']).to_owned();
+    // Validate the destination relative to the grant, not the peer's whole
+    // user root: the grant may cover only a subtree.
+    let _ = resolve_grant(&state, grant, &dir, true).await?;
+    let grant_relative = std::path::Path::new(&grant.real_path)
+        .strip_prefix(&root.real_path)
+        .map_err(|_| AppError::GrantRevoked)?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let dir_relative = match (grant_relative.trim_matches('/'), dir.as_str()) {
+        ("", "") => String::new(),
+        ("", value) => value.to_owned(),
+        (base, "") => base.to_owned(),
+        (base, value) => format!("{base}/{value}"),
+    };
+    let requested_name = request.name.clone();
+    let value = crate::files::create_archive(
+        &state,
+        &user,
+        root.id,
+        dir_relative,
+        request.paths,
+        request.name,
+    )
+    .await?;
+    let job_id = value
+        .get("job_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::internal(anyhow::anyhow!("archive job was not created")))?
+        .to_owned();
+    let deadline = Instant::now() + Duration::from_secs(900);
+    loop {
+        if Instant::now() > deadline {
+            return Err(AppError::internal(anyhow::anyhow!(
+                "remote archive timed out"
+            )));
+        }
+        let Some(job) = state.jobs.get(&job_id).await.map_err(AppError::internal)? else {
+            return Err(AppError::internal(anyhow::anyhow!(
+                "archive job disappeared"
+            )));
+        };
+        match job.status.as_str() {
+            "completed" => {
+                let result = job.result.unwrap_or_else(|| json!({}));
+                let name = result
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&requested_name)
+                    .to_owned();
+                return Ok(Json(json!({
+                    "status": "completed",
+                    "name": name,
+                    "result": result,
+                })));
+            }
+            "failed" => {
+                return Err(AppError::internal(anyhow::anyhow!(
+                    job.error.unwrap_or_else(|| "archive failed".to_owned())
+                )));
+            }
+            "cancelled" => return Err(AppError::Cancelled),
+            _ => tokio::time::sleep(Duration::from_millis(300)).await,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

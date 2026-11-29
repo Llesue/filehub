@@ -519,7 +519,13 @@ pub(crate) async fn run(
             join(&dest_base, &entry.relative)
         };
         if let Err(error) = ensure_destination_dir(&state, user_id, &dest_root, &relative).await {
-            failed.push(json!({ "path": entry.relative, "message": error.to_string() }));
+            failed.push(json!({
+                "source": entry.relative,
+                "target": relative,
+                "status": "failed",
+                "error": error.to_string(),
+                "code": error.code(),
+            }));
         }
     }
 
@@ -549,7 +555,13 @@ pub(crate) async fn run(
             Ok(()) => done += 1,
             Err(AppError::Cancelled) => return Err(AppError::Cancelled),
             Err(error) => {
-                failed.push(json!({ "path": entry.relative, "message": error.to_string() }));
+                failed.push(json!({
+                    "source": entry.relative,
+                    "target": relative,
+                    "status": "failed",
+                    "error": error.to_string(),
+                    "code": error.code(),
+                }));
             }
         }
     }

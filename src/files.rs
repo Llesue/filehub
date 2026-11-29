@@ -1194,22 +1194,62 @@ pub async fn archive_zip(
     auth::require_csrf(&current, &headers)?;
     crate::capabilities::require_zip(&state, &current.user).await?;
     let root = load_root(&state, current.user.id, request.root).await?;
-    if request.paths.is_empty() || request.paths.len() > 1000 {
+    if root.is_remote() {
+        let value = crate::federation::proxy::archive_zip(
+            &state,
+            current.user.id,
+            &root,
+            request.dir.unwrap_or_default(),
+            request.paths,
+            request.name,
+        )
+        .await?;
+        return Ok(Json(value));
+    }
+    let value = create_archive(
+        &state,
+        &current.user,
+        root.id,
+        request.dir.unwrap_or_default(),
+        request.paths,
+        request.name,
+    )
+    .await?;
+    Ok(Json(value))
+}
+
+/// Create a ZIP archive in `dir` from entry names in `paths`.
+///
+/// The caller must already have the target root loaded and authorized. This is
+/// shared by the local HTTP handler and the federation peer endpoint so both
+/// use the same validation, quota checks and job pipeline.
+pub(crate) async fn create_archive(
+    state: &Arc<AppState>,
+    user: &crate::db::User,
+    root_id: i64,
+    dir: String,
+    paths: Vec<String>,
+    name: String,
+) -> Result<Value, AppError> {
+    if paths.is_empty() || paths.len() > 1000 {
         return Err(AppError::bad_request("select between 1 and 1000 paths"));
     }
-    let dir = request.dir.unwrap_or_default();
-    let resolved = authz::resolve(&state, current.user.id, root.id, &dir, true).await?;
+    let root = load_root(state, user.id, root_id).await?;
+    if root.is_remote() {
+        return Err(AppError::RemoteUnsupported);
+    }
+    let resolved = authz::resolve(state, user.id, root.id, &dir, true).await?;
     if !resolved.absolute.is_dir() {
         return Err(AppError::bad_request(
             "archive destination is not a directory",
         ));
     }
-    let mut name = request.name.trim().to_owned();
+    let mut name = name.trim().to_owned();
     if !name.to_ascii_lowercase().ends_with(".zip") {
         name.push_str(".zip");
     }
     let name = validate_filename(&name)?;
-    for path in &request.paths {
+    for path in &paths {
         if path.is_empty()
             || path == "."
             || path == ".."
@@ -1220,19 +1260,15 @@ pub async fn archive_zip(
             return Err(AppError::invalid_path("invalid archive entry"));
         }
     }
-    let joined: Vec<String> = request
-        .paths
-        .iter()
-        .map(|path| join_relative(&dir, path))
-        .collect();
-    let selected = authz::resolve_many(&state, current.user.id, root.id, joined, false).await?;
+    let joined: Vec<String> = paths.iter().map(|path| join_relative(&dir, path)).collect();
+    let selected = authz::resolve_many(state, user.id, root.id, joined, false).await?;
     if selected.iter().any(|item| item.relative.is_empty()) {
         return Err(AppError::invalid_path("cannot archive the root directory"));
     }
     let settings = state.settings();
     let max_bytes = settings.settings.downloads.zip_max_bytes;
     let max_files = settings.settings.downloads.zip_max_files;
-    let names = request.paths.clone();
+    let names = paths.clone();
     let entries = tokio::task::spawn_blocking(move || {
         let mut entries = Vec::new();
         let mut total = 0_u64;
@@ -1254,13 +1290,10 @@ pub async fn archive_zip(
     if entries.is_empty() {
         return Err(AppError::bad_request("nothing to archive"));
     }
-    if let Some(quota_bytes) = current.user.quota_bytes
-        && crate::platform::path_within(
-            &resolved.absolute,
-            std::path::Path::new(&current.user.home_dir),
-        )
+    if let Some(quota_bytes) = user.quota_bytes
+        && crate::platform::path_within(&resolved.absolute, std::path::Path::new(&user.home_dir))
     {
-        let used = usage::cached_or_scan(&state, &current.user).await?;
+        let used = usage::cached_or_scan(state, user).await?;
         let source_bytes: u64 = entries.iter().map(|entry| entry.size).sum();
         if used.saturating_add(source_bytes) > quota_bytes.max(0) as u64 {
             return Err(AppError::QuotaExceeded);
@@ -1268,11 +1301,11 @@ pub async fn archive_zip(
     }
 
     let outcome = submit_zip_job(
-        &state,
-        current.user.id,
+        state,
+        user.id,
         root.id,
         resolved.relative,
-        request.paths,
+        paths,
         name.clone(),
         entries.len(),
     )
@@ -1282,12 +1315,12 @@ pub async fn archive_zip(
     } else {
         "queued"
     };
-    Ok(Json(json!({
+    Ok(json!({
         "job_id": outcome.job.id,
         "status": status,
         "created": outcome.created,
         "name": name,
-    })))
+    }))
 }
 
 pub(crate) async fn submit_zip_job(

@@ -333,6 +333,29 @@ impl PeerClient {
         .await
     }
 
+    pub async fn archive_zip(
+        &self,
+        grant: i64,
+        dir: &str,
+        paths: &[String],
+        name: &str,
+    ) -> Result<Value, PeerError> {
+        self.json(
+            self.auth(
+                self.http
+                    .post(self.endpoint("/archive-zip"))
+                    .timeout(Duration::from_secs(900)),
+            )
+            .json(&serde_json::json!({
+                "grant": grant,
+                "dir": dir,
+                "paths": paths,
+                "name": name,
+            })),
+        )
+        .await
+    }
+
     pub async fn unzip(
         &self,
         grant: i64,

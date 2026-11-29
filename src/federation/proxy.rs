@@ -669,6 +669,40 @@ pub async fn audio_info(
     Ok(Json(value))
 }
 
+pub async fn archive_zip(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root: &Root,
+    dir: String,
+    paths: Vec<String>,
+    name: String,
+) -> Result<Value, AppError> {
+    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let value = match client
+        .archive_zip(mount.grant_id, &dir, &paths, &name)
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            mark_mount_error(state, &mount, &error).await;
+            return Err(error.into_app());
+        }
+    };
+    invalidate_root(state, root.id);
+    audit_remote(state, user_id, "archive-zip", Some(&dir), None).await;
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&name)
+        .to_owned();
+    Ok(json!({
+        "job_id": null,
+        "status": "completed",
+        "created": true,
+        "name": name,
+    }))
+}
+
 pub async fn unzip(
     state: &Arc<AppState>,
     user_id: i64,

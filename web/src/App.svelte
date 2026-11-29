@@ -3183,15 +3183,18 @@
         startProgress(t($language, '打包为ZIP'), paths.length, t($language, '正在打包…'));
         try {
           const job = await api.archiveZip(rootId, currentPath, paths, value, csrf);
-          const result = await waitForTransferJob(job.job_id);
-          const name =
-            result && typeof (result as { name?: unknown }).name === 'string'
-              ? String((result as { name?: unknown }).name)
-              : job.name;
+          let createdName = job.name;
+          if (job.status !== 'completed') {
+            const result = await waitForTransferJob(job.job_id ?? '');
+            createdName =
+              result && typeof (result as { name?: unknown }).name === 'string'
+                ? String((result as { name?: unknown }).name)
+                : job.name;
+          }
           await loadList(rootId, currentPath);
-          selected = name ? [name] : [];
+          selected = createdName ? [createdName] : [];
           finishProgress();
-          showNotice(t($language, '已创建 {name}', { name }), 'info', t($language, '打包完成'));
+          showNotice(t($language, '已创建 {name}', { name: createdName }), 'info', t($language, '打包完成'));
         } catch (error) {
           finishProgress();
           throw error;
@@ -3280,6 +3283,69 @@
     dragOverValid = true;
   }
 
+  function transferErrorText(code: string | undefined, fallback: string): string {
+    switch (code) {
+      case 'REMOTE_OFFLINE':
+        return t($language, '远程实例离线，无法完成传输');
+      case 'REMOTE_TOKEN_INVALID':
+        return t($language, '远程令牌已失效，请重新连接');
+      case 'REMOTE_GRANT_REVOKED':
+        return t($language, '远端授权已被撤销');
+      case 'REMOTE_ROOT_UNSUPPORTED':
+        return t($language, '对端不支持该操作');
+      case 'PERMISSION_DENIED':
+        return t($language, '目标目录没有写入权限');
+      case 'QUOTA_EXCEEDED':
+        return t($language, '配额不足，无法完成传输');
+      case 'TOO_LARGE':
+        return t($language, '文件超过大小限制');
+      case 'CONFLICT':
+        return t($language, '目标文件已存在');
+      case 'NOT_FOUND':
+        return t($language, '源文件或目标目录不存在');
+      default:
+        break;
+    }
+    const text = fallback.toLowerCase();
+    if (text.includes('remote server is unreachable')) {
+      return t($language, '远程实例离线，无法完成传输');
+    }
+    if (text.includes('remote token is no longer valid')) {
+      return t($language, '远程令牌已失效，请重新连接');
+    }
+    if (text.includes('remote grant has been revoked')) {
+      return t($language, '远端授权已被撤销');
+    }
+    if (text.includes('operation is not supported for remote directories')) {
+      return t($language, '对端不支持该操作');
+    }
+    if (text.includes('permission denied')) {
+      return t($language, '目标目录没有写入权限');
+    }
+    if (text.includes('quota exceeded')) {
+      return t($language, '配额不足，无法完成传输');
+    }
+    if (text.startsWith('too large')) {
+      return t($language, '文件超过大小限制');
+    }
+    if (text.startsWith('conflict')) {
+      return t($language, '目标文件已存在');
+    }
+    if (text.includes('not found')) {
+      return t($language, '源文件或目标目录不存在');
+    }
+    return fallback;
+  }
+
+  function describeTransferFailures(result: TransferJobResult): string[] {
+    return (result.items ?? [])
+      .filter((item) => item.status === 'failed')
+      .slice(0, 3)
+      .map((item) =>
+        `${item.source}：${transferErrorText(item.code, item.error ?? t($language, '操作失败'))}`,
+      );
+  }
+
   async function waitForTransferJob(jobId: string): Promise<TransferJobResult | null> {
     setProgressCancel(() => {
       void api.cancelJob(jobId, csrf).catch((error) => {
@@ -3305,10 +3371,15 @@
         if (job.status === 'completed') {
           const result = (job.result as TransferJobResult | null) ?? null;
           if (result?.failed) {
+            const details = describeTransferFailures(result);
             showNotice(
-              t($language, '有 {count} 项操作失败。', { count: result.failed }),
-              'warning',
-              t($language, '部分失败'),
+              details.length > 0
+                ? details.join('\n')
+                : t($language, '有 {count} 项操作失败。', { count: result.failed }),
+              (result.done ?? 0) === 0 ? 'error' : 'warning',
+              (result.done ?? 0) === 0
+                ? t($language, '传输失败')
+                : t($language, '部分失败'),
             );
           }
           return result;
@@ -3427,7 +3498,12 @@
         csrf,
       );
       const result = await waitForTransferJob(job.job_id);
-      updateProgress(100, t($language, '完成'), 100);
+      const failed = result?.failed ?? 0;
+      if (failed >= pending.entries.length) {
+        failProgress(t($language, '操作失败'));
+      } else {
+        updateProgress(100, t($language, '完成'), 100);
+      }
       const viewingSource = activeRootId === rootId && currentPath === sourcePath;
       const viewingDestination = activeRootId === destRoot && currentPath === destPath;
       const left = !viewingSource && !viewingDestination;
@@ -3456,10 +3532,21 @@
         clearDirSizeCache();
         await loadList(destRoot, currentPath);
       }
-      finishProgress();
+      if (failed < pending.entries.length) finishProgress();
     } catch (error) {
-      failProgress(error instanceof Error ? error.message : t($language, '操作失败'));
-      handleFilesError(error);
+      const reason =
+        error instanceof ApiError
+          ? transferErrorText(error.code, error.message)
+          : error instanceof Error
+            ? error.message
+            : t($language, '操作失败');
+      failProgress(reason);
+      showNotice(
+        reason,
+        'error',
+        pending.mode === 'copy' ? t($language, '复制失败') : t($language, '移动失败'),
+      );
+      if (error instanceof ApiError) handleFilesError(error);
     }
   }
 
@@ -5959,10 +6046,24 @@
         >
       {/if}
       {#if capabilities.zip &&
-      remoteCan('download') &&
-      (menuTargets.length > 1 || menuTargets.some((entry) => entry.is_dir))}
+      (menuTargets.length > 1 || menuTargets.some((entry) => entry.is_dir)) &&
+      (activeRoot?.kind !== 'remote' || (!currentReadOnly && activeRemoteCaps?.includes('archive-zip')))}
         <button type="button" role="menuitem" onclick={() => runContextAction('archive-zip')}
           >{t($language, '打包为ZIP')}</button
+        >
+      {:else if activeRoot?.kind === 'remote' &&
+      capabilities.zip &&
+      (menuTargets.length > 1 || menuTargets.some((entry) => entry.is_dir))}
+        <button
+          type="button"
+          role="menuitem"
+          disabled
+          title={currentReadOnly
+            ? t($language, '目标目录不可写')
+            : t($language, '对端版本不支持在远程目录创建 ZIP，请使用下载 ZIP')}
+          >{currentReadOnly
+            ? t($language, '打包为ZIP（只读）')
+            : t($language, '打包为ZIP（对端不支持）')}</button
         >
       {/if}
       {#if capabilities.unzip &&

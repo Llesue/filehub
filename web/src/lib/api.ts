@@ -312,7 +312,9 @@ export interface TransferJobResult {
     status: 'completed' | 'failed' | 'skipped';
     size?: number;
     error?: string;
+    code?: string;
   }>;
+  done?: number;
   failed: number;
   partial: boolean;
 }
@@ -1247,7 +1249,7 @@ export const api = {
     paths: string[],
     name: string,
     csrf: string,
-  ): Promise<{ job_id: string; status: string; created: boolean; name: string }> {
+  ): Promise<{ job_id: string | null; status: string; created: boolean; name: string }> {
     return request(
       '/archive/zip',
       { method: 'POST', body: JSON.stringify({ root, dir, paths, name }) },

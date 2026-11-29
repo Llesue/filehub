@@ -12,6 +12,7 @@
   import Icon from './Icon.svelte';
   import PencilHint from './PencilHint.svelte';
   import CollapseToggle from './CollapseToggle.svelte';
+  import DirectoryPicker from './DirectoryPicker.svelte';
 
   const collapseDuration =
     typeof window !== 'undefined' &&
@@ -37,10 +38,7 @@
   let grantPath = $state('');
   let grantLabel = $state('');
   let grantMode = $state<'ro' | 'rw'>('ro');
-  let grantBrowseOpen = $state(false);
-  let grantBrowsePath = $state('');
-  let grantBrowseDirs = $state<string[]>([]);
-  let grantBrowseBusy = $state(false);
+  let grantPickerOpen = $state(false);
 
   let tokenOpen = $state(false);
   let tokenName = $state('');
@@ -178,45 +176,6 @@
 
   function grantModeOf(id: number): 'ro' | 'rw' {
     return grants.find((grant) => grant.id === id)?.mode ?? 'ro';
-  }
-
-  async function openGrantBrowser(): Promise<void> {
-    if (grantRoot === null) return;
-    grantBrowseOpen = true;
-    grantBrowsePath = grantPath.trim().replace(/^\/+|\/+$/g, '');
-    await loadGrantBrowser();
-  }
-
-  async function loadGrantBrowser(): Promise<void> {
-    if (grantRoot === null) return;
-    grantBrowseBusy = true;
-    error = '';
-    try {
-      const result = await api.list(grantRoot, grantBrowsePath, 'name', 'asc', false);
-      grantBrowseDirs = result.entries
-        .filter((entry) => entry.is_dir && !entry.is_symlink)
-        .map((entry) => entry.name);
-    } catch (value) {
-      error = message(value);
-    } finally {
-      grantBrowseBusy = false;
-    }
-  }
-
-  function grantBrowseInto(name: string): void {
-    grantBrowsePath = grantBrowsePath ? `${grantBrowsePath}/${name}` : name;
-    void loadGrantBrowser();
-  }
-
-  function grantBrowseUp(): void {
-    const index = grantBrowsePath.lastIndexOf('/');
-    grantBrowsePath = index < 0 ? '' : grantBrowsePath.slice(0, index);
-    void loadGrantBrowser();
-  }
-
-  function chooseGrantBrowse(): void {
-    grantPath = grantBrowsePath;
-    grantBrowseOpen = false;
   }
 
   function toggleAddDir(id: number, checked: boolean): void {
@@ -451,7 +410,7 @@
 
       <div class="section-head ui-section-header">
         <h3>{t($language, '授权目录')}</h3>
-        <button type="button" class="add-button" onclick={() => (grantOpen = true)}>
+        <button type="button" class="add-button" onclick={() => { grantOpen = true; grantPickerOpen = false; }}>
           + {t($language, '添加授权目录')}
         </button>
       </div>
@@ -607,7 +566,7 @@
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
         <header><h2>{t($language, '添加授权目录')}</h2></header>
         <label class="field"><span>{t($language, '根目录')}</span>
-          <select bind:value={grantRoot}>
+          <select bind:value={grantRoot} onchange={() => { grantPath = ''; }}>
             {#each roots as root (root.id)}<option value={root.id}>{root.alias}</option>{/each}
           </select>
         </label>
@@ -616,15 +575,31 @@
             class="path-input"
             role="button"
             tabindex="0"
-            onclick={() => void openGrantBrowser()}
+            onclick={() => (grantPickerOpen = !grantPickerOpen)}
             onkeydown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') void openGrantBrowser();
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                grantPickerOpen = !grantPickerOpen;
+              }
             }}
           >
             <input bind:value={grantPath} placeholder="/" readonly />
-            <span class="chevron">⌄</span>
+            <span class="chevron"><Icon name="chevron-down" size={16} /></span>
           </div>
         </label>
+        {#if grantPickerOpen && grantRoot !== null}
+          <div class="inline-picker">
+            <DirectoryPicker
+              {roots}
+              rootId={grantRoot}
+              path={grantPath}
+              showRoot={false}
+              excludeSymlinks
+              onRootChange={() => {}}
+              onPathChange={(value) => (grantPath = value)}
+            />
+          </div>
+        {/if}
         <label class="field"><span>{t($language, '名称')}</span>
           <input bind:value={grantLabel} />
         </label>
@@ -635,7 +610,7 @@
           </select>
         </label>
         <footer>
-          <button type="button" onclick={() => (grantOpen = false)}>{t($language, '取消')}</button>
+          <button type="button" onclick={() => { grantOpen = false; grantPickerOpen = false; }}>{t($language, '取消')}</button>
           <button type="button" class="primary" disabled={busy || !grantLabel.trim()} onclick={() => void createGrant()}>
             {t($language, '添加')}
           </button>
@@ -745,45 +720,6 @@
     </div>
   {/if}
 
-  {#if grantBrowseOpen}
-    <div
-      class="backdrop picker"
-      role="presentation"
-      onpointerdown={backdropDown}
-      onclick={(event) => backdropClick(event, () => (grantBrowseOpen = false))}
-    >
-      <div class="dialog picker-dialog" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
-        <div class="picker-path">
-          <code>/{grantBrowsePath}</code>
-          <Icon name="chevrons-down" size={18} />
-        </div>
-        <div class="picker-list">
-          {#if grantBrowsePath}
-            <button type="button" class="picker-row" onclick={grantBrowseUp}>
-              <Icon name="folder" size={20} />
-              <span>.. {t($language, '上一级')} ..</span>
-            </button>
-          {/if}
-          {#each grantBrowseDirs as name (name)}
-            <button type="button" class="picker-row" onclick={() => grantBrowseInto(name)}>
-              <Icon name="folder" size={20} />
-              <span>{name}</span>
-            </button>
-          {/each}
-          {#if grantBrowseDirs.length === 0}
-            <p class="hint picker-empty">{t($language, '没有子目录')}</p>
-          {/if}
-        </div>
-        <footer>
-          <button type="button" class="secondary" onclick={() => (grantBrowseOpen = false)}>{t($language, '取消')}</button>
-          <button type="button" class="primary" disabled={grantBrowseBusy} onclick={chooseGrantBrowse}>
-            {t($language, '选择此目录')}
-          </button>
-        </footer>
-      </div>
-    </div>
-  {/if}
-
   {#if newToken}
     <div class="backdrop nested" role="presentation">
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true">
@@ -850,19 +786,9 @@
   footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
   .field { display: grid; gap: 6px; }
-  .path-input { display: flex; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
-  .path-input input { flex: 1; border: 0; background: transparent; cursor: pointer; }
-  .chevron { padding-right: 10px; color: var(--text-2); }
-  .backdrop.picker { z-index: var(--z-picker); }
-  .picker-dialog { width: min(var(--modal-md), 100%); gap: 0; padding: 0; overflow: hidden; }
-  .picker-path { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
-  .picker-path code { font-size: var(--fs-14); color: var(--text); }
-  .picker-list { display: grid; max-height: 360px; overflow: auto; padding: 8px 0; background: var(--surface-2); }
-  .picker-row { display: flex; align-items: center; gap: 10px; padding: 9px 20px; border: 0; background: transparent; color: var(--text); font-size: var(--fs-14); text-align: left; cursor: pointer; }
-  .picker-row:hover { background: var(--hover); }
-  .picker-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .picker-dialog footer { padding: 14px 20px; background: var(--surface); }
-  .picker-empty { padding: 16px 20px; }
+  .path-input { display: flex; height: 36px; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
+  .path-input input { height: 100%; flex: 1; padding: 0 10px; border: 0; background: transparent; cursor: pointer; }
+  .chevron { display: inline-flex; align-items: center; padding-right: 10px; color: var(--text-2); }
   .field > span { color: var(--text-2); font-size: var(--fs-14); }
   input, select { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
   .grant-picker { display: grid; gap: 4px; max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
@@ -920,8 +846,6 @@
     .detail-time { grid-area: time; }
     .detail-ip { grid-area: ip; }
     .details { max-height: none; border: 0; padding: 0; }
-    .picker-dialog { width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; }
-    .picker-list { max-height: none; flex: 1; }
     .check-row { align-items: flex-start; flex-wrap: wrap; }
     .check-path { width: 100%; }
     footer { flex-wrap: wrap; }
