@@ -464,6 +464,7 @@
                 <button
                   type="button"
                   class="badge mode-toggle"
+                  class:rw={mount.mode === 'rw'}
                   title={t($language, '切换读写/只读')}
                   onclick={() => void toggleMode(mount)}
                 >{mount.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</button>
@@ -475,7 +476,7 @@
             {#each (availableByGroup[group.key] ?? []).filter((grant) => !grant.mounted) as grant (grant.id)}
               <div class="mount-row unmounted">
                 <span class="alias-text">{grant.label}</span>
-                <span class="badge" class:rw={grant.mode === 'rw'}>
+                <span class="badge mode-label" class:rw={grant.mode === 'rw'}>
                   {grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
                 </span>
                 <button
@@ -707,10 +708,11 @@
   .badge.rw { color: var(--success); }
   .badge.online-badge { color: var(--success); }
   .badge.offline-badge { color: var(--danger); }
+  .mode-toggle, .mode-label { margin-left: auto; }
   .mode-toggle { border: 0; cursor: pointer; }
-  .cache { color: var(--text-2); font-size: 12px; }
-  .danger { margin-left: auto; border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
-  .add-mount { margin-left: auto; border: none; background: transparent; color: var(--success); cursor: pointer; font-size: 12px; }
+  .cache { margin-left: 18px; color: var(--text-2); font-size: 12px; }
+  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
+  .add-mount { border: none; background: transparent; color: var(--success); cursor: pointer; font-size: 12px; }
   footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 6px; }
   .loading { margin-right: auto; color: var(--text-2); font-size: 12px; }
   footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
@@ -749,8 +751,9 @@
     .group-head .link { margin-left: auto; }
     .mount-row { padding: 8px 10px; gap: 6px; }
     .alias, .alias-text { max-width: 100%; }
-    .cache { width: 100%; order: 5; }
-    .danger, .add-mount { margin-left: auto; }
+    .cache { width: 100%; margin-left: 0; order: 2; }
+    .mode-toggle, .mode-label { order: 3; }
+    .danger, .add-mount { order: 4; }
     footer { flex-wrap: wrap; }
     footer button { flex: 1; min-width: 120px; }
     .loading { width: 100%; }
