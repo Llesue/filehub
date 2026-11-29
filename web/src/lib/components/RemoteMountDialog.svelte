@@ -25,11 +25,13 @@
     csrf,
     onClose,
     onMounted,
+    onAliasChanged,
   }: {
     open: boolean;
     csrf: string;
     onClose: () => void;
     onMounted: (rootId: number | null) => void;
+    onAliasChanged?: (rootId: number, alias: string) => void;
   } = $props();
 
   type Group = {
@@ -285,6 +287,7 @@
     try {
       await api.remoteRenameMount(mount.id, alias, csrf);
       mounts = mounts.map((item) => (item.id === mount.id ? { ...item, alias } : item));
+      onAliasChanged?.(mount.root_id, alias);
     } catch (value) {
       error = message(value);
     }

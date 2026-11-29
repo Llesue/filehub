@@ -6219,6 +6219,9 @@
           void loadList(rootId, '');
         }
       }}
+      onAliasChanged={(rootId, alias) => {
+        roots = roots.map((root) => (root.id === rootId ? { ...root, alias } : root));
+      }}
     />
 
   {#if preview && activeRootId !== null}

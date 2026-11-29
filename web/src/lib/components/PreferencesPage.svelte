@@ -351,6 +351,12 @@
     color: var(--accent-text);
     font-size: var(--fs-13);
   }
+  .hint {
+    margin: 0;
+    color: var(--text-2);
+    font-size: var(--fs-13);
+  }
+
   .hidden-input {
     display: none;
   }
