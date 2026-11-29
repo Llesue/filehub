@@ -23,6 +23,7 @@
   import PropertiesDialog from './lib/components/PropertiesDialog.svelte';
   import PreferencesPage from './lib/components/PreferencesPage.svelte';
   import RemoteMountDialog from './lib/components/RemoteMountDialog.svelte';
+  import { remoteLatency } from './lib/remoteLatency.svelte';
   import ShareDialog from './lib/components/ShareDialog.svelte';
   import TerminalPanel from './lib/components/TerminalPanel.svelte';
   import CodeEditor from './lib/components/CodeEditor.svelte';
@@ -551,20 +552,40 @@
     void loadList(root.id, '');
   }
 
+  function mountKey(mount: RemoteMount): string {
+    return mount.token_key ?? `${mount.base_url}:${mount.token_prefix ?? ''}`;
+  }
+
+  function mountVersion(mount: RemoteMount): string {
+    if (mount.peer_version) return mount.peer_version;
+    const key = mountKey(mount);
+    for (const candidate of Object.values(remoteMounts)) {
+      if (mountKey(candidate) === key && candidate.peer_version) {
+        return candidate.peer_version;
+      }
+    }
+    return '';
+  }
+
   function remoteTitle(rootId: number, fallback: string): string {
     const mount = remoteMounts[rootId];
     if (!mount) return fallback;
-    const mode = mount.mode === 'rw' ? t($language, '读写') : t($language, '只读');
-    const state = remoteStateLabel(mount.state);
-    const lastSeen = mount.last_ok_at
-      ? formatRelativeDate(mount.last_ok_at)
-      : t($language, '从未连接');
-    const addresses = mount.addresses?.length
-      ? mount.addresses
-          .map((address) => `${address.active ? '✓ ' : ''}${address.url}`)
-          .join('\n')
-      : mount.base_url;
-    return `${mount.alias} · ${addresses} · ${mount.grant_label} · ${mode} · ${state} · ${t($language, '上次在线')} ${lastSeen}`;
+    const parts = [mount.alias, mount.base_url];
+    const version = mountVersion(mount);
+    if (version) parts.push(`v${version.replace(/^v/, '')}`);
+    parts.push(mount.mode === 'rw' ? t($language, '读写') : t($language, '只读'));
+    if (mount.state === 'online') {
+      const ping = remoteLatency.get(mountKey(mount));
+      parts.push(ping && ping > 0 ? `${ping}ms` : t($language, '在线'));
+    } else {
+      parts.push(t($language, '离线'));
+      parts.push(
+        mount.last_ok_at
+          ? `${t($language, '上次在线')} ${formatRelativeDate(mount.last_ok_at)}`
+          : t($language, '从未连接'),
+      );
+    }
+    return parts.join(' · ');
   }
 
   function remoteStateLabel(state: RemoteMount['state']): string {

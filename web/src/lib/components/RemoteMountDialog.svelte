@@ -8,6 +8,7 @@
     type RemoteMount,
   } from '../api';
   import { language, t } from '../i18n';
+  import { remoteLatency } from '../remoteLatency.svelte';
   import { relativeTimeParts } from '../time';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
@@ -48,7 +49,6 @@
   let mounts = $state<RemoteMount[]>([]);
   let loading = $state(false);
   let error = $state('');
-  let latency = $state<Record<string, number>>({});
   let testingKey = $state<string | null>(null);
   let removeTarget = $state<RemoteMount | null>(null);
   let addressGroup = $state<Group | null>(null);
@@ -149,7 +149,7 @@
     if (version) parts.push(`v${version.replace(/^v/, '')}`);
     parts.push(mount.mode === 'rw' ? t($language, '读写') : t($language, '只读'));
     if (mount.state === 'online') {
-      const ping = latency[group.key];
+      const ping = remoteLatency.get(group.key);
       parts.push(ping && ping > 0 ? `${ping}ms` : t($language, '在线'));
     } else {
       parts.push(t($language, '离线'));
@@ -207,13 +207,11 @@
     error = '';
     try {
       const result = await api.remoteTestMount(mount.id, csrf);
-      const nextLatency = { ...latency };
       if (result.ok && result.latency_ms > 0) {
-        nextLatency[group.key] = result.latency_ms;
+        remoteLatency.set(group.key, result.latency_ms);
       } else {
-        delete nextLatency[group.key];
+        remoteLatency.delete(group.key);
       }
-      latency = nextLatency;
       const ids = new Set(group.mounts.map((item) => item.id));
       const version = result.server_version?.trim();
       mounts = mounts.map((item) => {
@@ -235,9 +233,7 @@
       }
     } catch (value) {
       error = message(value);
-      const nextLatency = { ...latency };
-      delete nextLatency[group.key];
-      latency = nextLatency;
+      remoteLatency.delete(group.key);
     } finally {
       testingKey = null;
     }
@@ -496,7 +492,7 @@
         {#if error}<p class="error">{error}</p>{/if}
 
         {#each groups as group (group.key)}
-          {@const ping = latency[group.key]}
+          {@const ping = remoteLatency.get(group.key)}
           <section class="group ui-card">
             <div class="group-head">
               {#if editingGroupKey === group.key}
