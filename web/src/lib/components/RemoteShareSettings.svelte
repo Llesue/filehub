@@ -787,6 +787,9 @@
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
   .field { display: grid; gap: 6px; }
   .path-input { display: flex; height: 36px; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
+  .path-input:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .path-input:focus-visible { outline: none; }
+  .path-input input:focus-visible { outline: none; }
   .path-input input { height: 100%; flex: 1; padding: 0 10px; border: 0; background: transparent; cursor: pointer; }
   .chevron { display: inline-flex; align-items: center; padding-right: 10px; color: var(--text-2); }
   .field > span { color: var(--text-2); font-size: var(--fs-14); }

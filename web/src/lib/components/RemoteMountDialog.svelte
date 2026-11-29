@@ -501,7 +501,7 @@
             <div class="group-head">
               {#if editingGroupKey === group.key}
                 <input
-                  class="alias-input"
+                  class="alias-input group-name-input"
                   bind:value={editingGroupName}
                   use:focusInput
                   onblur={() => void finishGroupRename(group)}
@@ -826,6 +826,7 @@
   .alias-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .alias-text { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-13); font-weight: var(--fw-regular); }
   .alias-input { min-width: 0; width: 100%; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font-size: var(--fs-12); }
+  .group-name-input { width: min(240px, 100%); flex: 0 1 240px; font-size: var(--fs-15); font-weight: var(--fw-semibold); }
   .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: var(--fs-11); white-space: nowrap; }
   .badge.online-badge { color: var(--success); }
   .badge.offline-badge { color: var(--danger); }
@@ -868,6 +869,7 @@
     .dialog.small { width: 100%; height: auto; max-height: 100dvh; border-radius: 0; }
     header h2 { font-size: var(--fs-18); }
     .group-name { font-size: var(--fs-15); }
+    .group-name-input { width: 100%; flex: 1 1 100%; }
     .group-head { margin: 0 8px; gap: 6px; }
     .server { width: 100%; order: 3; font-size: var(--fs-12); }
     .group-head .link { margin-left: auto; }
