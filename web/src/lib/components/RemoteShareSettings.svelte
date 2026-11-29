@@ -482,32 +482,6 @@
             <span class="chevron">⌄</span>
           </div>
         </label>
-        {#if grantBrowseOpen}
-          <div class="path-panel">
-            <div class="panel-head">
-              <code>/{grantBrowsePath}</code>
-              <button type="button" disabled={grantBrowseBusy || !grantBrowsePath} onclick={grantBrowseUp}>
-                {t($language, '上一级')}
-              </button>
-            </div>
-            <div class="panel-list">
-              {#each grantBrowseDirs as name (name)}
-                <button type="button" disabled={grantBrowseBusy} onclick={() => grantBrowseInto(name)}>
-                  {name}/
-                </button>
-              {/each}
-              {#if grantBrowseDirs.length === 0}
-                <span class="hint">{t($language, '没有子目录')}</span>
-              {/if}
-            </div>
-            <div class="panel-actions">
-              <button type="button" onclick={() => (grantBrowseOpen = false)}>{t($language, '取消')}</button>
-              <button type="button" class="primary" disabled={grantBrowseBusy} onclick={chooseGrantBrowse}>
-                {t($language, '选择此目录')}
-              </button>
-            </div>
-          </div>
-        {/if}
         <label class="field"><span>{t($language, '名称')}</span>
           <input bind:value={grantLabel} />
         </label>
@@ -611,6 +585,38 @@
     </div>
   {/if}
 
+  {#if grantBrowseOpen}
+    <div class="backdrop picker" role="presentation" onclick={() => (grantBrowseOpen = false)}>
+      <div class="dialog picker-dialog" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+        <div class="picker-path">
+          <code>/{grantBrowsePath}</code>
+          <Icon name="chevrons-down" size={18} />
+        </div>
+        <div class="picker-list">
+          <button type="button" class="picker-row" onclick={grantBrowseUp}>
+            <Icon name="folder" size={20} />
+            <span>.. {t($language, '上一级')} ..</span>
+          </button>
+          {#each grantBrowseDirs as name (name)}
+            <button type="button" class="picker-row" onclick={() => grantBrowseInto(name)}>
+              <Icon name="folder" size={20} />
+              <span>{name}</span>
+            </button>
+          {/each}
+          {#if grantBrowseDirs.length === 0}
+            <p class="hint">{t($language, '没有子目录')}</p>
+          {/if}
+        </div>
+        <footer>
+          <button type="button" class="secondary" onclick={() => (grantBrowseOpen = false)}>{t($language, '取消')}</button>
+          <button type="button" class="primary" disabled={grantBrowseBusy} onclick={chooseGrantBrowse}>
+            {t($language, '选择此目录')}
+          </button>
+        </footer>
+      </div>
+    </div>
+  {/if}
+
   {#if newToken}
     <div class="backdrop nested" role="presentation">
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true">
@@ -670,15 +676,15 @@
   .path-input { display: flex; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
   .path-input input { flex: 1; border: 0; background: transparent; cursor: pointer; }
   .chevron { padding-right: 10px; color: var(--text-2); }
-  .path-panel { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
-  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .panel-head code { overflow-wrap: anywhere; }
-  .panel-head button, .panel-actions button { padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
-  .panel-list { display: grid; gap: 4px; max-height: 180px; overflow: auto; }
-  .panel-list button { padding: 6px 8px; border: 0; border-radius: 4px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
-  .panel-list button:hover { background: var(--hover); }
-  .panel-actions { display: flex; justify-content: flex-end; gap: 8px; }
-  .panel-actions .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+  .backdrop.picker { z-index: 110; }
+  .picker-dialog { width: min(560px, 100%); gap: 0; padding: 0; overflow: hidden; }
+  .picker-path { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
+  .picker-path code { font-size: 15px; color: var(--text); }
+  .picker-list { display: grid; max-height: 360px; overflow: auto; padding: 8px 0; background: var(--surface-2); }
+  .picker-row { display: flex; align-items: center; gap: 10px; padding: 9px 20px; border: 0; background: transparent; color: var(--text); font-size: 14px; text-align: left; cursor: pointer; }
+  .picker-row:hover { background: var(--hover); }
+  .picker-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .picker-dialog footer { padding: 14px 20px; background: var(--surface); }
   .field > span { color: var(--text-2); font-size: .85rem; }
   input, select { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
   .grant-picker { display: grid; gap: 4px; max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
