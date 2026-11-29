@@ -19,6 +19,7 @@
 ### Fixed
 
 - Switching a remote mount to read-write now checks the remote grant first; a read-only grant can no longer be upgraded locally.
+- Revoking a shared folder also removes it from every access token, so token cards no longer list revoked grants.
 
 ## v0.2.9 - 2026-11-29
 

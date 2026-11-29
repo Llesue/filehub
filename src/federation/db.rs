@@ -235,11 +235,20 @@ impl Db {
 
     pub async fn federation_revoke_grant(&self, id: i64, user_id: i64) -> anyhow::Result<bool> {
         self.call(move |connection| {
-            let changed = connection.execute(
-                "UPDATE federation_grants SET revoked = 1 WHERE id = ?1 AND user_id = ?2 AND revoked = 0",
+            let transaction = connection.transaction()?;
+            let changed = transaction.execute(
+                "UPDATE federation_grants SET revoked = 1                  WHERE id = ?1 AND user_id = ?2 AND revoked = 0",
                 params![id, user_id],
             )?;
-            Ok(changed > 0)
+            if changed == 0 {
+                return Ok(false);
+            }
+            transaction.execute(
+                "DELETE FROM federation_token_grants WHERE grant_id = ?1",
+                params![id],
+            )?;
+            transaction.commit()?;
+            Ok(true)
         })
         .await
     }
@@ -421,8 +430,9 @@ impl Db {
 
     pub async fn federation_token_grant_ids(&self, token_id: i64) -> anyhow::Result<Vec<i64>> {
         self.call(move |connection| {
-            let mut statement = connection
-                .prepare("SELECT grant_id FROM federation_token_grants WHERE token_id = ?1 ORDER BY grant_id")?;
+            let mut statement = connection.prepare(
+                "SELECT tg.grant_id FROM federation_token_grants tg                  JOIN federation_grants g ON g.id = tg.grant_id                  WHERE tg.token_id = ?1 AND g.revoked = 0 ORDER BY tg.grant_id",
+            )?;
             let rows = statement.query_map(params![token_id], |row| row.get(0))?;
             rows.collect()
         })
@@ -1286,6 +1296,12 @@ mod tests {
 
         assert!(db.federation_revoke_grant(grant, 1).await.unwrap());
         assert!(db.federation_token_grants(token).await.unwrap().is_empty());
+        assert!(
+            db.federation_token_grant_ids(token)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(db.federation_revoke_token(token, 1).await.unwrap());
         assert!(
             db.federation_find_token("hash")
