@@ -27,6 +27,7 @@
 - Grant names use normal weight, token grant names are secondary, and revoked grants no longer remain in access tokens.
 - Cancelling a copy or move now lets the worker abort in-flight uploads and delete partial temp files instead of leaving them behind.
 - Server-sent events are no longer compressed, so live updates arrive immediately and shutdown no longer triggers an internal panic.
+- Hovering a remote directory in the sidebar now shows the address, peer version, permission, latency or offline/last-seen, without repeating the alias or grant name.
 
 ## v0.2.10 - 2026-11-29
 
