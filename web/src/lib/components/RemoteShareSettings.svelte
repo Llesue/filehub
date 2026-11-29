@@ -759,7 +759,16 @@
 
   @media (max-width: 640px) {
     .backdrop { padding: 0; align-items: stretch; }
-    .dialog { width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; padding: 14px; }
+    .dialog {
+      display: flex;
+      width: 100%;
+      height: 100dvh;
+      max-height: 100dvh;
+      flex-direction: column;
+      border-radius: 0;
+      padding: 14px;
+    }
+    .dialog > footer { margin-top: auto; }
     .dialog.small, .dialog.small.wide { width: 100%; height: auto; max-height: 100dvh; border-radius: 0; }
     .section-head { align-items: flex-start; gap: 8px; }
     .grant-row { align-items: flex-start; flex-wrap: wrap; }
