@@ -278,6 +278,28 @@ async fn peer_json(response: reqwest::Response) -> Value {
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
+async fn put_chunk(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    upload_id: &str,
+    index: usize,
+    key: &str,
+    body: Vec<u8>,
+) -> StatusCode {
+    client
+        .put(format!(
+            "{base}/api/federation/v1/uploads/{upload_id}/chunks/{index}"
+        ))
+        .bearer_auth(token)
+        .header("idempotency-key", key)
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
 #[tokio::test]
 async fn roots_mark_unreachable_remote_offline_and_list_returns_503() {
     let app = start().await;
@@ -1115,6 +1137,88 @@ async fn federation_contract_round_trip() {
         .await
         .unwrap();
     assert_eq!(completed.status(), StatusCode::OK);
+
+    // Three 8 MB chunks sent at the same time exercise the peer's bitmap
+    // merge; a lost update would make completion fail.
+    const PARALLEL_CHUNK: usize = 8 * 1024 * 1024;
+    let parallel_total = 2 * PARALLEL_CHUNK + 12_345;
+    let mut parallel_head = vec![1_u8; PARALLEL_CHUNK];
+    parallel_head.extend(vec![2_u8; PARALLEL_CHUNK]);
+    let parallel_tail = vec![3_u8; 12_345];
+    let created = big_client
+        .post(format!("{}/api/federation/v1/uploads", peer_instance.base))
+        .bearer_auth(&token)
+        .header("idempotency-key", "parallel-upload")
+        .json(&json!({
+            "grant": grant_id,
+            "dir": "",
+            "filename": "parallel.bin",
+            "total_size": parallel_total,
+            "chunk_size": PARALLEL_CHUNK,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let parallel_id = created.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (chunk0, chunk1, chunk2) = tokio::join!(
+        put_chunk(
+            &big_client,
+            &peer_instance.base,
+            &token,
+            &parallel_id,
+            0,
+            "parallel-chunk-0",
+            parallel_head[..PARALLEL_CHUNK].to_vec(),
+        ),
+        put_chunk(
+            &big_client,
+            &peer_instance.base,
+            &token,
+            &parallel_id,
+            1,
+            "parallel-chunk-1",
+            parallel_head[PARALLEL_CHUNK..].to_vec(),
+        ),
+        put_chunk(
+            &big_client,
+            &peer_instance.base,
+            &token,
+            &parallel_id,
+            2,
+            "parallel-chunk-2",
+            parallel_tail.clone(),
+        ),
+    );
+    assert_eq!(chunk0, StatusCode::NO_CONTENT);
+    assert_eq!(chunk1, StatusCode::NO_CONTENT);
+    assert_eq!(chunk2, StatusCode::NO_CONTENT);
+    let completed = big_client
+        .post(format!(
+            "{}/api/federation/v1/uploads/{parallel_id}/complete",
+            peer_instance.base
+        ))
+        .bearer_auth(&token)
+        .header("idempotency-key", "parallel-complete")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(completed.status(), StatusCode::OK);
+    let mut expected = parallel_head;
+    expected.extend(parallel_tail);
+    assert_eq!(
+        std::fs::read(
+            peer_instance
+                ._dir
+                .path()
+                .join("users/admin/shared/parallel.bin")
+        )
+        .unwrap(),
+        expected
+    );
 
     let activity = send(
         &peer_instance.router,
