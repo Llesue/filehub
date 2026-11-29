@@ -5,7 +5,7 @@ use std::time::Instant;
 use anyhow::Context;
 use axum::Router;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderName, HeaderValue, header};
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, Version, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -20,6 +20,44 @@ use tower_http::trace::TraceLayer;
 use crate::state::{AppState, SlowRequest};
 use crate::web;
 
+/// Only compress responses that benefit from it. Media, archives and other
+/// already-compressed payloads are streamed as-is; this avoids burning CPU on
+/// movie downloads and keeps range requests byte-accurate.
+fn should_compress_response(
+    status: StatusCode,
+    _version: Version,
+    headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    if !status.is_success()
+        || headers.contains_key(header::CONTENT_RANGE)
+        || headers.contains_key(header::CONTENT_ENCODING)
+    {
+        return false;
+    }
+    let Some(content_type) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("text/")
+        || matches!(
+            mime.as_str(),
+            "application/json"
+                | "application/javascript"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "image/svg+xml"
+        )
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     let request_id_header = HeaderName::from_static("x-request-id");
     let csp = HeaderValue::from_static(
@@ -33,7 +71,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .nest("/api/v1", crate::api::router(state.clone()))
         .nest("/api/federation/v1", crate::federation::peer::router())
         .fallback(web::serve_static)
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(should_compress_response))
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn_with_state(
             state.clone(),
