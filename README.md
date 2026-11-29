@@ -203,13 +203,13 @@ Do not expose FileHub directly to the public internet. Terminate TLS in Caddy or
 
 The proxy must preserve the original `Host` header and forward the client address in `X-Forwarded-For` and `X-Real-IP`, plus the public scheme in `X-Forwarded-Proto`. Overwrite these headers instead of appending to values supplied by the client; otherwise a client can forge its own audit IP.
 
-FileHub only honors forwarding headers when the TCP peer is listed in `security.trusted_proxies`. Add the source address the proxy uses to connect to FileHub (`127.0.0.1`, `::1`, or the Docker bridge address/subnet). If the list does not match, audit records show the proxy address instead of the real client. Set `security.cookie_secure` to `true` whenever the public URL uses HTTPS; if you enable it while testing over plain HTTP, the browser will not store the session cookie.
+FileHub only honors forwarding headers when the TCP peer is listed in `security.trusted_proxies`. Loopback (`127.0.0.1/32`, `::1/128`) is trusted by default, so a proxy on the same host works without extra configuration. If the proxy runs in Docker or on another machine, add the source address/subnet it uses to connect to FileHub. If the list does not match, audit records show the proxy address instead of the real client. Set `security.cookie_secure` to `true` whenever the public URL uses HTTPS; if you enable it while testing over plain HTTP, the browser will not store the session cookie.
 
 ```json
 {
   "security": {
     "cookie_secure": true,
-    "trusted_proxies": ["127.0.0.1", "::1"]
+    "trusted_proxies": ["127.0.0.1/32", "::1/128", "172.17.0.0/16"]
   }
 }
 ```

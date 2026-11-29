@@ -302,7 +302,7 @@ pub fn resolve_client_ip(
     if trusted_proxies
         .iter()
         .any(|rule| ip_matches_rule(peer_ip, rule))
-        && let Some(forwarded) = forwarded_ip(headers)
+        && let Some(forwarded) = forwarded_ip(headers, trusted_proxies)
     {
         return Some(forwarded);
     }
@@ -313,14 +313,40 @@ pub fn valid_ip_rule(rule: &str) -> bool {
     parse_ip_rule(rule).is_some()
 }
 
-fn forwarded_ip(headers: &HeaderMap) -> Option<String> {
-    for name in ["x-forwarded-for", "x-real-ip"] {
-        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
-            let first = value.split(',').next().unwrap_or(value).trim();
-            if let Ok(ip) = first.parse::<std::net::IpAddr>() {
-                return Some(normalize_ip(ip).to_string());
+/// Walk `X-Forwarded-For` from right to left, skipping trusted proxy hops.
+///
+/// A chain like `client, proxy-a, proxy-b` must not trust `client` blindly:
+/// only the right-most entries that belong to configured proxies are skipped,
+/// and the first untrusted address is the real client. If every hop is a
+/// trusted proxy (for example a local reverse proxy that rewrites the header
+/// with the loopback peer), the left-most value is returned.
+fn forwarded_ip(headers: &HeaderMap, trusted_proxies: &[String]) -> Option<String> {
+    if let Some(value) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+    {
+        let mut trusted_hop = None;
+        for part in value.split(',').rev() {
+            let Ok(ip) = part.trim().parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            let ip = normalize_ip(ip);
+            if trusted_proxies.iter().any(|rule| ip_matches_rule(ip, rule)) {
+                trusted_hop = Some(ip.to_string());
+                continue;
             }
+            return Some(ip.to_string());
         }
+        if trusted_hop.is_some() {
+            return trusted_hop;
+        }
+    }
+    if let Some(value) = headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        && let Ok(ip) = value.trim().parse::<std::net::IpAddr>()
+    {
+        return Some(normalize_ip(ip).to_string());
     }
     None
 }

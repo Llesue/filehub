@@ -56,7 +56,7 @@
   "security": {
     "session_ttl_hours": 168,
     "cookie_secure": false,
-    "trusted_proxies": [],
+    "trusted_proxies": ["127.0.0.1/32", "::1/128"],
     "public_rate_limit_per_minute": 240
   },
   "jobs": {

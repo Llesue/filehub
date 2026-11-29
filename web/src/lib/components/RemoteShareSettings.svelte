@@ -391,7 +391,6 @@
       </header>
 
       {#if error}<p class="error">{error}</p>{/if}
-      {#if loading}<p class="hint">{t($language, '加载中…')}</p>{/if}
 
       <div class="section-head">
         <h3>{t($language, '授权目录')}</h3>
@@ -411,6 +410,8 @@
               {t($language, '撤销')}
             </button>
           </div>
+        {:else}
+          {#if !loading}<p class="hint">{t($language, '还没有授权目录。')}</p>{/if}
         {/each}
       </div>
 
@@ -424,36 +425,40 @@
         {#each tokens as token (token.id)}
           <div class="token-card">
             <div class="token-head">
-              <strong>{token.name}</strong>
-              <code>{token.prefix}…</code>
-              {#if editingExpiryId === token.id}
-                <input
-                  class="days-input"
-                  type="number"
-                  min="0"
-                  bind:value={editingDays}
-                  use:focusInput
-                  onblur={() => void finishExpiry(token)}
-                  onkeydown={(event) => {
-                    if (event.key === 'Enter') event.currentTarget.blur();
-                    if (event.key === 'Escape') editingExpiryId = null;
-                  }}
-                />
-                <span class="count">{t($language, '天，0 为永久')}</span>
-              {:else}
-                <button type="button" class="link" onclick={() => beginExpiry(token)}>
-                  {expiryLabel(token)}
+              <div class="token-title">
+                <strong>{token.name}</strong>
+                <code>{token.prefix}…</code>
+              </div>
+              <div class="token-head-actions">
+                {#if editingExpiryId === token.id}
+                  <input
+                    class="days-input"
+                    type="number"
+                    min="0"
+                    bind:value={editingDays}
+                    use:focusInput
+                    onblur={() => void finishExpiry(token)}
+                    onkeydown={(event) => {
+                      if (event.key === 'Enter') event.currentTarget.blur();
+                      if (event.key === 'Escape') editingExpiryId = null;
+                    }}
+                  />
+                  <span class="count">{t($language, '天，0 为永久')}</span>
+                {:else}
+                  <button type="button" class="link" onclick={() => beginExpiry(token)}>
+                    {expiryLabel(token)}
+                  </button>
+                {/if}
+                <button type="button" class="link" onclick={() => void openDetails(token)}>
+                  {t($language, '详情')}
                 </button>
-              {/if}
-              <button type="button" class="link" onclick={() => void openDetails(token)}>
-                {t($language, '详情')}
-              </button>
-              <button type="button" class="link" disabled={busy} onclick={() => void rotateToken(token.id)}>
-                {t($language, '轮换')}
-              </button>
-              <button type="button" class="danger" disabled={busy} onclick={() => void revokeToken(token.id)}>
-                {t($language, '撤销')}
-              </button>
+                <button type="button" class="link" disabled={busy} onclick={() => void rotateToken(token.id)}>
+                  {t($language, '轮换')}
+                </button>
+                <button type="button" class="danger" disabled={busy} onclick={() => void revokeToken(token.id)}>
+                  {t($language, '撤销')}
+                </button>
+              </div>
             </div>
             <div class="token-grants">
               {#each token.grant_ids as grantId (grantId)}
@@ -475,10 +480,13 @@
               </button>
             </div>
           </div>
+        {:else}
+          {#if !loading}<p class="hint">{t($language, '还没有访问令牌。')}</p>{/if}
         {/each}
       </div>
 
       <footer>
+        {#if loading}<span class="loading">{t($language, '加载中…')}</span>{/if}
         <button type="button" class="secondary" onclick={onClose}>{t($language, '关闭')}</button>
       </footer>
     </div>
@@ -611,21 +619,23 @@
           <h2>{t($language, '令牌详情')}</h2>
           <span class="hint">{detailsToken.name} · {detailsToken.prefix}…</span>
         </header>
-        {#if detailsBusy}<p class="hint">{t($language, '加载中…')}</p>{/if}
         <div class="details">
           {#each details as entry, index (index)}
             <div class="detail-row">
-              <span>{formatDate(entry.created_at)}</span>
-              <span>{entry.op}</span>
-              <span class="path">{entry.path ?? '—'}</span>
-              <span>{entry.ip ?? '—'}</span>
-              <span>{formatBytes(entry.bytes)}</span>
+              <span class="detail-time">{formatDate(entry.created_at)}</span>
+              <span class="detail-op">{entry.op}</span>
+              <span class="detail-path path">{entry.path ?? '—'}</span>
+              <span class="detail-ip">{entry.ip ?? '—'}</span>
+              <span class="detail-bytes">{formatBytes(entry.bytes)}</span>
             </div>
           {:else}
             {#if !detailsBusy}<p class="hint">{t($language, '还没有访问记录。')}</p>{/if}
           {/each}
         </div>
-        <footer><button type="button" onclick={() => (detailsToken = null)}>{t($language, '关闭')}</button></footer>
+        <footer>
+          {#if detailsBusy}<span class="loading">{t($language, '加载中…')}</span>{/if}
+          <button type="button" onclick={() => (detailsToken = null)}>{t($language, '关闭')}</button>
+        </footer>
       </div>
     </div>
   {/if}
@@ -704,26 +714,30 @@
   .add-button { height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   .list { display: grid; gap: 8px; }
   .grant-row, .token-card { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
-  .grant-row { display: flex; align-items: baseline; gap: 10px; padding: 10px 12px; }
-  .grant-row .meta { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; }
+  .grant-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 10px 12px; }
+  .grant-row .meta { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
   .meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
-  .meta strong { font-size: 14px; font-weight: 600; }
+  .meta strong { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
   .path, .count { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
   .path { display: block; }
+  .grant-row .path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
   .token-card { padding: 10px 12px; display: grid; gap: 8px; }
-  .token-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .token-head strong { font-size: 13px; }
+  .token-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+  .token-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .token-title strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .token-head-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
   code { font-size: 12px; color: var(--text-2); }
   .link { border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: 12px; }
   .days-input { width: 70px; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); }
   .token-grants { display: grid; gap: 4px; border-top: 1px solid var(--border); padding-top: 8px; }
   .token-grant { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-  .token-grant-name { flex: 1; min-width: 0; }
+  .token-grant-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .token-grant-actions { display: flex; align-items: center; gap: 10px; margin-left: auto; }
   .mode { color: var(--success); font-size: 12px; }
   .add-dir { justify-self: start; border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: 12px; padding: 2px 0; }
-  footer { display: flex; justify-content: flex-end; gap: 8px; }
+  footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+  .loading { margin-right: auto; color: var(--text-2); font-size: 12px; }
   footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
@@ -751,6 +765,9 @@
   .tag { margin-left: auto; color: var(--text-2); font-size: 11px; }
   .details { display: grid; gap: 2px; max-height: 320px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
   .detail-row { display: grid; grid-template-columns: 120px 70px minmax(0, 1fr) 120px 80px; gap: 8px; font-size: 11px; color: var(--text-2); padding: 4px 6px; }
+  .detail-op { color: var(--text); }
+  .detail-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .detail-bytes { text-align: right; font-variant-numeric: tabular-nums; }
   .token-value { padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow-wrap: anywhere; }
   .token-actions { display: flex; gap: 8px; justify-content: flex-end; }
   .token-actions button { padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
@@ -771,13 +788,30 @@
     .dialog > footer { margin-top: auto; }
     .dialog.small, .dialog.small.wide { width: 100%; height: auto; max-height: 100dvh; border-radius: 0; }
     .section-head { align-items: flex-start; gap: 8px; }
-    .grant-row { align-items: flex-start; flex-wrap: wrap; }
-    .grant-row .meta { flex-basis: 100%; }
-    .token-head { gap: 6px; }
-    .token-head .danger { margin-left: auto; }
-    .token-grant { align-items: flex-start; }
+    .grant-row { gap: 6px; padding: 9px 10px; }
+    .grant-row .meta { gap: 5px; }
+    .grant-row .count { white-space: nowrap; }
+    .token-head { align-items: flex-start; }
+    .token-head-actions { width: 100%; margin-left: 0; gap: 10px; }
+    .token-grant { align-items: center; gap: 6px; }
     .token-grant-actions { gap: 8px; }
-    .detail-row { grid-template-columns: 1fr; gap: 2px; padding: 6px 4px; }
+    .detail-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas:
+        'op bytes'
+        'path path'
+        'time ip';
+      gap: 2px 10px;
+      padding: 8px 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .detail-row:last-child { border-bottom: 0; }
+    .detail-op { grid-area: op; font-size: 12px; font-weight: 600; }
+    .detail-bytes { grid-area: bytes; }
+    .detail-path { grid-area: path; }
+    .detail-time { grid-area: time; }
+    .detail-ip { grid-area: ip; }
+    .details { max-height: none; border: 0; padding: 0; }
     .picker-dialog { width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; }
     .picker-list { max-height: none; flex: 1; }
     .check-row { align-items: flex-start; flex-wrap: wrap; }

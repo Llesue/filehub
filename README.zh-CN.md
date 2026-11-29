@@ -203,13 +203,13 @@ Windows 索引优先使用 NTFS MFT，之后通过 USN Journal 做增量更新�
 
 代理必须保留原始 `Host`，并转发客户端地址 `X-Forwarded-For`、`X-Real-IP` 和原始协议 `X-Forwarded-Proto`（`http`/`https`）。这些头必须由代理覆盖，不能追加客户端预置的值，否则客户端可以伪造审计 IP。
 
-FileHub 只在对端地址命中 `security.trusted_proxies` 时才信任转发头。把代理连接 FileHub 时使用的源地址填进去（`127.0.0.1`、`::1` 或 Docker 网桥地址/网段）。不匹配时，审计日志记录的是代理地址。公网使用 HTTPS 时把 `security.cookie_secure` 设为 `true`；如果仍在用 HTTP 测试却开启它，浏览器不会保存会话 Cookie。
+FileHub 只在对端地址命中 `security.trusted_proxies` 时才信任转发头。本机回环地址（`127.0.0.1/32`、`::1/128`）默认已在信任列表里，同机反向代理无需额外配置；如果代理在 Docker 或其他机器上，把代理连接 FileHub 时使用的源地址/网段填进去。不匹配时，审计日志记录的是代理地址。公网使用 HTTPS 时把 `security.cookie_secure` 设为 `true`；如果仍在用 HTTP 测试却开启它，浏览器不会保存会话 Cookie。
 
 ```json
 {
   "security": {
     "cookie_secure": true,
-    "trusted_proxies": ["127.0.0.1", "::1"]
+    "trusted_proxies": ["127.0.0.1/32", "::1/128", "172.17.0.0/16"]
   }
 }
 ```

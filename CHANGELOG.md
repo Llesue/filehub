@@ -10,6 +10,16 @@
 - Server addresses are managed in a separate dialog and are tried from top to bottom.
 - Remote sharing settings now uses separate dialogs for authorization folders, tokens and adding folders to a token; token expiry can be edited in place and token activity is available from "Details".
 
+### Changed
+
+- Remote directory rows use fixed columns so folder names, thumbnail cache, permission and actions line up; mobile rows stay on one line and hide the thumbnail cache.
+- Remote share rows keep the folder name and path on one line, and token details use a compact card layout on mobile.
+- Loopback reverse proxies are trusted by default, and forwarded addresses are resolved from right to left, so token activity shows the real client IP instead of `127.0.0.1`.
+
+### Fixed
+
+- Switching a remote mount to read-write now checks the remote grant first; a read-only grant can no longer be upgraded locally.
+
 ## v0.2.9 - 2026-11-29
 
 ### Fixed

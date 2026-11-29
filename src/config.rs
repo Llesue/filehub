@@ -310,7 +310,11 @@ impl Default for SecuritySettings {
         Self {
             session_ttl_hours: 168,
             cookie_secure: false,
-            trusted_proxies: Vec::new(),
+            // A reverse proxy on the same host connects over loopback. Trust
+            // it by default so forwarded client addresses are not lost; only
+            // processes on this machine can reach the listener through
+            // loopback, so this does not let remote clients spoof the header.
+            trusted_proxies: vec!["127.0.0.1/32".into(), "::1/128".into()],
             public_rate_limit_per_minute: 240,
         }
     }

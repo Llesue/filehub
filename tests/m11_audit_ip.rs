@@ -190,7 +190,7 @@ async fn audit_ip_uses_peer_unless_trusted_and_ignores_spoofed_headers() {
         Some(&app.cookie),
         Some(&app.csrf),
         None,
-        json!({"key": "security.trusted_proxies", "value": ["10.0.0.0/24", "::1"]}),
+        json!({"key": "security.trusted_proxies", "value": ["10.0.0.0/24", "::1", "127.0.0.1/32"]}),
     )
     .await;
     assert_eq!(update.status(), StatusCode::OK);
@@ -211,6 +211,30 @@ async fn audit_ip_uses_peer_unless_trusted_and_ignores_spoofed_headers() {
     assert_eq!(
         audit_ip(&app, "trusted-v6").await.as_deref(),
         Some("2001:db8::7")
+    );
+
+    mkdir(
+        &app,
+        "proxy-chain",
+        peer("10.0.0.9", 50006),
+        Some("1.2.3.4, 10.0.0.9"),
+    )
+    .await;
+    assert_eq!(
+        audit_ip(&app, "proxy-chain").await.as_deref(),
+        Some("1.2.3.4")
+    );
+
+    mkdir(
+        &app,
+        "loopback-chain",
+        peer("127.0.0.1", 50007),
+        Some("198.51.100.7, 127.0.0.1"),
+    )
+    .await;
+    assert_eq!(
+        audit_ip(&app, "loopback-chain").await.as_deref(),
+        Some("198.51.100.7")
     );
 
     mkdir(

@@ -137,6 +137,11 @@ const en: Record<string, string> = {
   令牌已创建: 'Token created',
   '天，0 为永久': 'days, 0 = permanent',
   '还没有访问记录。': 'No access records yet.',
+  '远端授权为只读，不能切换为读写':
+    'The remote grant is read-only and cannot be switched to read-write',
+  '远端离线，无法确认权限': 'The remote instance is offline; permission cannot be verified',
+  '还没有授权目录。': 'No shared folders yet.',
+  '还没有访问令牌。': 'No access tokens yet.',
   远程令牌: 'Remote token',
   测试链接: 'Test link',
   '测试中…': 'Testing…',

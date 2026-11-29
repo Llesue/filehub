@@ -46,7 +46,7 @@
   let editingAlias = $state('');
   let editingGroupKey = $state<string | null>(null);
   let editingGroupName = $state('');
-  type AvailableGrant = { id: number; label: string; mode: 'ro' | 'rw'; mounted: boolean };
+  type AvailableGrant = { id: number; label: string; mode: 'ro' | 'rw'; mounted: boolean; mount_id: number | null };
   let availableByGroup = $state<Record<string, AvailableGrant[]>>({});
   let attachBusy = $state(false);
   let backdropPressed = $state(false);
@@ -134,6 +134,7 @@
           label: grant.label,
           mode: grant.mode,
           mounted: grant.mounted,
+          mount_id: grant.mount_id,
         }));
       } catch {
         // Offline peers simply have no unmounted rows.
@@ -250,12 +251,30 @@
   async function toggleMode(mount: RemoteMount): Promise<void> {
     const next = mount.mode === 'rw' ? 'ro' : 'rw';
     error = '';
+    if (next === 'rw') {
+      if (mount.state !== 'online') {
+        error = t($language, '远端离线，无法确认权限');
+        return;
+      }
+      if (remoteModeOf(mount) === 'ro') {
+        error = t($language, '远端授权为只读，不能切换为读写');
+        return;
+      }
+    }
     try {
       await api.remoteUpdateMountMode(mount.id, next, csrf);
       mounts = mounts.map((item) => (item.id === mount.id ? { ...item, mode: next } : item));
     } catch (value) {
       error = message(value);
     }
+  }
+
+  function remoteModeOf(mount: RemoteMount): 'ro' | 'rw' | null {
+    for (const groupGrants of Object.values(availableByGroup)) {
+      const grant = groupGrants.find((item) => item.mounted && item.mount_id === mount.id);
+      if (grant) return grant.mode;
+    }
+    return null;
   }
 
   async function confirmRemove(): Promise<void> {
@@ -454,37 +473,42 @@
                     }}
                   />
                 {:else}
-                  <button type="button" class="alias" onclick={() => beginRename(mount)}>
-                    {mount.alias}<Icon name="pencil" size={12} />
+                  <button type="button" class="alias" title={mount.alias} onclick={() => beginRename(mount)}>
+                    <span class="alias-name">{mount.alias}</span><Icon name="pencil" size={12} />
                   </button>
                 {/if}
-                {#if formatCache(mount.thumb_cache_bytes)}
-                  <span class="cache">{t($language, '缩略图缓存')} {formatCache(mount.thumb_cache_bytes)}</span>
-                {/if}
-                <button
-                  type="button"
-                  class="badge mode-toggle"
-                  class:rw={mount.mode === 'rw'}
-                  title={t($language, '切换读写/只读')}
-                  onclick={() => void toggleMode(mount)}
-                >{mount.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</button>
-                <button type="button" class="danger" onclick={() => (removeTarget = mount)}>
-                  {t($language, '断开挂载')}
-                </button>
+                <span class="cache">
+                  {#if formatCache(mount.thumb_cache_bytes)}
+                    {t($language, '缩略图缓存')} {formatCache(mount.thumb_cache_bytes)}
+                  {/if}
+                </span>
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    class="badge mode-toggle"
+                    title={t($language, '切换读写/只读')}
+                    onclick={() => void toggleMode(mount)}
+                  >{mount.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</button>
+                  <button type="button" class="danger" onclick={() => (removeTarget = mount)}>
+                    {t($language, '断开挂载')}
+                  </button>
+                </div>
               </div>
             {/each}
             {#each (availableByGroup[group.key] ?? []).filter((grant) => !grant.mounted) as grant (grant.id)}
               <div class="mount-row unmounted">
-                <span class="alias-text">{grant.label}</span>
-                <span class="badge mode-label" class:rw={grant.mode === 'rw'}>
-                  {grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
-                </span>
-                <button
-                  type="button"
-                  class="add-mount"
-                  disabled={attachBusy}
-                  onclick={() => void attach(group, grant.id)}
-                >{t($language, '挂载目录')}</button>
+                <span class="alias-text" title={grant.label}>{grant.label}</span>
+                <div class="row-actions">
+                  <span class="badge mode-label">
+                    {grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
+                  </span>
+                  <button
+                    type="button"
+                    class="add-mount"
+                    disabled={attachBusy}
+                    onclick={() => void attach(group, grant.id)}
+                  >{t($language, '挂载目录')}</button>
+                </div>
               </div>
             {/each}
           </section>
@@ -692,27 +716,28 @@
   .latency.warn { color: var(--warning); }
   .latency.bad { color: var(--danger); }
   .mount-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: 160px 150px minmax(0, 1fr) auto;
     align-items: center;
-    gap: 10px;
+    column-gap: 12px;
     padding: 7px 14px;
     border: 0;
-    flex-wrap: wrap;
     font-size: 12px;
   }
   .mount-row.unmounted { padding-bottom: 12px; }
-  .alias { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; font-size: 12px; }
-  .alias-text { font-size: 12px; }
-  .alias-input { min-width: 120px; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font-size: 12px; }
-  .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: 11px; }
-  .badge.rw { color: var(--success); }
+  .alias, .alias-input { grid-column: 1; }
+  .alias { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; font-size: 12px; }
+  .alias-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .alias-text { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  .alias-input { min-width: 0; width: 100%; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font-size: 12px; }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: 11px; white-space: nowrap; }
   .badge.online-badge { color: var(--success); }
   .badge.offline-badge { color: var(--danger); }
-  .mode-toggle, .mode-label { margin-left: auto; }
+  .row-actions { grid-column: 4; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
   .mode-toggle { border: 0; cursor: pointer; }
-  .cache { margin-left: 18px; color: var(--text-2); font-size: 12px; }
-  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
-  .add-mount { border: none; background: transparent; color: var(--success); cursor: pointer; font-size: 12px; }
+  .cache { grid-column: 2; min-width: 0; overflow: hidden; color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; text-overflow: ellipsis; }
+  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; white-space: nowrap; }
+  .add-mount { border: none; background: transparent; color: var(--success); cursor: pointer; font-size: 12px; white-space: nowrap; }
   footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 6px; }
   .loading { margin-right: auto; color: var(--text-2); font-size: 12px; }
   footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
@@ -749,11 +774,10 @@
     .group-head { margin: 0 8px; gap: 6px; }
     .server { width: 100%; order: 3; font-size: 12px; }
     .group-head .link { margin-left: auto; }
-    .mount-row { padding: 8px 10px; gap: 6px; }
-    .alias, .alias-text { max-width: 100%; }
-    .cache { width: 100%; margin-left: 0; order: 2; }
-    .mode-toggle, .mode-label { order: 3; }
-    .danger, .add-mount { order: 4; }
+    .mount-row { grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; padding: 8px 10px; }
+    .alias, .alias-input { grid-column: 1; }
+    .cache { display: none; }
+    .row-actions { grid-column: 2; gap: 8px; }
     footer { flex-wrap: wrap; }
     footer button { flex: 1; min-width: 120px; }
     .loading { width: 100%; }

@@ -1817,6 +1817,24 @@ pub async fn update_mode(
     if !matches!(request.mode.as_str(), "ro" | "rw") {
         return Err(AppError::bad_request("mode must be ro or rw"));
     }
+    let mount = state
+        .db
+        .federation_mount(id, current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    // The remote grant is authoritative. A locally read-only mount may be
+    // upgraded only when the peer still exposes the grant as read-write.
+    if request.mode == "rw" && mount.mode != "rw" {
+        let client = client_for_mount(&state, &mount).await?;
+        let grants = client.grants().await.map_err(|error| error.into_app())?;
+        let grant = grant_for(&grants, mount.grant_id).ok_or(AppError::RemoteGrantRevoked)?;
+        if grant.get("mode").and_then(Value::as_str) != Some("rw") {
+            return Err(AppError::bad_request(
+                "remote grant is read-only; cannot switch to read-write",
+            ));
+        }
+    }
     let changed = state
         .db
         .federation_set_mount_mode(id, current.user.id, &request.mode)
