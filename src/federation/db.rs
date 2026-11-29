@@ -306,6 +306,52 @@ impl Db {
         .await
     }
 
+    pub async fn federation_update_token_expiry(
+        &self,
+        id: i64,
+        user_id: i64,
+        expires_at: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE federation_tokens SET expires_at = ?1 \
+                 WHERE id = ?2 AND user_id = ?3 AND revoked = 0",
+                params![expires_at, id, user_id],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn federation_token_activity(
+        &self,
+        user_id: i64,
+        token_id: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<FederationTokenActivity>> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT op, path, status, bytes, ip, created_at FROM federation_op_log \
+                 WHERE user_id = ?1 AND token_id = ?2 ORDER BY id DESC LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                params![user_id, token_id, limit.clamp(1, 500) as i64],
+                |row| {
+                    Ok(FederationTokenActivity {
+                        op: row.get(0)?,
+                        path: row.get(1)?,
+                        status: row.get(2)?,
+                        bytes: row.get(3)?,
+                        ip: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
+                },
+            )?;
+            rows.collect()
+        })
+        .await
+    }
+
     pub async fn federation_update_token_hash(
         &self,
         id: i64,
@@ -1036,6 +1082,16 @@ impl Db {
         })
         .await
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct FederationTokenActivity {
+    pub op: String,
+    pub path: Option<String>,
+    pub status: i64,
+    pub bytes: i64,
+    pub ip: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone)]

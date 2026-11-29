@@ -6,7 +6,7 @@
   import AvatarCropper from './AvatarCropper.svelte';
   import Icon from './Icon.svelte';
   import PasswordDialog from './PasswordDialog.svelte';
-  import RemoteSharing from './RemoteSharing.svelte';
+  import RemoteShareSettings from './RemoteShareSettings.svelte';
 
   let {
     user,
@@ -127,13 +127,13 @@
 
   {#if canShareRemote}
     <section class="pref-card">
-      <h2>{t($language, '远程共享')}</h2>
+      <h2>{t($language, '远程共享设置')}</h2>
       <p class="hint">{t($language, '把本地目录授权给其他 FileHub 实例。')}</p>
       <button type="button" class="pref-action" onclick={() => (sharingOpen = true)}>
         {t($language, '管理远程共享')}
       </button>
     </section>
-    <RemoteSharing {csrf} open={sharingOpen} onClose={() => (sharingOpen = false)} />
+    <RemoteShareSettings {csrf} open={sharingOpen} onClose={() => (sharingOpen = false)} />
   {/if}
 
   <section class="pref-card">

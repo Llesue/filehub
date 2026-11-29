@@ -105,6 +105,11 @@ pub async fn list_grants(
         .federation_list_grants(current.user.id)
         .await
         .map_err(AppError::internal)?;
+    let roots = state
+        .db
+        .list_roots(current.user.id)
+        .await
+        .map_err(AppError::internal)?;
     let mut items = Vec::new();
     for grant in grants {
         let tokens = state
@@ -112,10 +117,27 @@ pub async fn list_grants(
             .federation_grant_token_count(grant.id)
             .await
             .map_err(AppError::internal)?;
+        let display_path = roots
+            .iter()
+            .find(|root| root.id == grant.root_id)
+            .map(|root| {
+                let relative = grant
+                    .real_path
+                    .strip_prefix(&root.real_path)
+                    .unwrap_or(&grant.real_path)
+                    .trim_start_matches(['/', '\\']);
+                if relative.is_empty() {
+                    root.alias.clone()
+                } else {
+                    format!("{} /{}", root.alias, relative)
+                }
+            })
+            .unwrap_or_else(|| grant.real_path.clone());
         items.push(json!({
             "id": grant.id,
             "label": grant.label,
             "path": grant.real_path,
+            "display_path": display_path,
             "mode": grant.mode,
             "revoked": grant.revoked,
             "available": std::path::Path::new(&grant.real_path).is_dir(),
@@ -313,7 +335,9 @@ pub async fn list_tokens(
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateTokenRequest {
-    grant_ids: Vec<i64>,
+    grant_ids: Option<Vec<i64>>,
+    /// Missing = leave unchanged, null = permanent, number = Unix expiry.
+    expires_at: Option<Option<i64>>,
 }
 
 pub async fn update_token(
@@ -325,18 +349,75 @@ pub async fn update_token(
     let current = auth::current_user(&state, &headers).await?;
     auth::require_csrf(&current, &headers)?;
     require_share(&state, &current.user)?;
-    if request.grant_ids.is_empty() || request.grant_ids.len() > 100 {
+    if request.grant_ids.is_none() && request.expires_at.is_none() {
+        return Err(AppError::bad_request("nothing to update"));
+    }
+    if let Some(grant_ids) = &request.grant_ids
+        && (grant_ids.is_empty() || grant_ids.len() > 100)
+    {
         return Err(AppError::bad_request("select 1-100 grants"));
     }
-    let changed = state
+    if let Some(grant_ids) = &request.grant_ids {
+        let changed = state
+            .db
+            .federation_update_token_grants(id, current.user.id, grant_ids)
+            .await
+            .map_err(AppError::internal)?;
+        if !changed {
+            return Err(AppError::NotFound);
+        }
+    }
+    if let Some(expires_at) = request.expires_at {
+        let changed = state
+            .db
+            .federation_update_token_expiry(id, current.user.id, expires_at)
+            .await
+            .map_err(AppError::internal)?;
+        if !changed {
+            return Err(AppError::NotFound);
+        }
+    }
+    Ok(Json(json!({
+        "id": id,
+        "grant_ids": request.grant_ids,
+        "expires_at": request.expires_at,
+    })))
+}
+
+pub async fn token_activity(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    require_share(&state, &current.user)?;
+    let token = state
         .db
-        .federation_update_token_grants(id, current.user.id, &request.grant_ids)
+        .federation_list_tokens(current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .find(|token| token.id == id)
+        .ok_or(AppError::NotFound)?;
+    let activity = state
+        .db
+        .federation_token_activity(current.user.id, token.id, 100)
         .await
         .map_err(AppError::internal)?;
-    if !changed {
-        return Err(AppError::NotFound);
-    }
-    Ok(Json(json!({ "id": id, "grant_ids": request.grant_ids })))
+    let items: Vec<Value> = activity
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "op": entry.op,
+                "path": entry.path,
+                "status": entry.status,
+                "bytes": entry.bytes,
+                "ip": entry.ip,
+                "created_at": entry.created_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "token_id": id, "activity": items })))
 }
 
 pub async fn revoke_token(

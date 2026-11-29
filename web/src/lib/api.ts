@@ -43,6 +43,7 @@ export interface RemoteGrantInfo {
   id: number;
   label: string;
   path: string;
+  display_path?: string;
   mode: 'ro' | 'rw';
   revoked: boolean;
   available?: boolean;
@@ -627,6 +628,31 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ grant_ids: grantIds }),
     }, csrf);
+  },
+
+  remoteUpdateTokenExpiry(
+    id: number,
+    expiresAt: number | null,
+    csrf: string,
+  ): Promise<{ id: number; expires_at: number | null }> {
+    return request(`/remote/tokens/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ expires_at: expiresAt }),
+    }, csrf);
+  },
+
+  remoteTokenActivity(id: number): Promise<{
+    token_id: number;
+    activity: Array<{
+      op: string;
+      path: string | null;
+      status: number;
+      bytes: number;
+      ip: string | null;
+      created_at: number;
+    }>;
+  }> {
+    return request(`/remote/tokens/${id}/activity`);
   },
 
   remoteRotateToken(

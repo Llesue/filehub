@@ -53,6 +53,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/remote/tokens/{id}/rotate",
             post(crate::federation::admin::rotate_token),
         )
+        .route(
+            "/remote/tokens/{id}/activity",
+            get(crate::federation::admin::token_activity),
+        )
         .route("/remote/activity", get(crate::federation::mounts::activity))
         .route(
             "/remote/thumb-warm",

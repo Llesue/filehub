@@ -1,0 +1,588 @@
+<script lang="ts">
+  import {
+    api,
+    ApiError,
+    type RemoteGrantInfo,
+    type RemoteTokenInfo,
+    type Root,
+  } from '../api';
+  import { copyText } from '../clipboard';
+  import { language, t } from '../i18n';
+  import Icon from './Icon.svelte';
+
+  let {
+    csrf,
+    open,
+    onClose,
+  }: { csrf: string; open: boolean; onClose: () => void } = $props();
+
+  let grants = $state<RemoteGrantInfo[]>([]);
+  let tokens = $state<RemoteTokenInfo[]>([]);
+  let roots = $state<Root[]>([]);
+  let loading = $state(false);
+  let busy = $state(false);
+  let error = $state('');
+
+  let grantOpen = $state(false);
+  let grantRoot = $state<number | null>(null);
+  let grantPath = $state('');
+  let grantLabel = $state('');
+  let grantMode = $state<'ro' | 'rw'>('ro');
+
+  let tokenOpen = $state(false);
+  let tokenName = $state('');
+  let tokenDays = $state(0);
+  let tokenGrants = $state<number[]>([]);
+
+  let addDirToken = $state<RemoteTokenInfo | null>(null);
+  let addDirSelected = $state<number[]>([]);
+
+  let editingExpiryId = $state<number | null>(null);
+  let editingDays = $state(0);
+
+  let detailsToken = $state<RemoteTokenInfo | null>(null);
+  let details = $state<
+    Array<{ op: string; path: string | null; status: number; bytes: number; ip: string | null; created_at: number }>
+  >([]);
+  let detailsBusy = $state(false);
+
+  let newToken = $state('');
+  let rotated = $state(false);
+  let copied = $state(false);
+
+  $effect(() => {
+    if (!open) {
+      newToken = '';
+      rotated = false;
+      copied = false;
+      grantOpen = false;
+      tokenOpen = false;
+      addDirToken = null;
+      detailsToken = null;
+      editingExpiryId = null;
+      error = '';
+      return;
+    }
+    void load();
+  });
+
+  function message(value: unknown): string {
+    if (value instanceof ApiError) return value.message;
+    if (value instanceof Error) return value.message;
+    return String(value);
+  }
+
+  async function load(): Promise<void> {
+    loading = true;
+    error = '';
+    try {
+      const [grantResult, tokenResult, rootResult] = await Promise.all([
+        api.remoteGrants(),
+        api.remoteTokens(),
+        api.roots(),
+      ]);
+      grants = grantResult.grants.filter((grant) => !grant.revoked);
+      tokens = tokenResult.tokens.filter((token) => !token.revoked);
+      roots = rootResult.roots.filter((root) => root.kind !== 'remote');
+      if (grantRoot === null && roots[0]) grantRoot = roots[0].id;
+    } catch (value) {
+      error = message(value);
+    } finally {
+      loading = false;
+    }
+  }
+
+  function displayPath(grant: RemoteGrantInfo): string {
+    return grant.display_path || grant.path;
+  }
+
+  function grantLabelOf(id: number): string {
+    return grants.find((grant) => grant.id === id)?.label ?? `#${id}`;
+  }
+
+  function grantModeOf(id: number): 'ro' | 'rw' {
+    return grants.find((grant) => grant.id === id)?.mode ?? 'ro';
+  }
+
+  async function createGrant(): Promise<void> {
+    if (grantRoot === null || !grantLabel.trim()) return;
+    busy = true;
+    error = '';
+    try {
+      await api.remoteCreateGrant(grantRoot, grantPath.trim(), grantLabel.trim(), grantMode, csrf);
+      grantOpen = false;
+      grantPath = '';
+      grantLabel = '';
+      grantMode = 'ro';
+      await load();
+    } catch (value) {
+      error = message(value);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function revokeGrant(id: number): Promise<void> {
+    busy = true;
+    error = '';
+    try {
+      await api.remoteRevokeGrant(id, csrf);
+      await load();
+    } catch (value) {
+      error = message(value);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function createToken(): Promise<void> {
+    if (!tokenName.trim() || tokenGrants.length === 0) return;
+    busy = true;
+    error = '';
+    newToken = '';
+    copied = false;
+    try {
+      const expiresAt =
+        tokenDays > 0 ? Math.floor(Date.now() / 1000) + tokenDays * 86_400 : null;
+      const result = await api.remoteCreateToken(
+        tokenName.trim(),
+        tokenGrants,
+        expiresAt,
+        csrf,
+      );
+      newToken = result.token;
+      rotated = false;
+      tokenOpen = false;
+      tokenName = '';
+      tokenDays = 0;
+      tokenGrants = [];
+      await load();
+    } catch (value) {
+      error = message(value);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function revokeToken(id: number): Promise<void> {
+    busy = true;
+    error = '';
+    try {
+      await api.remoteRevokeToken(id, csrf);
+      await load();
+    } catch (value) {
+      error = message(value);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function rotateToken(id: number): Promise<void> {
+    busy = true;
+    error = '';
+    try {
+      const result = await api.remoteRotateToken(id, csrf);
+      newToken = result.token;
+      rotated = true;
+      copied = false;
+      await load();
+    } catch (value) {
+      error = message(value);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function beginExpiry(token: RemoteTokenInfo): void {
+    editingExpiryId = token.id;
+    editingDays = token.expires_at
+      ? Math.max(1, Math.ceil((token.expires_at - Date.now() / 1000) / 86_400))
+      : 0;
+  }
+
+  async function finishExpiry(token: RemoteTokenInfo): Promise<void> {
+    if (editingExpiryId !== token.id) return;
+    editingExpiryId = null;
+    const days = Number.isFinite(editingDays) ? Math.max(0, Math.floor(editingDays)) : 0;
+    try {
+      const expiresAt = days > 0 ? Math.floor(Date.now() / 1000) + days * 86_400 : null;
+      await api.remoteUpdateTokenExpiry(token.id, expiresAt, csrf);
+      await load();
+    } catch (value) {
+      error = message(value);
+    }
+  }
+
+  function openAddDir(token: RemoteTokenInfo): void {
+    addDirToken = token;
+    addDirSelected = [];
+  }
+
+  async function confirmAddDir(): Promise<void> {
+    const token = addDirToken;
+    if (!token || addDirSelected.length === 0) return;
+    busy = true;
+    error = '';
+    try {
+      await api.remoteUpdateTokenGrants(
+        token.id,
+        [...token.grant_ids, ...addDirSelected],
+        csrf,
+      );
+      addDirToken = null;
+      addDirSelected = [];
+      await load();
+    } catch (value) {
+      error = message(value);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function removeTokenGrant(token: RemoteTokenInfo, grantId: number): Promise<void> {
+    if (token.grant_ids.length <= 1) {
+      error = t($language, '令牌至少需要一个授权目录');
+      return;
+    }
+    busy = true;
+    error = '';
+    try {
+      await api.remoteUpdateTokenGrants(
+        token.id,
+        token.grant_ids.filter((id) => id !== grantId),
+        csrf,
+      );
+      await load();
+    } catch (value) {
+      error = message(value);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function openDetails(token: RemoteTokenInfo): Promise<void> {
+    detailsToken = token;
+    detailsBusy = true;
+    error = '';
+    try {
+      details = (await api.remoteTokenActivity(token.id)).activity;
+    } catch (value) {
+      error = message(value);
+    } finally {
+      detailsBusy = false;
+    }
+  }
+
+  function expiryLabel(token: RemoteTokenInfo): string {
+    if (!token.expires_at) return t($language, '永久');
+    return new Date(token.expires_at * 1000).toLocaleDateString();
+  }
+
+  function formatDate(value: number): string {
+    return new Date(value * 1000).toLocaleString();
+  }
+
+  function formatBytes(value: number): string {
+    if (value < 1024) return `${value}B`;
+    if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)}KB`;
+    return `${(value / 1024 / 1024).toFixed(1)}MB`;
+  }
+
+  async function copyToken(): Promise<void> {
+    copied = (await copyText(newToken)) || false;
+  }
+
+  async function copyInvite(): Promise<void> {
+    copied =
+      (await copyText(
+        `FileHub 远程目录\n${t($language, '网址')}: ${window.location.origin}\n${t($language, '令牌')}: ${newToken}`,
+      )) || false;
+  }
+</script>
+
+{#if open}
+  <div class="backdrop" role="presentation" onclick={onClose}>
+    <div
+      class="dialog"
+      role="dialog"
+      tabindex="-1"
+      aria-modal="true"
+      aria-label={t($language, '远程共享设置')}
+      onclick={(event) => event.stopPropagation()}
+      onkeydown={(event) => event.stopPropagation()}
+    >
+      <header>
+        <div>
+          <h2>{t($language, '远程共享设置')}</h2>
+          <p>{t($language, '允许其他 FileHub 实例挂载你授权的目录。')}</p>
+        </div>
+        <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={onClose}>
+          <Icon name="close" size={16} />
+        </button>
+      </header>
+
+      {#if error}<p class="error">{error}</p>{/if}
+      {#if loading}<p class="hint">{t($language, '加载中…')}</p>{/if}
+
+      <div class="section-head">
+        <h3>{t($language, '授权目录')}</h3>
+        <button type="button" class="add-button" onclick={() => (grantOpen = true)}>
+          + {t($language, '添加授权目录')}
+        </button>
+      </div>
+      <div class="list">
+        {#each grants as grant (grant.id)}
+          <div class="grant-row">
+            <div class="meta">
+              <strong>{grant.label}</strong>
+              <span class="path">{displayPath(grant)}</span>
+            </div>
+            <span class="count">{grant.token_count} {t($language, '个令牌')}</span>
+            <button type="button" class="danger" disabled={busy} onclick={() => void revokeGrant(grant.id)}>
+              {t($language, '撤销')}
+            </button>
+          </div>
+        {/each}
+      </div>
+
+      <div class="section-head">
+        <h3>{t($language, '访问令牌')}</h3>
+        <button type="button" class="add-button" onclick={() => (tokenOpen = true)}>
+          + {t($language, '添加访问令牌')}
+        </button>
+      </div>
+      <div class="list">
+        {#each tokens as token (token.id)}
+          <div class="token-card">
+            <div class="token-head">
+              <strong>{token.name}</strong>
+              <code>{token.prefix}…</code>
+              {#if editingExpiryId === token.id}
+                <input
+                  class="days-input"
+                  type="number"
+                  min="0"
+                  bind:value={editingDays}
+                  onblur={() => void finishExpiry(token)}
+                  onkeydown={(event) => {
+                    if (event.key === 'Enter') event.currentTarget.blur();
+                    if (event.key === 'Escape') editingExpiryId = null;
+                  }}
+                />
+                <span class="count">{t($language, '天，0 为永久')}</span>
+              {:else}
+                <button type="button" class="link" onclick={() => beginExpiry(token)}>
+                  {expiryLabel(token)}
+                </button>
+              {/if}
+              <button type="button" class="link" onclick={() => void openDetails(token)}>
+                {t($language, '详情')}
+              </button>
+              <button type="button" class="link" disabled={busy} onclick={() => void rotateToken(token.id)}>
+                {t($language, '轮换')}
+              </button>
+              <button type="button" class="danger" disabled={busy} onclick={() => void revokeToken(token.id)}>
+                {t($language, '撤销')}
+              </button>
+            </div>
+            <div class="token-grants">
+              {#each token.grant_ids as grantId (grantId)}
+                <div class="token-grant">
+                  <span>{grantLabelOf(grantId)}</span>
+                  <span class="mode">{grantModeOf(grantId) === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+                  <button
+                    type="button"
+                    class="danger"
+                    disabled={busy}
+                    onclick={() => void removeTokenGrant(token, grantId)}
+                  >{t($language, '删除')}</button>
+                </div>
+              {/each}
+              <button type="button" class="add-dir" onclick={() => openAddDir(token)}>
+                + {t($language, '添加目录')}
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+
+      <footer>
+        <button type="button" class="secondary" onclick={onClose}>{t($language, '关闭')}</button>
+      </footer>
+    </div>
+  </div>
+
+  {#if grantOpen}
+    <div class="backdrop nested" role="presentation" onclick={() => (grantOpen = false)}>
+      <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+        <header><h2>{t($language, '添加授权目录')}</h2></header>
+        <label class="field"><span>{t($language, '根目录')}</span>
+          <select bind:value={grantRoot}>
+            {#each roots as root (root.id)}<option value={root.id}>{root.alias}</option>{/each}
+          </select>
+        </label>
+        <label class="field"><span>{t($language, '路径')}</span>
+          <input bind:value={grantPath} placeholder="/" />
+        </label>
+        <label class="field"><span>{t($language, '名称')}</span>
+          <input bind:value={grantLabel} />
+        </label>
+        <label class="field"><span>{t($language, '权限')}</span>
+          <select bind:value={grantMode}>
+            <option value="ro">{t($language, '只读')}</option>
+            <option value="rw">{t($language, '读写')}</option>
+          </select>
+        </label>
+        <footer>
+          <button type="button" onclick={() => (grantOpen = false)}>{t($language, '取消')}</button>
+          <button type="button" class="primary" disabled={busy || !grantLabel.trim()} onclick={() => void createGrant()}>
+            {t($language, '添加')}
+          </button>
+        </footer>
+      </div>
+    </div>
+  {/if}
+
+  {#if tokenOpen}
+    <div class="backdrop nested" role="presentation" onclick={() => (tokenOpen = false)}>
+      <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+        <header><h2>{t($language, '添加访问令牌')}</h2></header>
+        <label class="field"><span>{t($language, '名称')}</span><input bind:value={tokenName} /></label>
+        <label class="field"><span>{t($language, '有效期（天，0 为永久）')}</span>
+          <input type="number" min="0" bind:value={tokenDays} />
+        </label>
+        <div class="grant-picker">
+          {#each grants as grant (grant.id)}
+            <label class="check-row">
+              <input type="checkbox" bind:group={tokenGrants} value={grant.id} />
+              <span>{grant.label}</span>
+              <span class="mode">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+            </label>
+          {/each}
+        </div>
+        <footer>
+          <button type="button" onclick={() => (tokenOpen = false)}>{t($language, '取消')}</button>
+          <button type="button" class="primary" disabled={busy || !tokenName.trim() || tokenGrants.length === 0} onclick={() => void createToken()}>
+            {t($language, '创建')}
+          </button>
+        </footer>
+      </div>
+    </div>
+  {/if}
+
+  {#if addDirToken}
+    <div class="backdrop nested" role="presentation" onclick={() => (addDirToken = null)}>
+      <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+        <header><h2>{t($language, '添加目录')}</h2><span class="hint">{addDirToken.name}</span></header>
+        <div class="grant-picker">
+          {#each grants.filter((grant) => !addDirToken?.grant_ids.includes(grant.id)) as grant (grant.id)}
+            <label class="check-row">
+              <input type="checkbox" bind:group={addDirSelected} value={grant.id} />
+              <span>{grant.label}</span>
+              <span class="mode">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+            </label>
+          {/each}
+        </div>
+        <footer>
+          <button type="button" onclick={() => (addDirToken = null)}>{t($language, '取消')}</button>
+          <button type="button" class="primary" disabled={busy || addDirSelected.length === 0} onclick={() => void confirmAddDir()}>
+            {t($language, '添加')}
+          </button>
+        </footer>
+      </div>
+    </div>
+  {/if}
+
+  {#if detailsToken}
+    <div class="backdrop nested" role="presentation" onclick={() => (detailsToken = null)}>
+      <div class="dialog small wide" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+        <header>
+          <h2>{t($language, '令牌详情')}</h2>
+          <span class="hint">{detailsToken.name} · {detailsToken.prefix}…</span>
+        </header>
+        {#if detailsBusy}<p class="hint">{t($language, '加载中…')}</p>{/if}
+        <div class="details">
+          {#each details as entry, index (index)}
+            <div class="detail-row">
+              <span>{formatDate(entry.created_at)}</span>
+              <span>{entry.op}</span>
+              <span class="path">{entry.path ?? '—'}</span>
+              <span>{entry.ip ?? '—'}</span>
+              <span>{formatBytes(entry.bytes)}</span>
+            </div>
+          {:else}
+            {#if !detailsBusy}<p class="hint">{t($language, '还没有访问记录。')}</p>{/if}
+          {/each}
+        </div>
+        <footer><button type="button" onclick={() => (detailsToken = null)}>{t($language, '关闭')}</button></footer>
+      </div>
+    </div>
+  {/if}
+
+  {#if newToken}
+    <div class="backdrop nested" role="presentation">
+      <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true">
+        <header><h2>{rotated ? t($language, '令牌已轮换') : t($language, '令牌已创建')}</h2></header>
+        <p class="hint">{t($language, '令牌只显示这一次')}</p>
+        <code class="token-value">{newToken}</code>
+        <div class="token-actions">
+          <button type="button" class="secondary" onclick={() => void copyToken()}>
+            {copied ? t($language, '已复制') : t($language, '复制令牌')}
+          </button>
+          <button type="button" class="primary" onclick={() => void copyInvite()}>
+            {copied ? t($language, '已复制') : t($language, '复制邀请信息')}
+          </button>
+        </div>
+        <footer><button type="button" class="secondary" onclick={() => (newToken = '')}>{t($language, '关闭')}</button></footer>
+      </div>
+    </div>
+  {/if}
+{/if}
+
+<style>
+  .backdrop { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 24px; background: var(--scrim); }
+  .backdrop.nested { z-index: 95; }
+  .dialog { display: grid; width: min(820px, 100%); max-height: calc(100vh - 48px); overflow: auto; gap: 14px; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-2); }
+  .dialog.small { width: min(520px, 100%); }
+  .dialog.small.wide { width: min(680px, 100%); }
+  header { display: flex; align-items: flex-start; gap: 12px; }
+  header h2 { margin: 0; font-size: 1.15rem; }
+  header p, .hint { margin: 4px 0 0; color: var(--text-2); font-size: .85rem; }
+  .icon { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; }
+  .section-head { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
+  .section-head h3 { margin: 0; font-size: .95rem; }
+  .add-button { height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
+  .list { display: grid; gap: 8px; }
+  .grant-row, .token-card { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+  .grant-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+  .meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
+  .meta strong { font-size: 13px; }
+  .path, .count { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
+  .token-card { padding: 10px 12px; display: grid; gap: 8px; }
+  .token-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .token-head strong { font-size: 13px; }
+  code { font-size: 12px; color: var(--text-2); }
+  .link { border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: 12px; }
+  .days-input { width: 70px; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); }
+  .token-grants { display: grid; gap: 4px; border-top: 1px solid var(--border); padding-top: 8px; }
+  .token-grant { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .mode { color: var(--success); font-size: 12px; }
+  .add-dir { justify-self: start; border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: 12px; padding: 2px 0; }
+  footer { display: flex; justify-content: flex-end; gap: 8px; }
+  footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
+  footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
+  footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+  .field { display: grid; gap: 6px; }
+  .field > span { color: var(--text-2); font-size: .85rem; }
+  input, select { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
+  .grant-picker { display: grid; gap: 4px; max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
+  .check-row { display: flex; align-items: center; gap: 8px; padding: 6px; font-size: 12px; }
+  .details { display: grid; gap: 2px; max-height: 320px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
+  .detail-row { display: grid; grid-template-columns: 120px 70px minmax(0, 1fr) 120px 80px; gap: 8px; font-size: 11px; color: var(--text-2); padding: 4px 6px; }
+  .token-value { padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow-wrap: anywhere; }
+  .token-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .token-actions button { padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
+  .token-actions .primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .token-actions .secondary { background: var(--surface); color: var(--text); }
+</style>
