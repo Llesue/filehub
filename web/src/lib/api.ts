@@ -682,6 +682,17 @@ export const api = {
     }, csrf);
   },
 
+  remoteUpdateMountMode(
+    id: number,
+    mode: 'ro' | 'rw',
+    csrf: string,
+  ): Promise<{ id: number; mode: 'ro' | 'rw' }> {
+    return request(`/remote/mounts/${id}/mode`, {
+      method: 'PATCH',
+      body: JSON.stringify({ mode }),
+    }, csrf);
+  },
+
   remoteRenameMountToken(
     id: number,
     name: string,

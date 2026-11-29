@@ -24,6 +24,7 @@
 
   type Group = {
     key: string;
+    online: boolean;
     name: string;
     baseUrl: string;
     version: string;
@@ -48,6 +49,7 @@
   type AvailableGrant = { id: number; label: string; mode: 'ro' | 'rw'; mounted: boolean };
   let availableByGroup = $state<Record<string, AvailableGrant[]>>({});
   let attachBusy = $state(false);
+  let backdropPressed = $state(false);
 
   let wizardStep = $state<1 | 2>(1);
   let wizardUrl = $state('');
@@ -79,6 +81,7 @@
       } else {
         result[key] = {
           key,
+          online: mount.state === 'online',
           name: mount.token_name || mount.token_prefix || t($language, '远程令牌'),
           baseUrl: mount.base_url,
           version: '',
@@ -88,6 +91,7 @@
       }
     }
     for (const group of Object.values(result)) {
+      group.online = group.mounts.some((mount) => mount.state === 'online');
       group.version = group.mounts.find((mount) => mount.peer_version)?.peer_version ?? '';
     }
     return Object.values(result);
@@ -202,6 +206,20 @@
     }
   }
 
+  function focusInput(node: HTMLInputElement): void {
+    node.focus();
+    node.select();
+  }
+
+  function backdropDown(event: PointerEvent): void {
+    backdropPressed = event.target === event.currentTarget;
+  }
+
+  function backdropClick(event: MouseEvent, close: () => void): void {
+    if (backdropPressed && event.target === event.currentTarget) close();
+    backdropPressed = false;
+  }
+
   function beginGroupRename(group: Group): void {
     editingGroupKey = group.key;
     editingGroupName = group.name;
@@ -227,6 +245,17 @@
     const token = value.match(/fhfed_[A-Za-z0-9_-]+/);
     if (url) wizardUrl = url[0].replace(/[),.;]+$/, '');
     if (token) wizardToken = token[0];
+  }
+
+  async function toggleMode(mount: RemoteMount): Promise<void> {
+    const next = mount.mode === 'rw' ? 'ro' : 'rw';
+    error = '';
+    try {
+      await api.remoteUpdateMountMode(mount.id, next, csrf);
+      mounts = mounts.map((item) => (item.id === mount.id ? { ...item, mode: next } : item));
+    } catch (value) {
+      error = message(value);
+    }
   }
 
   async function confirmRemove(): Promise<void> {
@@ -333,7 +362,12 @@
 </script>
 
 {#if open}
-  <div class="backdrop" role="presentation" onclick={onClose}>
+  <div
+    class="backdrop"
+    role="presentation"
+    onpointerdown={backdropDown}
+    onclick={(event) => backdropClick(event, onClose)}
+  >
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div
       class="dialog"
@@ -365,6 +399,7 @@
                 <input
                   class="alias-input"
                   bind:value={editingGroupName}
+                  use:focusInput
                   onblur={() => void finishGroupRename(group)}
                   onkeydown={(event) => {
                     if (event.key === 'Enter') event.currentTarget.blur();
@@ -387,6 +422,9 @@
               {#if group.addresses.length > 1}
                 <span class="addr-count">+{group.addresses.length - 1}</span>
               {/if}
+              <span class="badge" class:online-badge={group.online} class:offline-badge={!group.online}>
+                {group.online ? t($language, '在线') : t($language, '离线')}
+              </span>
               {#if group.version}<span class="badge">v{group.version}</span>{/if}
               {#if ping !== undefined}
                 <span
@@ -406,6 +444,7 @@
                   <input
                     class="alias-input"
                     bind:value={editingAlias}
+                    use:focusInput
                     onblur={() => void finishRename(mount)}
                     onkeydown={(event) => {
                       if (event.key === 'Enter') event.currentTarget.blur();
@@ -420,13 +459,15 @@
                     {mount.alias}<Icon name="pencil" size={12} />
                   </button>
                 {/if}
-                <span class="badge" class:rw={mount.mode === 'rw'}>{mount.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
-                <span class:online={mount.state === 'online'} class:offline={mount.state !== 'online'}>
-                  {mount.state === 'online' ? t($language, '在线') : t($language, '离线')}
-                </span>
                 {#if formatCache(mount.thumb_cache_bytes)}
                   <span class="cache">{t($language, '缩略图缓存')} {formatCache(mount.thumb_cache_bytes)}</span>
                 {/if}
+                <button
+                  type="button"
+                  class="badge mode-toggle"
+                  title={t($language, '切换读写/只读')}
+                  onclick={() => void toggleMode(mount)}
+                >{mount.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</button>
                 <button type="button" class="danger" onclick={() => (removeTarget = mount)}>
                   {t($language, '断开挂载')}
                 </button>
@@ -438,7 +479,6 @@
                 <span class="badge" class:rw={grant.mode === 'rw'}>
                   {grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
                 </span>
-                <span class="online">{t($language, '在线')}</span>
                 <button
                   type="button"
                   class="add-mount"
@@ -569,7 +609,11 @@
     <div
       class="backdrop nested"
       role="presentation"
-      onclick={() => (addressGroup = null)}
+      onpointerdown={backdropDown}
+      onclick={(event) => {
+        backdropClick(event, () => (addressGroup = null));
+        event.stopPropagation();
+      }}
       onkeydown={() => {}}
     >
       <div
@@ -661,8 +705,9 @@
   .alias-input { min-width: 120px; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font-size: 12px; }
   .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: 11px; }
   .badge.rw { color: var(--success); }
-  .online { color: var(--success); font-size: 12px; }
-  .offline { color: var(--danger); font-size: 12px; }
+  .badge.online-badge { color: var(--success); }
+  .badge.offline-badge { color: var(--danger); }
+  .mode-toggle { border: 0; cursor: pointer; }
   .cache { color: var(--text-2); font-size: 12px; }
   .danger { margin-left: auto; border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
   .add-mount { margin-left: auto; border: none; background: transparent; color: var(--success); cursor: pointer; font-size: 12px; }

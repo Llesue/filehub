@@ -682,6 +682,33 @@ impl Db {
         .await
     }
 
+    pub async fn federation_set_mount_mode(
+        &self,
+        id: i64,
+        user_id: i64,
+        mode: &str,
+    ) -> anyhow::Result<bool> {
+        let mode = mode.to_owned();
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let changed = transaction.execute(
+                "UPDATE federation_mounts SET mode = ?1 WHERE id = ?2 AND user_id = ?3",
+                params![mode, id, user_id],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            transaction.execute(
+                "UPDATE user_roots SET read_only = ?1 \
+                 WHERE id = (SELECT root_id FROM federation_mounts WHERE id = ?2 AND user_id = ?3)",
+                params![(mode != "rw") as i64, id, user_id],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn federation_create_mount(
         &self,

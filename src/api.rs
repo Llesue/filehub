@@ -84,6 +84,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             axum::routing::patch(crate::federation::mounts::rename_token),
         )
         .route(
+            "/remote/mounts/{id}/mode",
+            axum::routing::patch(crate::federation::mounts::update_mode),
+        )
+        .route(
             "/remote/mounts/{id}/avatar",
             get(crate::federation::mounts::avatar),
         )

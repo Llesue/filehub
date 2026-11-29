@@ -53,6 +53,7 @@
   let newToken = $state('');
   let rotated = $state(false);
   let copied = $state(false);
+  let backdropPressed = $state(false);
 
   $effect(() => {
     if (!open) {
@@ -69,6 +70,20 @@
     }
     void load();
   });
+
+  function focusInput(node: HTMLInputElement): void {
+    node.focus();
+    node.select();
+  }
+
+  function backdropDown(event: PointerEvent): void {
+    backdropPressed = event.target === event.currentTarget;
+  }
+
+  function backdropClick(event: MouseEvent, close: () => void): void {
+    if (backdropPressed && event.target === event.currentTarget) close();
+    backdropPressed = false;
+  }
 
   function message(value: unknown): string {
     if (value instanceof ApiError) return value.message;
@@ -121,7 +136,9 @@
     error = '';
     try {
       const result = await api.list(grantRoot, grantBrowsePath, 'name', 'asc', false);
-      grantBrowseDirs = result.entries.filter((entry) => entry.is_dir).map((entry) => entry.name);
+      grantBrowseDirs = result.entries
+        .filter((entry) => entry.is_dir && !entry.is_symlink)
+        .map((entry) => entry.name);
     } catch (value) {
       error = message(value);
     } finally {
@@ -348,7 +365,12 @@
 </script>
 
 {#if open}
-  <div class="backdrop" role="presentation" onclick={onClose}>
+  <div
+    class="backdrop"
+    role="presentation"
+    onpointerdown={backdropDown}
+    onclick={(event) => backdropClick(event, onClose)}
+  >
     <div
       class="dialog"
       role="dialog"
@@ -410,6 +432,7 @@
                   type="number"
                   min="0"
                   bind:value={editingDays}
+                  use:focusInput
                   onblur={() => void finishExpiry(token)}
                   onkeydown={(event) => {
                     if (event.key === 'Enter') event.currentTarget.blur();
@@ -435,14 +458,16 @@
             <div class="token-grants">
               {#each token.grant_ids as grantId (grantId)}
                 <div class="token-grant">
-                  <span>{grantLabelOf(grantId)}</span>
-                  <span class="mode">{grantModeOf(grantId) === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
-                  <button
-                    type="button"
-                    class="danger"
-                    disabled={busy}
-                    onclick={() => void removeTokenGrant(token, grantId)}
-                  >{t($language, '删除')}</button>
+                  <span class="token-grant-name">{grantLabelOf(grantId)}</span>
+                  <div class="token-grant-actions">
+                    <span class="mode">{grantModeOf(grantId) === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+                    <button
+                      type="button"
+                      class="danger"
+                      disabled={busy}
+                      onclick={() => void removeTokenGrant(token, grantId)}
+                    >{t($language, '删除')}</button>
+                  </div>
                 </div>
               {/each}
               <button type="button" class="add-dir" onclick={() => openAddDir(token)}>
@@ -460,7 +485,12 @@
   </div>
 
   {#if grantOpen}
-    <div class="backdrop nested" role="presentation" onclick={() => (grantOpen = false)}>
+    <div
+      class="backdrop nested"
+      role="presentation"
+      onpointerdown={backdropDown}
+      onclick={(event) => backdropClick(event, () => (grantOpen = false))}
+    >
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
         <header><h2>{t($language, '添加授权目录')}</h2></header>
         <label class="field"><span>{t($language, '根目录')}</span>
@@ -502,7 +532,12 @@
   {/if}
 
   {#if tokenOpen}
-    <div class="backdrop nested" role="presentation" onclick={() => (tokenOpen = false)}>
+    <div
+      class="backdrop nested"
+      role="presentation"
+      onpointerdown={backdropDown}
+      onclick={(event) => backdropClick(event, () => (tokenOpen = false))}
+    >
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
         <header><h2>{t($language, '添加访问令牌')}</h2></header>
         <label class="field"><span>{t($language, '名称')}</span><input bind:value={tokenName} /></label>
@@ -529,7 +564,12 @@
   {/if}
 
   {#if addDirToken}
-    <div class="backdrop nested" role="presentation" onclick={() => (addDirToken = null)}>
+    <div
+      class="backdrop nested"
+      role="presentation"
+      onpointerdown={backdropDown}
+      onclick={(event) => backdropClick(event, () => (addDirToken = null))}
+    >
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
         <header><h2>{t($language, '添加目录')}</h2><span class="hint">{addDirToken.name}</span></header>
         <div class="grant-picker">
@@ -560,7 +600,12 @@
   {/if}
 
   {#if detailsToken}
-    <div class="backdrop nested" role="presentation" onclick={() => (detailsToken = null)}>
+    <div
+      class="backdrop nested"
+      role="presentation"
+      onpointerdown={backdropDown}
+      onclick={(event) => backdropClick(event, () => (detailsToken = null))}
+    >
       <div class="dialog small wide" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
         <header>
           <h2>{t($language, '令牌详情')}</h2>
@@ -586,17 +631,24 @@
   {/if}
 
   {#if grantBrowseOpen}
-    <div class="backdrop picker" role="presentation" onclick={() => (grantBrowseOpen = false)}>
+    <div
+      class="backdrop picker"
+      role="presentation"
+      onpointerdown={backdropDown}
+      onclick={(event) => backdropClick(event, () => (grantBrowseOpen = false))}
+    >
       <div class="dialog picker-dialog" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
         <div class="picker-path">
           <code>/{grantBrowsePath}</code>
           <Icon name="chevrons-down" size={18} />
         </div>
         <div class="picker-list">
-          <button type="button" class="picker-row" onclick={grantBrowseUp}>
-            <Icon name="folder" size={20} />
-            <span>.. {t($language, '上一级')} ..</span>
-          </button>
+          {#if grantBrowsePath}
+            <button type="button" class="picker-row" onclick={grantBrowseUp}>
+              <Icon name="folder" size={20} />
+              <span>.. {t($language, '上一级')} ..</span>
+            </button>
+          {/if}
           {#each grantBrowseDirs as name (name)}
             <button type="button" class="picker-row" onclick={() => grantBrowseInto(name)}>
               <Icon name="folder" size={20} />
@@ -604,7 +656,7 @@
             </button>
           {/each}
           {#if grantBrowseDirs.length === 0}
-            <p class="hint">{t($language, '没有子目录')}</p>
+            <p class="hint picker-empty">{t($language, '没有子目录')}</p>
           {/if}
         </div>
         <footer>
@@ -652,7 +704,8 @@
   .add-button { height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   .list { display: grid; gap: 8px; }
   .grant-row, .token-card { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
-  .grant-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+  .grant-row { display: flex; align-items: baseline; gap: 10px; padding: 10px 12px; }
+  .grant-row .meta { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; }
   .meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
   .meta strong { font-size: 14px; font-weight: 600; }
   .path, .count { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
@@ -666,6 +719,8 @@
   .days-input { width: 70px; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); }
   .token-grants { display: grid; gap: 4px; border-top: 1px solid var(--border); padding-top: 8px; }
   .token-grant { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .token-grant-name { flex: 1; min-width: 0; }
+  .token-grant-actions { display: flex; align-items: center; gap: 10px; margin-left: auto; }
   .mode { color: var(--success); font-size: 12px; }
   .add-dir { justify-self: start; border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: 12px; padding: 2px 0; }
   footer { display: flex; justify-content: flex-end; gap: 8px; }
@@ -685,6 +740,7 @@
   .picker-row:hover { background: var(--hover); }
   .picker-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .picker-dialog footer { padding: 14px 20px; background: var(--surface); }
+  .picker-empty { padding: 16px 20px; }
   .field > span { color: var(--text-2); font-size: .85rem; }
   input, select { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
   .grant-picker { display: grid; gap: 4px; max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }

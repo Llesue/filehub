@@ -1801,6 +1801,39 @@ pub struct RenameMountRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct MountModeRequest {
+    mode: String,
+}
+
+pub async fn update_mode(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(request): Json<MountModeRequest>,
+) -> Result<Json<Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
+    require_outbound(&state, &current.user)?;
+    if !matches!(request.mode.as_str(), "ro" | "rw") {
+        return Err(AppError::bad_request("mode must be ro or rw"));
+    }
+    let changed = state
+        .db
+        .federation_set_mount_mode(id, current.user.id, &request.mode)
+        .await
+        .map_err(AppError::internal)?;
+    if !changed {
+        return Err(AppError::NotFound);
+    }
+    state.events.publish(
+        "roots.changed",
+        Some(current.user.id),
+        json!({ "user_id": current.user.id }),
+    );
+    Ok(Json(json!({ "id": id, "mode": request.mode })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct RenameTokenRequest {
     name: String,
 }
