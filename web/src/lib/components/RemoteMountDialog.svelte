@@ -384,7 +384,7 @@
             {/each}
             {#if group.mounts.length > 0}
               <button type="button" class="add-grant" onclick={() => void openAttach(group)}>
-                {t($language, '添加挂载')}
+                + {t($language, '添加挂载')}
               </button>
             {/if}
           </section>
@@ -396,11 +396,11 @@
           <button type="button" onclick={onClose}>{t($language, '关闭')}</button>
           <button
             type="button"
-            class="primary"
+            class="add-button"
             onclick={() => {
               resetWizard();
               view = 'wizard';
-            }}>{t($language, '添加挂载')}</button
+            }}>+ {t($language, '添加挂载')}</button
           >
         </footer>
       {:else if view === 'attach'}
@@ -571,8 +571,14 @@
   .server { color: var(--text-2); font-size: .85rem; overflow-wrap: anywhere; }
   .plus { border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-2); cursor: pointer; padding: 1px 7px; }
   .link { margin-left: auto; border: none; background: transparent; color: var(--accent-text); cursor: pointer; }
-  .mount-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-top: 1px solid var(--border); flex-wrap: wrap; }
-  .mount-row:first-of-type { border-top: none; }
+  .mount-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
   .alias { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; }
   .alias-input { min-width: 120px; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); }
   .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: .75rem; }
@@ -581,10 +587,20 @@
   .offline { color: var(--danger); font-size: .8rem; }
   .cache { color: var(--text-2); font-size: .78rem; }
   .danger { margin-left: auto; border: none; background: transparent; color: var(--danger); cursor: pointer; }
-  .add-grant { border: none; background: transparent; color: var(--text-2); cursor: pointer; padding: 6px 12px; text-align: left; }
+  .add-grant {
+    align-self: flex-start;
+    padding: 8px 14px;
+    border: 0;
+    background: transparent;
+    color: var(--accent-text);
+    font-size: 12.5px;
+    cursor: pointer;
+    text-align: left;
+  }
   footer { display: flex; justify-content: flex-end; gap: 8px; }
   footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+  footer .add-button { border: 1px solid var(--border); background: var(--surface); color: var(--text); }
   .hint, .error { margin: 0; color: var(--text-2); font-size: .85rem; }
   .error { color: var(--danger); }
   .field { display: grid; gap: 6px; }
