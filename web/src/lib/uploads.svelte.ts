@@ -1,4 +1,5 @@
 import { get } from 'svelte/store';
+import { SvelteMap } from 'svelte/reactivity';
 import { ApiError, api, type UploadStatus } from './api';
 import { language, t } from './i18n';
 
@@ -50,6 +51,7 @@ interface UploadCallbacks {
 }
 
 const CONCURRENCY = 3;
+const CHUNK_CONCURRENCY = 3;
 const MAX_RETRIES = 3;
 
 function joinPath(base: string, name: string): string {
@@ -395,25 +397,57 @@ class UploadManager {
     item.receivedBytes = this.receivedBytes(item, received);
 
     if (file.size > 0) {
+      const pending: number[] = [];
       for (let index = 0; index < item.totalChunks; index += 1) {
-        if (signal.aborted || item.status !== 'uploading') throw abortError();
-        const start = index * item.chunkSize;
-        const end = Math.min(start + item.chunkSize, file.size);
-        if (!received.has(index)) {
-          await api.uploadChunk(
-            item.uploadId ?? '',
-            index,
-            file.slice(start, end),
-            this.getCsrf(),
-            signal,
-            (loaded) => {
-              if (item.status === 'uploading') item.currentBytes = loaded;
-            },
-          );
-          item.receivedBytes += end - start;
-          item.currentBytes = 0;
-        }
+        if (!received.has(index)) pending.push(index);
       }
+      const inflight = new SvelteMap<number, number>();
+      let cursor = 0;
+      let failed: unknown = null;
+      const updateInflight = (): void => {
+        let loaded = 0;
+        for (const bytes of inflight.values()) loaded += bytes;
+        if (item.status === 'uploading') item.currentBytes = loaded;
+      };
+      const worker = async (): Promise<void> => {
+        while (failed === null) {
+          if (signal.aborted || item.status !== 'uploading') throw abortError();
+          const position = cursor;
+          cursor += 1;
+          if (position >= pending.length) return;
+          const index = pending[position];
+          if (index === undefined) return;
+          const start = index * item.chunkSize;
+          const end = Math.min(start + item.chunkSize, file.size);
+          inflight.set(index, 0);
+          try {
+            await api.uploadChunk(
+              item.uploadId ?? '',
+              index,
+              file.slice(start, end),
+              this.getCsrf(),
+              signal,
+              (loaded) => {
+                inflight.set(index, Math.min(loaded, end - start));
+                updateInflight();
+              },
+            );
+            item.receivedBytes += end - start;
+          } catch (error) {
+            failed ??= error;
+            throw error;
+          } finally {
+            inflight.delete(index);
+            updateInflight();
+          }
+        }
+      };
+      const results = await Promise.allSettled(
+        Array.from({ length: Math.min(CHUNK_CONCURRENCY, pending.length) }, () => worker()),
+      );
+      item.currentBytes = 0;
+      const rejection = results.find((result) => result.status === 'rejected');
+      if (rejection) throw rejection.reason;
     }
 
     if (signal.aborted || item.status !== 'uploading') throw abortError();

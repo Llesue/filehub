@@ -1932,20 +1932,13 @@ pub async fn upload_chunk(
             return Err(error);
         }
 
-        if let Some(value) = upload.chunk_bitmap.get_mut(byte_index) {
-            *value |= bit;
-        }
-        upload.received = received_bytes(&upload);
-        state
+        let (received, bitmap) = state
             .db
-            .update_upload_progress(
-                &upload.id,
-                current.user.id,
-                upload.received,
-                upload.chunk_bitmap.clone(),
-            )
+            .mark_upload_chunk(&upload.id, current.user.id, index)
             .await
             .map_err(AppError::internal)?;
+        upload.received = received;
+        upload.chunk_bitmap = bitmap;
     }
 
     Ok(Json(json!({
@@ -2519,27 +2512,6 @@ fn received_chunks(upload: &UploadSession) -> Vec<i64> {
         }
     }
     received
-}
-
-fn received_bytes(upload: &UploadSession) -> i64 {
-    let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
-    let mut total = 0_i64;
-    for index in 0..chunks {
-        let byte = (index / 8) as usize;
-        let bit = 1_u8 << (index % 8);
-        if upload
-            .chunk_bitmap
-            .get(byte)
-            .is_some_and(|value| value & bit != 0)
-        {
-            total += if index == chunks - 1 {
-                upload.total_size - index * upload.chunk_size
-            } else {
-                upload.chunk_size
-            };
-        }
-    }
-    total
 }
 
 pub(crate) fn validate_filename(filename: &str) -> Result<String, AppError> {

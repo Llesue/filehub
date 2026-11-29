@@ -18,6 +18,7 @@
 - Copy, move and upload progress show the transfer speed; the cancel action sits below the progress bar.
 - Media, archives and other pre-compressed downloads skip gzip, and byte sizes scale automatically from KB through TB.
 - Copying to a remote directory uploads 8 MB chunks over three parallel requests, so large files are no longer capped by per-chunk round trips.
+- Browser uploads also send three 8 MB chunks in parallel per file, so a single large upload is no longer limited to one request at a time.
 
 ### Fixed
 

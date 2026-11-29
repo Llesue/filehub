@@ -1614,13 +1614,14 @@ impl Db {
     ///
     /// Concurrent chunk PUTs would otherwise write back stale bitmap copies and
     /// drop the bits set by other requests, which makes `complete_upload` fail
-    /// even though every chunk reached the peer.
+    /// even though every chunk reached the server. Returns the merged bitmap
+    /// and byte count so callers can answer without a second read.
     pub async fn mark_upload_chunk(
         &self,
         id: &str,
         user_id: i64,
         chunk_index: i64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(i64, Vec<u8>)> {
         let id = id.to_owned();
         self.call_serialized(move |connection| {
             // A deferred transaction would read first and then fail with
@@ -1667,7 +1668,7 @@ impl Db {
                 params![received, bitmap, unix_now(), id, user_id],
             )?;
             transaction.commit()?;
-            Ok(())
+            Ok((received, bitmap))
         })
         .await
     }

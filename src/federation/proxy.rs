@@ -514,29 +514,9 @@ pub async fn upload_chunk(
         .put_chunk(peer_id, index, body.to_vec())
         .await
         .map_err(|error| error.into_app())?;
-    let mut bitmap = upload.chunk_bitmap.clone();
-    let byte = (index / 8) as usize;
-    if let Some(value) = bitmap.get_mut(byte) {
-        *value |= 1_u8 << (index % 8);
-    }
-    let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
-    let received = (0..chunks)
-        .filter(|chunk| {
-            bitmap
-                .get((chunk / 8) as usize)
-                .is_some_and(|value| value & (1_u8 << (chunk % 8)) != 0)
-        })
-        .map(|chunk| {
-            if chunk == chunks - 1 {
-                upload.total_size - chunk * upload.chunk_size
-            } else {
-                upload.chunk_size
-            }
-        })
-        .sum::<i64>();
-    state
+    let (received, _) = state
         .db
-        .update_upload_progress(&upload.id, user_id, received, bitmap.clone())
+        .mark_upload_chunk(&upload.id, user_id, index as i64)
         .await
         .map_err(AppError::internal)?;
     Ok(Json(json!({

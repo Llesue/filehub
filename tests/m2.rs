@@ -228,6 +228,87 @@ async fn list_download_range_and_etag() {
 }
 
 #[tokio::test]
+async fn upload_chunks_in_parallel_merge_the_bitmap() {
+    let app = setup_app().await;
+    const CHUNK: usize = 1024 * 1024;
+    let create = send_json(
+        &app.router,
+        Method::POST,
+        "/api/v1/uploads",
+        Some(&app.cookie),
+        Some(&app.csrf),
+        json!({
+            "root": app.root_id,
+            "path": "",
+            "filename": "parallel-local.bin",
+            "total_size": 3 * CHUNK,
+            "chunk_size": CHUNK,
+        }),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::OK);
+    let upload_id = json_body(create).await["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let chunk0 = vec![1_u8; CHUNK];
+    let chunk1 = vec![2_u8; CHUNK];
+    let chunk2 = vec![3_u8; CHUNK];
+    let uri0 = format!("/api/v1/uploads/{upload_id}/chunks/0");
+    let uri1 = format!("/api/v1/uploads/{upload_id}/chunks/1");
+    let uri2 = format!("/api/v1/uploads/{upload_id}/chunks/2");
+    let (first, second, third) = tokio::join!(
+        send_bytes(
+            &app.router,
+            Method::PUT,
+            &uri0,
+            Some(&app.cookie),
+            Some(&app.csrf),
+            chunk0.clone(),
+        ),
+        send_bytes(
+            &app.router,
+            Method::PUT,
+            &uri1,
+            Some(&app.cookie),
+            Some(&app.csrf),
+            chunk1.clone(),
+        ),
+        send_bytes(
+            &app.router,
+            Method::PUT,
+            &uri2,
+            Some(&app.cookie),
+            Some(&app.csrf),
+            chunk2.clone(),
+        ),
+    );
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(third.status(), StatusCode::OK);
+
+    let complete = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/api/v1/uploads/{upload_id}/complete"),
+        Some(&app.cookie),
+        Some(&app.csrf),
+        json!({}),
+    )
+    .await;
+    assert_eq!(complete.status(), StatusCode::OK);
+
+    let mut expected = chunk0;
+    expected.extend(chunk1);
+    expected.extend(chunk2);
+    assert_eq!(
+        std::fs::read(app.home.join("parallel-local.bin")).unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
 async fn upload_resume_delete_and_zip() {
     let app = setup_app().await;
 
