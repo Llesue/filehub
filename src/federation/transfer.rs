@@ -22,6 +22,7 @@ const COPY_BUFFER: usize = 256 * 1024;
 #[derive(Debug)]
 struct Entry {
     relative: String,
+    source: String,
     is_dir: bool,
     size: u64,
 }
@@ -45,6 +46,7 @@ fn basename(path: &str) -> Result<&str, AppError> {
 
 fn collect_local(
     absolute: &Path,
+    source: &str,
     relative: &str,
     entries: &mut Vec<Entry>,
     depth: usize,
@@ -59,6 +61,7 @@ fn collect_local(
     if metadata.is_dir() {
         entries.push(Entry {
             relative: relative.to_owned(),
+            source: source.to_owned(),
             is_dir: true,
             size: 0,
         });
@@ -73,11 +76,19 @@ fn collect_local(
                 .to_str()
                 .ok_or_else(|| AppError::invalid_path("non-UTF-8 file name"))?;
             let child_relative = join(relative, name);
-            collect_local(&child.path(), &child_relative, entries, depth + 1)?;
+            let child_source = join(source, name);
+            collect_local(
+                &child.path(),
+                &child_source,
+                &child_relative,
+                entries,
+                depth + 1,
+            )?;
         }
     } else if metadata.is_file() {
         entries.push(Entry {
             relative: relative.to_owned(),
+            source: source.to_owned(),
             is_dir: false,
             size: metadata.len(),
         });
@@ -107,6 +118,7 @@ async fn collect_remote(
     if !is_dir {
         entries.push(Entry {
             relative: relative.to_owned(),
+            source: path.to_owned(),
             is_dir: false,
             size: stat.get("size").and_then(Value::as_u64).unwrap_or(0),
         });
@@ -114,6 +126,7 @@ async fn collect_remote(
     }
     entries.push(Entry {
         relative: relative.to_owned(),
+        source: path.to_owned(),
         is_dir: true,
         size: 0,
     });
@@ -148,6 +161,7 @@ async fn collect_remote(
                 }
                 entries.push(Entry {
                     relative: child_relative,
+                    source: child_path,
                     is_dir: false,
                     size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
                 });
@@ -492,9 +506,10 @@ pub(crate) async fn run(
                 crate::authz::resolve(&state, user_id, source_root.id, path, false).await?;
             let absolute = resolved.absolute.clone();
             let entry_name = name.clone();
+            let source_relative = resolved.relative.clone();
             let collected = tokio::task::spawn_blocking(move || {
                 let mut collected = Vec::new();
-                collect_local(&absolute, &entry_name, &mut collected, 0)?;
+                collect_local(&absolute, &source_relative, &entry_name, &mut collected, 0)?;
                 Ok::<Vec<Entry>, AppError>(collected)
             })
             .await
@@ -520,7 +535,7 @@ pub(crate) async fn run(
         };
         if let Err(error) = ensure_destination_dir(&state, user_id, &dest_root, &relative).await {
             failed.push(json!({
-                "source": entry.relative,
+                "source": entry.source,
                 "target": relative,
                 "status": "failed",
                 "error": error.to_string(),
@@ -541,7 +556,7 @@ pub(crate) async fn run(
             user_id,
             &source_root,
             &dest_root,
-            &entry.relative,
+            &entry.source,
             &relative,
             entry.size,
             &mut copied,
@@ -556,7 +571,7 @@ pub(crate) async fn run(
             Err(AppError::Cancelled) => return Err(AppError::Cancelled),
             Err(error) => {
                 failed.push(json!({
-                    "source": entry.relative,
+                    "source": entry.source,
                     "target": relative,
                     "status": "failed",
                     "error": error.to_string(),

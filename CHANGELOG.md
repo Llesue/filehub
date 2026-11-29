@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Copying or moving a file from a subdirectory now keeps the full source path instead of using only its file name, which previously failed with `NOT_FOUND` on remote and local transfers.
 - Transfer failures now include per-file reasons and error codes, shown in a persistent notice instead of only a failed count.
 - Grant names use normal weight, token grant names are secondary, and revoked grants no longer remain in access tokens.
 

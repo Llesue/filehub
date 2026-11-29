@@ -942,6 +942,76 @@ async fn federation_contract_round_trip() {
         b"peer body"
     );
 
+    let remote_nested = peer_instance
+        ._dir
+        .path()
+        .join("users/admin/shared/nested/from-peer-nested.txt");
+    std::fs::create_dir_all(remote_nested.parent().unwrap()).unwrap();
+    std::fs::write(&remote_nested, b"nested peer body").unwrap();
+    let nested_back = send_json(
+        &mount_instance.router,
+        Method::POST,
+        "/api/v1/fs/transfer-jobs",
+        Some(&mount_instance.cookie),
+        Some(&mount_instance.csrf),
+        json!({
+            "source_root": remote_root,
+            "paths": ["nested/from-peer-nested.txt"],
+            "dest_root": mount_instance.root_id,
+            "dest_path": "",
+            "move_items": false,
+        }),
+    )
+    .await;
+    assert_eq!(nested_back.status(), StatusCode::OK);
+    let nested_back = json_body(nested_back).await;
+    wait_job(&mount_instance, nested_back["job_id"].as_str().unwrap()).await;
+    assert_eq!(
+        std::fs::read(
+            mount_instance
+                ._dir
+                .path()
+                .join("users/admin/from-peer-nested.txt")
+        )
+        .unwrap(),
+        b"nested peer body"
+    );
+
+    let local_nested = mount_instance
+        ._dir
+        .path()
+        .join("users/admin/nested/local-nested.txt");
+    std::fs::create_dir_all(local_nested.parent().unwrap()).unwrap();
+    std::fs::write(&local_nested, b"nested local body").unwrap();
+    let nested_up = send_json(
+        &mount_instance.router,
+        Method::POST,
+        "/api/v1/fs/transfer-jobs",
+        Some(&mount_instance.cookie),
+        Some(&mount_instance.csrf),
+        json!({
+            "source_root": mount_instance.root_id,
+            "paths": ["nested/local-nested.txt"],
+            "dest_root": remote_root,
+            "dest_path": "",
+            "move_items": false,
+        }),
+    )
+    .await;
+    assert_eq!(nested_up.status(), StatusCode::OK);
+    let nested_up = json_body(nested_up).await;
+    wait_job(&mount_instance, nested_up["job_id"].as_str().unwrap()).await;
+    assert_eq!(
+        std::fs::read(
+            peer_instance
+                ._dir
+                .path()
+                .join("users/admin/shared/local-nested.txt")
+        )
+        .unwrap(),
+        b"nested local body"
+    );
+
     let big_client = reqwest::Client::new();
     let created = big_client
         .post(format!("{}/api/federation/v1/uploads", peer_instance.base))
