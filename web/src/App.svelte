@@ -3390,7 +3390,7 @@
         if (job.status === 'cancelled') {
           throw new Error(t($language, '操作已取消'));
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await new Promise((resolve) => setTimeout(resolve, 250));
       }
     } finally {
       setProgressCancel(null);
@@ -3532,7 +3532,9 @@
         clearDirSizeCache();
         await loadList(destRoot, currentPath);
       }
-      if (failed < pending.entries.length) finishProgress();
+      if (failed < pending.entries.length) {
+        finishProgress(`${formatSize(totalBytes)} · ${t($language, '完成')}`);
+      }
     } catch (error) {
       const reason =
         error instanceof ApiError

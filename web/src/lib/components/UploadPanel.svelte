@@ -18,26 +18,37 @@
   let paused = $derived(items.filter((item) => item.status === 'paused').length);
   let active = $derived(items.filter((item) => item.status === 'uploading').length);
   let queued = $derived(items.filter((item) => item.status === 'queued').length);
-  let speed = $state(0);
-  let smoothedSpeed = 0;
-  let sampleBytes = 0;
-  let sampleAt = 0;
+  let speeds = $state<Record<string, number>>({});
+  // Sampling cache is intentionally non-reactive; the effect publishes rates.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const speedSamples = new Map<string, { bytes: number; at: number; speed: number }>();
 
   $effect(() => {
-    const bytes = doneBytes;
     const now = performance.now();
-    if (sampleAt === 0) {
-      sampleBytes = bytes;
-      sampleAt = now;
-      return;
+    const next: Record<string, number> = {};
+    for (const item of items) {
+      if (item.status !== 'uploading') continue;
+      const bytes = item.receivedBytes + item.currentBytes;
+      const previous = speedSamples.get(item.id);
+      if (!previous) {
+        speedSamples.set(item.id, { bytes, at: now, speed: 0 });
+        continue;
+      }
+      const elapsed = (now - previous.at) / 1000;
+      if (elapsed < 0.4) {
+        if (previous.speed > 0) next[item.id] = previous.speed;
+        continue;
+      }
+      const instant = bytes >= previous.bytes ? (bytes - previous.bytes) / elapsed : 0;
+      const smoothed =
+        previous.speed > 0 ? previous.speed * 0.65 + instant * 0.35 : instant;
+      speedSamples.set(item.id, { bytes, at: now, speed: smoothed });
+      next[item.id] = smoothed;
     }
-    const elapsed = (now - sampleAt) / 1000;
-    if (elapsed < 0.5) return;
-    const instant = bytes >= sampleBytes ? (bytes - sampleBytes) / elapsed : 0;
-    smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.65 + instant * 0.35 : instant;
-    sampleBytes = bytes;
-    sampleAt = now;
-    speed = active > 0 ? smoothedSpeed : 0;
+    for (const id of speedSamples.keys()) {
+      if (!items.some((item) => item.id === id)) speedSamples.delete(id);
+    }
+    speeds = next;
   });
 
   function formatBytes(bytes: number): string {
@@ -61,7 +72,8 @@
     if (item.status === 'queued') return t($language, '排队');
     if (item.status === 'paused') return t($language, '暂停');
     if (item.status === 'error') return t($language, '失败');
-    return `${percentage(item)}%`;
+    const rate = speeds[item.id];
+    return `${percentage(item)}%${rate && rate > 0 ? ` · ${formatRate(rate)}` : ''}`;
   }
 
   function pauseLabel(item: UploadItem): string {
@@ -77,8 +89,7 @@
       <div class="upload-summary">
         <strong>{t($language, '上传文件')}</strong>
         <span
-          >{overall}% · {formatBytes(doneBytes)} / {formatBytes(totalBytes)}{#if speed > 0}
-            · {formatRate(speed)}{/if}
+          >{overall}% · {formatBytes(doneBytes)} / {formatBytes(totalBytes)}
           · {active > 0
             ? `${active} ${t($language, '上传中')}`
             : `${queued} ${t($language, '排队')}`}</span
@@ -231,7 +242,7 @@
     display: grid;
     min-height: 44px;
     align-items: center;
-    grid-template-columns: minmax(0, 1fr) minmax(64px, 1.1fr) 4.4em 72px;
+    grid-template-columns: minmax(0, 1fr) minmax(64px, 1.1fr) 8em 72px;
     gap: 8px;
     border-top: 1px solid var(--border);
   }
