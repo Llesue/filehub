@@ -306,6 +306,53 @@ impl Db {
         .await
     }
 
+    pub async fn federation_update_token_name(
+        &self,
+        id: i64,
+        user_id: i64,
+        name: &str,
+    ) -> anyhow::Result<bool> {
+        let name = name.to_owned();
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let changed = transaction.execute(
+                "UPDATE federation_tokens SET name = ?1 \
+                 WHERE id = ?2 AND user_id = ?3 AND revoked = 0",
+                params![name, id, user_id],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            transaction.execute(
+                "UPDATE federation_mount_tokens SET token_name = ?1, updated_at = ?2 \
+                 WHERE token_key = (\
+                   SELECT token_hash FROM federation_tokens WHERE id = ?3 AND user_id = ?4\
+                 )",
+                params![name, unix_now(), id, user_id],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    pub async fn federation_update_mount_token_name(
+        &self,
+        mount_id: i64,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        let name = name.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE federation_mount_tokens SET token_name = ?1, updated_at = ?2 \
+                 WHERE mount_id = ?3",
+                params![name, unix_now(), mount_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn federation_update_token_expiry(
         &self,
         id: i64,

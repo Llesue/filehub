@@ -171,6 +171,7 @@ async fn presence(
         "instance_id": instance_id,
         "server_version": env!("CARGO_PKG_VERSION"),
         "token_prefix": token_prefix,
+        "token_name": auth.token.name,
         "owner_name": owner.username,
         "avatar_version": preferences.avatar_version,
     });

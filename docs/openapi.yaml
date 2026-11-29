@@ -1716,6 +1716,22 @@ paths:
       responses:
         '200': { description: OK }
   /api/v1/remote/grants/{id}:
+    put:
+      tags: [remote]
+      summary: 修改授权目录名称或权限
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label: { type: string, maxLength: 64 }
+                mode: { type: string, enum: [ro, rw] }
+      responses:
+        '200': { description: OK }
     delete:
       tags: [remote]
       summary: 撤销授权目录
@@ -1748,6 +1764,25 @@ paths:
       responses:
         '200': { description: OK }
   /api/v1/remote/tokens/{id}:
+    patch:
+      tags: [remote]
+      summary: 修改令牌名称、有效期或授权目录
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 64 }
+                grant_ids:
+                  type: array
+                  items: { type: integer, format: int64 }
+                expires_at: { type: integer, format: int64, nullable: true }
+      responses:
+        '200': { description: OK }
     delete:
       tags: [remote]
       summary: 撤销访问令牌

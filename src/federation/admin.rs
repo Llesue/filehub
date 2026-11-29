@@ -127,9 +127,9 @@ pub async fn list_grants(
                     .unwrap_or(&grant.real_path)
                     .trim_start_matches(['/', '\\']);
                 if relative.is_empty() {
-                    root.alias.clone()
+                    "/".to_owned()
                 } else {
-                    format!("{} /{}", root.alias, relative)
+                    format!("/{relative}")
                 }
             })
             .unwrap_or_else(|| grant.real_path.clone());
@@ -173,6 +173,9 @@ pub async fn update_grant(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    if let Some(label) = label {
+        validate_label(label)?;
+    }
     if label.is_none() && mode.is_none() {
         return Err(AppError::bad_request("nothing to update"));
     }
@@ -335,6 +338,7 @@ pub async fn list_tokens(
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateTokenRequest {
+    name: Option<String>,
     grant_ids: Option<Vec<i64>>,
     /// Missing = leave unchanged, null = permanent, number = Unix expiry.
     expires_at: Option<Option<i64>>,
@@ -349,13 +353,30 @@ pub async fn update_token(
     let current = auth::current_user(&state, &headers).await?;
     auth::require_csrf(&current, &headers)?;
     require_share(&state, &current.user)?;
-    if request.grant_ids.is_none() && request.expires_at.is_none() {
+    let name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if name.is_none() && request.grant_ids.is_none() && request.expires_at.is_none() {
         return Err(AppError::bad_request("nothing to update"));
     }
     if let Some(grant_ids) = &request.grant_ids
         && (grant_ids.is_empty() || grant_ids.len() > 100)
     {
         return Err(AppError::bad_request("select 1-100 grants"));
+    }
+    if let Some(name) = name.as_deref() {
+        validate_label(name)?;
+        let changed = state
+            .db
+            .federation_update_token_name(id, current.user.id, name)
+            .await
+            .map_err(AppError::internal)?;
+        if !changed {
+            return Err(AppError::NotFound);
+        }
     }
     if let Some(grant_ids) = &request.grant_ids {
         let changed = state
@@ -377,8 +398,17 @@ pub async fn update_token(
             return Err(AppError::NotFound);
         }
     }
+    if let Some(name) = name.as_deref() {
+        crate::federation::presence::notify_token(
+            &state,
+            id,
+            "token.updated",
+            json!({ "token": id, "token_name": name }),
+        );
+    }
     Ok(Json(json!({
         "id": id,
+        "name": name,
         "grant_ids": request.grant_ids,
         "expires_at": request.expires_at,
     })))

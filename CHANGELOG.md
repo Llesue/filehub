@@ -8,7 +8,7 @@
 - Two-step mount wizard: connect to a server, then select and rename multiple remote folders.
 - Mounted folders show online/offline state and thumbnail cache usage; aliases can be edited in place and unmounting asks for confirmation.
 - Server addresses are managed in a separate dialog and are tried from top to bottom.
-- Remote sharing settings now uses separate dialogs for authorization folders, tokens and adding folders to a token; token expiry can be edited in place and token activity is available from "Details".
+- Remote sharing settings now uses separate dialogs for authorization folders, tokens and adding folders to a token; token and grant names and the token expiry can be edited in place, and token activity is available from "Details".
 
 ### Changed
 

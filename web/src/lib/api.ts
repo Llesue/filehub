@@ -598,6 +598,14 @@ export const api = {
     return request(`/remote/grants/${id}`, { method: 'DELETE' }, csrf);
   },
 
+  remoteRenameGrant(id: number, label: string, csrf: string): Promise<{ id: number; label: string }> {
+    return request(
+      `/remote/grants/${id}`,
+      { method: 'PUT', body: JSON.stringify({ label }) },
+      csrf,
+    );
+  },
+
   remoteTokens(): Promise<{ tokens: RemoteTokenInfo[] }> {
     return request('/remote/tokens');
   },
@@ -638,6 +646,13 @@ export const api = {
     return request(`/remote/tokens/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({ expires_at: expiresAt }),
+    }, csrf);
+  },
+
+  remoteRenameToken(id: number, name: string, csrf: string): Promise<{ id: number; name: string }> {
+    return request(`/remote/tokens/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
     }, csrf);
   },
 

@@ -272,6 +272,28 @@ async fn apply_owner(state: &Arc<AppState>, mount: &super::db::FederationMount, 
     );
 }
 
+async fn apply_token_name(
+    state: &Arc<AppState>,
+    mount: &super::db::FederationMount,
+    value: &Value,
+) {
+    let Some(name) = value.get("token_name").and_then(Value::as_str) else {
+        return;
+    };
+    let _ = state
+        .db
+        .federation_update_mount_token_name(mount.id, name)
+        .await;
+    state.events.publish(
+        "roots.changed",
+        Some(mount.user_id),
+        serde_json::json!({
+            "user_id": mount.user_id,
+            "root_id": mount.root_id,
+        }),
+    );
+}
+
 async fn run_once(
     state: &Arc<AppState>,
     mount: &super::db::FederationMount,
@@ -391,6 +413,7 @@ async fn run_once(
                                     baseline_prefix = Some(prefix.to_owned());
                                 }
                                 apply_owner(state, mount, &value).await;
+                                apply_token_name(state, mount, &value).await;
                                 let instance = value
                                     .get("instance_id")
                                     .and_then(Value::as_str)
@@ -427,6 +450,9 @@ async fn run_once(
                             }
                             "owner.changed" => {
                                 apply_owner(state, mount, &value).await;
+                            }
+                            "token.updated" => {
+                                apply_token_name(state, mount, &value).await;
                             }
                             "grant.updated" => {
                                 let label = value.get("label").and_then(Value::as_str);

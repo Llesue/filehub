@@ -43,6 +43,10 @@
 
   let editingExpiryId = $state<number | null>(null);
   let editingDays = $state(0);
+  let editingGrantId = $state<number | null>(null);
+  let editingGrantLabel = $state('');
+  let editingTokenId = $state<number | null>(null);
+  let editingTokenName = $state('');
 
   let detailsToken = $state<RemoteTokenInfo | null>(null);
   let details = $state<
@@ -65,6 +69,8 @@
       addDirToken = null;
       detailsToken = null;
       editingExpiryId = null;
+      editingGrantId = null;
+      editingTokenId = null;
       error = '';
       return;
     }
@@ -113,6 +119,42 @@
 
   function displayPath(grant: RemoteGrantInfo): string {
     return grant.display_path || grant.path;
+  }
+
+  function beginGrantRename(grant: RemoteGrantInfo): void {
+    editingGrantId = grant.id;
+    editingGrantLabel = grant.label;
+  }
+
+  async function finishGrantRename(grant: RemoteGrantInfo): Promise<void> {
+    if (editingGrantId !== grant.id) return;
+    const label = editingGrantLabel.trim();
+    editingGrantId = null;
+    if (!label || label === grant.label) return;
+    try {
+      await api.remoteRenameGrant(grant.id, label, csrf);
+      grants = grants.map((item) => (item.id === grant.id ? { ...item, label } : item));
+    } catch (value) {
+      error = message(value);
+    }
+  }
+
+  function beginTokenRename(token: RemoteTokenInfo): void {
+    editingTokenId = token.id;
+    editingTokenName = token.name;
+  }
+
+  async function finishTokenRename(token: RemoteTokenInfo): Promise<void> {
+    if (editingTokenId !== token.id) return;
+    const name = editingTokenName.trim();
+    editingTokenId = null;
+    if (!name || name === token.name) return;
+    try {
+      await api.remoteRenameToken(token.id, name, csrf);
+      tokens = tokens.map((item) => (item.id === token.id ? { ...item, name } : item));
+    } catch (value) {
+      error = message(value);
+    }
   }
 
   function grantLabelOf(id: number): string {
@@ -402,7 +444,27 @@
         {#each grants as grant (grant.id)}
           <div class="grant-row">
             <div class="meta">
-              <strong>{grant.label}</strong>
+              {#if editingGrantId === grant.id}
+                <input
+                  class="inline-input grant-name-input"
+                  bind:value={editingGrantLabel}
+                  use:focusInput
+                  onblur={() => void finishGrantRename(grant)}
+                  onkeydown={(event) => {
+                    if (event.key === 'Enter') event.currentTarget.blur();
+                    if (event.key === 'Escape') editingGrantId = null;
+                  }}
+                />
+              {:else}
+                <button
+                  type="button"
+                  class="inline-name grant-name"
+                  title={t($language, '重命名')}
+                  onclick={() => beginGrantRename(grant)}
+                >
+                  <span class="inline-text">{grant.label}</span><Icon name="pencil" size={11} />
+                </button>
+              {/if}
               <span class="path">{displayPath(grant)}</span>
             </div>
             <span class="count">{grant.token_count} {t($language, '个令牌')}</span>
@@ -426,7 +488,27 @@
           <div class="token-card">
             <div class="token-head">
               <div class="token-title">
-                <strong>{token.name}</strong>
+                {#if editingTokenId === token.id}
+                  <input
+                    class="inline-input token-name-input"
+                    bind:value={editingTokenName}
+                    use:focusInput
+                    onblur={() => void finishTokenRename(token)}
+                    onkeydown={(event) => {
+                      if (event.key === 'Enter') event.currentTarget.blur();
+                      if (event.key === 'Escape') editingTokenId = null;
+                    }}
+                  />
+                {:else}
+                  <button
+                    type="button"
+                    class="inline-name token-name"
+                    title={t($language, '重命名')}
+                    onclick={() => beginTokenRename(token)}
+                  >
+                    <span class="inline-text">{token.name}</span><Icon name="pencil" size={11} />
+                  </button>
+                {/if}
                 <code>{token.prefix}…</code>
               </div>
               <div class="token-head-actions">
@@ -717,7 +799,11 @@
   .grant-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 10px 12px; }
   .grant-row .meta { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
   .meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
-  .meta strong { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
+  .inline-name { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 4px; min-width: 0; max-width: 100%; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer; }
+  .inline-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .grant-name { font-size: 14px; }
+  .inline-input { min-width: 0; width: 150px; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
+  .grant-name-input { width: 140px; }
   .path, .count { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
   .path { display: block; }
   .grant-row .path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -725,7 +811,7 @@
   .token-card { padding: 10px 12px; display: grid; gap: 8px; }
   .token-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
   .token-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-  .token-title strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .token-name { font-size: 13px; }
   .token-head-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
   code { font-size: 12px; color: var(--text-2); }
   .link { border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: 12px; }
