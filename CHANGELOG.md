@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.2.11 - 2026-11-29
+
+### Added
+
+- Remote sharing can create ZIP archives inside a shared remote directory: the peer performs the compression, so Linux and Windows peers write the archive on their own filesystem.
+- Remote directory groups, access token cards and user cards are collapsible and start collapsed.
+- The copy/move destination picker and the remote grant picker now share one inline directory browser, including a `.. 上一级 ..` row; grant browsing still excludes symlinks.
+
+### Changed
+
+- Settings, sharing and remote dialogs now share one typography, card, row, control, motion and primary/secondary hierarchy.
+- Remote directory rows show a hover summary with path, peer version, permission, latency and last-seen time.
+- Renaming a remote directory updates the sidebar immediately. Testing a link now updates the peer version and no longer reports 10000ms for offline peers.
+- Pencil edit affordances appear on hover or keyboard focus and remain visible on touch devices.
+- Sidebar directory reordering uses a live placement animation and the normal pointer cursor. The selection summary no longer repeats directory counts and 0 B.
+
+### Fixed
+
+- Transfer failures now include per-file reasons and error codes, shown in a persistent notice instead of only a failed count.
+- Grant names use normal weight, token grant names are secondary, and revoked grants no longer remain in access tokens.
+
 ## v0.2.10 - 2026-11-29
 
 ### Added

@@ -6057,13 +6057,12 @@
         <button
           type="button"
           role="menuitem"
-          disabled
+          aria-disabled="true"
+          class="menu-disabled"
           title={currentReadOnly
             ? t($language, '目标目录不可写')
             : t($language, '对端版本不支持在远程目录创建 ZIP，请使用下载 ZIP')}
-          >{currentReadOnly
-            ? t($language, '打包为ZIP（只读）')
-            : t($language, '打包为ZIP（对端不支持）')}</button
+          onclick={(event) => event.preventDefault()}>{t($language, '打包为ZIP')}</button
         >
       {/if}
       {#if capabilities.unzip &&
@@ -8338,6 +8337,15 @@
 
   .context-menu button:hover {
     background: var(--hover);
+  }
+
+  .context-menu button.menu-disabled {
+    color: var(--text-3);
+    cursor: default;
+  }
+
+  .context-menu button.menu-disabled:hover {
+    background: transparent;
   }
 
   .context-menu button.danger {
