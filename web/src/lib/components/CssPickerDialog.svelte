@@ -101,7 +101,7 @@
   .dialog-overlay {
     position: fixed;
     inset: 0;
-    z-index: 80;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     padding: 24px;
@@ -109,7 +109,7 @@
   }
   .css-picker {
     display: grid;
-    width: min(520px, 100%);
+    width: min(var(--modal-md), 100%);
     gap: 12px;
     padding: 20px;
     border: 1px solid var(--border);
@@ -124,7 +124,7 @@
   }
   h2 {
     margin: 0;
-    font-size: 20px;
+    font-size: var(--fs-20);
   }
   select {
     height: 38px;
@@ -138,7 +138,7 @@
     overflow: hidden;
     color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -171,17 +171,17 @@
     border-radius: 99px;
     background: var(--accent-soft);
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: var(--fs-11);
   }
   .muted {
     margin: 12px;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
   .error {
     margin: 12px;
     color: var(--danger);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .icon-button {

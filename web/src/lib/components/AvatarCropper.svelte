@@ -163,7 +163,7 @@
 
   h2 {
     margin: 0;
-    font-size: 20px;
+    font-size: var(--fs-20);
   }
 
   .close-button {
@@ -203,7 +203,7 @@
     align-items: center;
     gap: 12px;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
   .zoom-row input {
     flex: 1;

@@ -218,7 +218,7 @@
   {#if loading}<p class="muted">{t($language, '加载中…')}</p>{:else}
     <div class="share-list">
       {#each shares as share (share.id)}
-        <article class="share-card" class:revoked={isStopped(share)}>
+        <article class="share-card ui-card" class:revoked={isStopped(share)}>
           <div class="share-head">
             <FileTypeIcon name={fileName(share.real_path)} isDir={share.is_dir} size={24} />
             <strong>{shareLabel(share)}</strong>
@@ -389,13 +389,13 @@
   }
   h1 {
     margin: 0 0 4px;
-    font-size: 24px;
+    font-size: var(--fs-24);
     font-weight: 500;
   }
   p {
     margin: 0;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
   .share-list {
     display: flex;
@@ -405,10 +405,7 @@
   .share-card {
     display: grid;
     gap: 8px;
-    padding: 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
+    padding: 12px;
   }
   .share-card.revoked {
     background: var(--surface-2);
@@ -424,7 +421,8 @@
   .share-head strong {
     overflow: hidden;
     min-width: 0;
-    font-size: 14px;
+    font-size: var(--fs-15);
+    font-weight: var(--fw-semibold);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -448,7 +446,7 @@
     flex-wrap: wrap;
     gap: 14px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
   .small,
   .inline-control,
@@ -459,7 +457,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
   .inline-control {
     padding: 0;
@@ -489,7 +487,7 @@
   .sentinel {
     min-height: 30px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-align: center;
   }
   .muted {

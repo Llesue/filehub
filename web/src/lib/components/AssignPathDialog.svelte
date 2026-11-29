@@ -96,7 +96,7 @@
   .dialog-overlay {
     position: fixed;
     inset: 0;
-    z-index: 80;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     padding: 24px;
@@ -104,7 +104,7 @@
   }
   .assign-dialog {
     display: grid;
-    width: min(560px, 100%);
+    width: min(var(--modal-md), 100%);
     gap: 12px;
     padding: 20px;
     border: 1px solid var(--border);
@@ -119,7 +119,7 @@
   }
   h2 {
     margin: 0;
-    font-size: 21px;
+    font-size: var(--fs-20);
   }
   .path-list {
     max-height: 300px;
@@ -156,20 +156,20 @@
     overflow: hidden;
     color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: var(--fs-12);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .tag {
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: var(--fs-11);
   }
   .permission {
     display: flex;
     align-items: center;
     justify-content: space-between;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
   select {
     height: 34px;
@@ -192,12 +192,12 @@
   .muted {
     margin: 12px;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
   .error {
     margin: 0;
     color: var(--danger);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
   footer {
     display: flex;

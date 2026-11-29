@@ -169,7 +169,7 @@
   .overlay {
     position: fixed;
     inset: 0;
-    z-index: 80;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     background: var(--scrim);
@@ -195,7 +195,7 @@
 
   h2 {
     margin: 0;
-    font-size: 17px;
+    font-size: var(--fs-16);
   }
 
   .summary {
@@ -215,12 +215,12 @@
   }
 
   .summary strong {
-    font-size: 16px;
+    font-size: var(--fs-16);
   }
 
   .summary span {
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .types {
@@ -235,7 +235,7 @@
     border-radius: 99px;
     background: var(--surface-2);
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .lists {
@@ -246,7 +246,7 @@
 
   h3 {
     margin: 0 0 6px;
-    font-size: 13px;
+    font-size: var(--fs-13);
     color: var(--text-2);
   }
 
@@ -256,7 +256,7 @@
     gap: 12px;
     padding: 4px 0;
     border-bottom: 1px solid var(--border);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .row span {
@@ -273,7 +273,7 @@
 
   .empty {
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .icon-button {

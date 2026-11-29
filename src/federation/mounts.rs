@@ -870,7 +870,7 @@ async fn check_mount_endpoint(
             grants: None,
             code: "OFFLINE".to_owned(),
             message: "peer check timed out".to_owned(),
-            latency_ms: started.elapsed().as_millis() as i64,
+            latency_ms: 0,
         },
     }
 }
@@ -1621,6 +1621,16 @@ pub async fn test(
         && let Ok(info) = client.info().await
     {
         server_version = info.get("server_version").cloned().unwrap_or(Value::Null);
+        if let Some(version) = server_version
+            .as_str()
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+        {
+            let _ = state
+                .db
+                .federation_update_mount_peer_version(current.user.id, &mount.base_url, version)
+                .await;
+        }
         let capabilities = info
             .get("capabilities")
             .cloned()
@@ -1640,7 +1650,7 @@ pub async fn test(
     Ok(Json(json!({
         "ok": outcome.online,
         "removed": outcome.removed,
-        "latency_ms": outcome.latency_ms,
+        "latency_ms": if outcome.online { outcome.latency_ms } else { 0 },
         "code": outcome.code,
         "message": outcome.message,
         "active_url": outcome.active_url,
@@ -1901,5 +1911,10 @@ pub async fn rename(
     if !changed {
         return Err(AppError::NotFound);
     }
+    state.events.publish(
+        "roots.changed",
+        Some(current.user.id),
+        json!({ "user_id": current.user.id }),
+    );
     Ok(Json(json!({ "id": id, "alias": alias })))
 }

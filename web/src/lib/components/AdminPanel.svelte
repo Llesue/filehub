@@ -472,13 +472,13 @@
 
   .admin-header h1 {
     margin: 0 0 4px;
-    font-size: 24px;
+    font-size: var(--fs-24);
     font-weight: 500;
   }
 
   .admin-header span {
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .tabs {
@@ -496,7 +496,7 @@
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .tabs button.active {
@@ -516,7 +516,7 @@
   h2 {
     margin: 0 0 10px;
     color: var(--text);
-    font-size: 16px;
+    font-size: var(--fs-16);
     font-weight: 500;
   }
 
@@ -536,7 +536,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   button {
@@ -546,7 +546,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   button:disabled {
@@ -565,7 +565,7 @@
     gap: 10px;
     padding: 8px 10px;
     border-bottom: 1px solid var(--border);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .audit-time,
@@ -598,7 +598,7 @@
     min-height: 40px;
     padding: 0 8px;
     border-top: 1px solid var(--border);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .user-name {
@@ -621,7 +621,7 @@
     border-radius: 99px;
     background: var(--surface-2);
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .status {
@@ -639,7 +639,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface-2);
     color: var(--text);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .quota-input {
@@ -650,7 +650,7 @@
   .small {
     height: 28px;
     padding: 0 8px;
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .danger {
@@ -660,7 +660,7 @@
   .mono {
     overflow: hidden;
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -675,7 +675,7 @@
     gap: 10px;
     min-height: 40px;
     border-top: 1px solid var(--border);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .toggle {
@@ -696,7 +696,7 @@
     background: var(--surface-2);
     color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   @media (max-width: 720px) {

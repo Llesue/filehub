@@ -177,7 +177,7 @@
   .dialog-overlay {
     position: fixed;
     inset: 0;
-    z-index: 70;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     padding: 24px;
@@ -186,9 +186,9 @@
 
   .transfer-dialog {
     display: grid;
-    width: min(560px, 100%);
+    width: min(var(--modal-md), 100%);
     gap: 12px;
-    padding: 22px;
+    padding: var(--modal-padding);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface);
@@ -197,21 +197,21 @@
 
   h2 {
     margin: 0;
-    font-size: 22px;
+    font-size: var(--fs-20);
     font-weight: 600;
   }
 
   .hint {
     margin: 0;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   label {
     display: grid;
     gap: 6px;
     color: var(--text-2);
-    font-size: 14px;
+    font-size: var(--fs-14);
   }
 
   select {
@@ -232,7 +232,7 @@
     gap: 2px;
     color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .path-button {
@@ -285,21 +285,21 @@
   .readonly-hint {
     margin: 0;
     color: var(--danger);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .error {
     margin: 0;
     padding: 12px;
     color: var(--danger);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .small {
     height: 26px;
     margin-left: auto;
     padding: 0 8px;
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .dialog-actions {

@@ -140,12 +140,12 @@
   }
 
   .upload-summary strong {
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .upload-summary span {
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
@@ -162,7 +162,7 @@
     border: 0;
     background: none;
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
     cursor: pointer;
   }
 
@@ -214,7 +214,7 @@
   .upload-name {
     overflow: hidden;
     color: var(--text);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -231,7 +231,7 @@
     height: 100%;
     border-radius: 99px;
     background: var(--accent);
-    transition: width 180ms var(--ease);
+    transition: width var(--motion-base) var(--ease);
   }
 
   .upload-row.paused .upload-fill {
@@ -249,7 +249,7 @@
   .upload-status {
     overflow: hidden;
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
     font-variant-numeric: tabular-nums;
     text-align: right;
     text-overflow: ellipsis;

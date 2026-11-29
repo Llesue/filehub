@@ -83,7 +83,7 @@
   .dialog-overlay {
     position: fixed;
     inset: 0;
-    z-index: 80;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     padding: 24px;
@@ -91,7 +91,7 @@
   }
   .quota-dialog {
     display: grid;
-    width: min(400px, 100%);
+    width: min(var(--modal-sm), 100%);
     gap: 12px;
     padding: 20px;
     border: 1px solid var(--border);
@@ -106,12 +106,12 @@
   }
   h2 {
     margin: 0;
-    font-size: 20px;
+    font-size: var(--fs-20);
   }
   .hint {
     margin: 0;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
   .quota-row {
     display: grid;
@@ -140,7 +140,7 @@
   .error {
     margin: 0;
     color: var(--danger);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
   footer {
     display: flex;

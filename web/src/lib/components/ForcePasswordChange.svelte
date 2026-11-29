@@ -152,7 +152,7 @@
 
   h1 {
     margin: 0;
-    font-size: 1.35rem;
+    font-size: var(--fs-20);
   }
 
   .lede {
@@ -170,7 +170,7 @@
     display: grid;
     gap: 6px;
     color: var(--text-muted);
-    font-size: 0.86rem;
+    font-size: var(--fs-14);
   }
 
   input {
@@ -192,7 +192,7 @@
   .hint {
     margin: 0;
     color: var(--text-muted);
-    font-size: 0.82rem;
+    font-size: var(--fs-13);
   }
 
   .error {
@@ -201,7 +201,7 @@
     border-radius: 9px;
     background: var(--danger-soft);
     color: var(--danger);
-    font-size: 0.86rem;
+    font-size: var(--fs-14);
   }
 
   button {

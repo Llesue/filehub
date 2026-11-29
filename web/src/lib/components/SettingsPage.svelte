@@ -349,13 +349,13 @@
   h1 {
     margin: 0 0 4px;
     color: var(--text);
-    font-size: 24px;
+    font-size: var(--fs-24);
     font-weight: 500;
   }
 
   .page-header p {
     margin: 0;
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .tabs {
@@ -373,7 +373,7 @@
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .tabs button.active {
@@ -389,7 +389,7 @@
   h2 {
     margin: 0 0 10px;
     color: var(--text);
-    font-size: 16px;
+    font-size: var(--fs-16);
     font-weight: 500;
   }
 
@@ -399,7 +399,7 @@
     gap: 8px 16px;
     margin: 0;
     color: var(--text-2);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
   }
 
   dd {
@@ -419,7 +419,7 @@
     flex-direction: column;
     gap: 5px;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   input,
@@ -449,19 +449,19 @@
 
   .muted {
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .error {
     margin: 0;
     color: var(--danger);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .success {
     margin: 0;
     color: var(--success);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .share-list {
@@ -507,7 +507,7 @@
     gap: 8px;
     min-height: 40px;
     border-top: 1px solid var(--border);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .mono {

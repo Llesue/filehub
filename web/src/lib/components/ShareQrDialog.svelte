@@ -298,7 +298,7 @@
   .qr-overlay {
     position: fixed;
     inset: 0;
-    z-index: 80;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     padding: 24px;
@@ -332,7 +332,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 17px;
+    font-size: var(--fs-16);
   }
 
   .icon-button {
@@ -366,7 +366,7 @@
     min-height: 40px;
     padding: 10px 14px;
     border-radius: var(--radius-sm);
-    font-size: 14px;
+    font-size: var(--fs-14);
     font-weight: 600;
     text-decoration: none;
   }

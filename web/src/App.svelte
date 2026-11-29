@@ -3,6 +3,8 @@
   import DOMPurify from 'dompurify';
   import { marked } from 'marked';
   import { onMount, tick } from 'svelte';
+  import { flip } from 'svelte/animate';
+  import { cubicOut } from 'svelte/easing';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import AccountDialog from './lib/components/AccountDialog.svelte';
   import NoticeDialog from './lib/components/NoticeDialog.svelte';
@@ -456,6 +458,7 @@
     const picked = entries.filter((entry) => selected.includes(entry.name));
     const counts: Record<string, number> = {};
     let bytes = 0;
+    let hasFiles = false;
     for (const entry of picked) {
       const kind = classifyFile(entry.name, entry.is_dir, entry.mime_type);
       const label =
@@ -471,11 +474,19 @@
                   ? t($language, '文档')
                   : t($language, '其他');
       counts[label] = (counts[label] ?? 0) + 1;
-      if (!entry.is_dir) bytes += entry.size;
+      if (!entry.is_dir) {
+        bytes += entry.size;
+        hasFiles = true;
+      }
     }
+    const kinds = Object.entries(counts);
     return {
       bytes,
-      parts: Object.entries(counts).map(([label, count]) => `${label} ${count}`),
+      hasFiles,
+      parts:
+        kinds.length > 1
+          ? kinds.map(([label, count]) => `${label} ×${count}`)
+          : [],
     };
   });
 
@@ -1347,13 +1358,27 @@
   let draggingRootId = $state<number | null>(null);
   let dragOverRootId = $state<number | null>(null);
   let reorderingRoots = $state(false);
+  let rootDragSnapshot: Root[] | null = null;
+  let rootDropCommitted = false;
+  let rootReorderReady = true;
+  let rootReorderFrame: number | null = null;
+  const rootFlip = { duration: 160, easing: cubicOut };
 
   type RootGroup = 'local' | 'online' | 'offline';
   let draggingGroup = $state<RootGroup | null>(null);
 
+  function rootsForGroup(group: RootGroup): Root[] {
+    if (group === 'local') return localRoots;
+    if (group === 'online') return onlineRemoteRoots;
+    return offlineRemoteRoots;
+  }
+
   function onRootDragStart(event: DragEvent, root: Root, group: RootGroup): void {
     draggingRootId = root.id;
     draggingGroup = group;
+    rootDragSnapshot = [...roots];
+    rootDropCommitted = false;
+    rootReorderReady = true;
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', String(root.id));
@@ -1367,57 +1392,83 @@
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
     dragOverRootId = root.id;
+    if (!rootReorderReady) return;
+
+    const current = rootsForGroup(group);
+    const from = current.findIndex((item) => item.id === draggingRootId);
+    const target = current.findIndex((item) => item.id === root.id);
+    if (from < 0 || target < 0 || from === target) return;
+
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const after = event.clientY > rect.top + rect.height / 2;
+    const next = [...current];
+    const [moved] = next.splice(from, 1);
+    if (!moved) return;
+    const targetAfterRemoval = next.findIndex((item) => item.id === root.id);
+    if (targetAfterRemoval < 0) return;
+    next.splice(targetAfterRemoval + (after ? 1 : 0), 0, moved);
+    if (next.every((item, index) => item.id === current[index]?.id)) return;
+
+    const byId = new Map(current.map((item) => [item.id, item]));
+    const positions: number[] = [];
+    roots.forEach((item, index) => {
+      if (byId.has(item.id)) positions.push(index);
+    });
+    const nextRoots = [...roots];
+    positions.forEach((position, index) => {
+      const item = next[index];
+      if (item) nextRoots[position] = item;
+    });
+    roots = nextRoots;
+
+    // HTML5 dragover fires again after the DOM moves under the pointer. Wait
+    // for the flip animation to commit one frame before accepting the next
+    // target, otherwise adjacent rows oscillate.
+    rootReorderReady = false;
+    if (rootReorderFrame !== null) cancelAnimationFrame(rootReorderFrame);
+    rootReorderFrame = requestAnimationFrame(async () => {
+      await tick();
+      rootReorderFrame = null;
+      rootReorderReady = true;
+    });
   }
 
   function onRootDragEnd(): void {
+    const snapshot = rootDragSnapshot;
+    const committed = rootDropCommitted;
     draggingRootId = null;
     dragOverRootId = null;
     draggingGroup = null;
+    rootDragSnapshot = null;
+    rootDropCommitted = false;
+    if (rootReorderFrame !== null) {
+      cancelAnimationFrame(rootReorderFrame);
+      rootReorderFrame = null;
+    }
+    rootReorderReady = true;
+    if (!committed && snapshot) roots = snapshot;
   }
 
-  function onRootDrop(event: DragEvent, target: Root, group: Root[]): void {
+  function onRootDrop(event: DragEvent, target: Root, group: RootGroup): void {
     event.preventDefault();
-    const fromId = draggingRootId;
+    const moved = draggingRootId !== null && draggingRootId !== target.id;
+    const order = rootsForGroup(group).map((root) => root.id);
+    const snapshot = rootDragSnapshot;
+    rootDropCommitted = true;
     draggingRootId = null;
     dragOverRootId = null;
     draggingGroup = null;
-    if (fromId === null || fromId === target.id) return;
-    void moveRootInGroup(fromId, target.id, group);
+    rootDragSnapshot = null;
+    if (!moved) return;
+    void persistRootOrder(order, snapshot);
   }
 
-  /// Move one root inside its own group and persist only that group's order.
-  /// The server permutes the slots those roots already occupy, so roots in
-  /// other groups (including offline ones) keep their positions.
-  async function moveRootInGroup(fromId: number, toId: number, group: Root[]): Promise<void> {
-    const ids = group.map((root) => root.id);
-    const from = ids.indexOf(fromId);
-    const to = ids.indexOf(toId);
-    if (from < 0 || to < 0 || from === to) return;
-    const nextIds = [...ids];
-    const [moved] = nextIds.splice(from, 1);
-    if (moved === undefined) return;
-    nextIds.splice(to, 0, moved);
-
-    const byId = new Map(group.map((root) => [root.id, root]));
-    const nextGroup = nextIds
-      .map((id) => byId.get(id))
-      .filter((root): root is Root => root !== undefined);
-    const positions: number[] = [];
-    roots.forEach((root, index) => {
-      if (byId.has(root.id)) positions.push(index);
-    });
-    const previous = roots;
-    const nextRoots = [...roots];
-    positions.forEach((position, index) => {
-      const root = nextGroup[index];
-      if (root) nextRoots[position] = root;
-    });
-    roots = nextRoots;
+  async function persistRootOrder(ids: number[], snapshot: Root[] | null): Promise<void> {
     reorderingRoots = true;
     try {
-      await api.reorderRoots(nextIds, csrf);
+      await api.reorderRoots(ids, csrf);
     } catch (error) {
-      roots = previous;
+      if (snapshot) roots = snapshot;
       showToast(t($language, '排序保存失败'));
       console.warn('root reorder failed', error);
     } finally {
@@ -4472,6 +4523,7 @@
               class="nav-item"
               class:dragging={draggingRootId === root.id}
               class:drag-over={dragOverRootId === root.id}
+              animate:flip={draggingRootId === root.id ? { duration: 0 } : rootFlip}
               draggable={!reorderingRoots}
               title={rootLabel(root.alias)}
               onclick={() => {
@@ -4484,7 +4536,7 @@
               ondragleave={() => {
                 if (dragOverRootId === root.id) dragOverRootId = null;
               }}
-              ondrop={(event) => onRootDrop(event, root, localRoots)}
+              ondrop={(event) => onRootDrop(event, root, 'local')}
               ondragend={onRootDragEnd}
             >
               <Icon name="folder" size={18} />
@@ -4514,6 +4566,7 @@
                 class="nav-item"
                 class:dragging={draggingRootId === root.id}
                 class:drag-over={dragOverRootId === root.id}
+                animate:flip={draggingRootId === root.id ? { duration: 0 } : rootFlip}
                 draggable={!reorderingRoots}
                 title={remoteTitle(root.id, rootLabel(root.alias))}
                 onclick={() => openRemoteRoot(root)}
@@ -4522,7 +4575,7 @@
                 ondragleave={() => {
                   if (dragOverRootId === root.id) dragOverRootId = null;
                 }}
-                ondrop={(event) => onRootDrop(event, root, onlineRemoteRoots)}
+                ondrop={(event) => onRootDrop(event, root, 'online')}
                 ondragend={onRootDragEnd}
               >
                 {#if remote?.avatar_version && !avatarFailures[`${root.id}:${remote?.avatar_version ?? 0}`]}
@@ -4583,6 +4636,7 @@
                   tabindex="-1"
                   class:dragging={draggingRootId === root.id}
                   class:drag-over={dragOverRootId === root.id}
+                  animate:flip={draggingRootId === root.id ? { duration: 0 } : rootFlip}
                   draggable={!reorderingRoots}
                   title={remoteTitle(root.id, rootLabel(root.alias))}
                   ondragstart={(event) => onRootDragStart(event, root, 'offline')}
@@ -4590,7 +4644,7 @@
                   ondragleave={() => {
                     if (dragOverRootId === root.id) dragOverRootId = null;
                   }}
-                  ondrop={(event) => onRootDrop(event, root, offlineRemoteRoots)}
+                  ondrop={(event) => onRootDrop(event, root, 'offline')}
                   ondragend={onRootDragEnd}
                 >
                   {#if remote?.avatar_version && !avatarFailures[`${root.id}:${remote?.avatar_version ?? 0}`]}
@@ -4846,7 +4900,9 @@
                 <span class="selection-count"
                   >{t($language, '已选 {count} 项', { count: selected.length })}</span
                 >
-                <span class="selection-size">{formatSize(selectionSummary.bytes)}</span>
+                {#if selectionSummary.hasFiles}
+                  <span class="selection-size">{formatSize(selectionSummary.bytes)}</span>
+                {/if}
                 {#each selectionSummary.parts as part, index (index)}
                   <span class="selection-kind">{part}</span>
                 {/each}
@@ -6465,13 +6521,13 @@
   .boot-label {
     margin: 0;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .boot-hint {
     margin: 0;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     opacity: 0.8;
   }
 
@@ -6483,7 +6539,7 @@
     border-radius: 10px;
     background: var(--accent);
     color: var(--on-accent);
-    font-size: 20px;
+    font-size: var(--fs-20);
     font-weight: 600;
   }
 
@@ -6529,7 +6585,7 @@
     border-radius: 7px;
     background: var(--accent);
     color: var(--on-accent);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
     font-weight: 600;
   }
 
@@ -6547,7 +6603,7 @@
     flex: 0 0 auto;
     align-items: center;
     gap: 10px;
-    font-size: 20px;
+    font-size: var(--fs-20);
     font-weight: 600;
     letter-spacing: -0.02em;
   }
@@ -6572,7 +6628,7 @@
     box-sizing: border-box;
     background: var(--accent-soft);
     color: var(--accent-text);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
     font-weight: 600;
   }
 
@@ -6640,9 +6696,15 @@
     border-radius: var(--radius);
     background: transparent;
     color: var(--text-2);
-    font-size: 15px;
+    font-size: var(--fs-14);
     font-weight: 400;
     text-align: left;
+    cursor: pointer;
+    transition:
+      background var(--motion-fast) var(--ease),
+      color var(--motion-fast) var(--ease),
+      scale var(--motion-fast) var(--ease),
+      box-shadow var(--motion-fast) var(--ease);
   }
 
   .nav-item :global(svg) {
@@ -6664,7 +6726,7 @@
     border: 1px solid var(--border);
     border-radius: 999px;
     color: var(--text-2);
-    font-size: 11px;
+    font-size: var(--fs-11);
     font-weight: 500;
     line-height: 1.4;
     white-space: nowrap;
@@ -6690,7 +6752,7 @@
 
   .nav-add {
     color: var(--text-3, var(--text-2));
-    font-size: 13px;
+    font-size: var(--fs-13);
     font-weight: 400;
   }
 
@@ -6719,7 +6781,7 @@
     display: grid;
     place-items: center;
     color: #fff;
-    font-size: 11px;
+    font-size: var(--fs-11);
     font-weight: 600;
   }
 
@@ -6729,13 +6791,13 @@
 
   .nav-collapse .nav-count {
     margin-left: auto;
-    font-size: 11px;
+    font-size: var(--fs-11);
     color: var(--text-2);
   }
 
   .collapse-icon {
     display: inline-flex;
-    transition: transform 160ms var(--ease);
+    transition: transform var(--motion-base) var(--ease);
   }
 
   .collapse-icon.open {
@@ -6748,16 +6810,16 @@
   }
 
   .nav-item.dragging {
+    z-index: 1;
     opacity: 0.35;
+    scale: 1.02;
+    box-shadow: var(--shadow-1);
+    cursor: grabbing;
   }
 
   .nav-item.drag-over {
     outline: 2px dashed var(--accent);
     outline-offset: -2px;
-  }
-
-  .nav-item[draggable='true'] {
-    cursor: grab;
   }
 
   .nav-state {
@@ -6783,7 +6845,7 @@
   .nav-empty {
     padding: 8px 10px;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .nav-sep {
@@ -6816,7 +6878,7 @@
     display: flex;
     justify-content: space-between;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     font-weight: 600;
   }
 
@@ -6857,7 +6919,7 @@
     gap: 6px;
     padding: 6px 2px 0;
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
     text-align: left;
   }
 
@@ -6984,7 +7046,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
     white-space: nowrap;
   }
 
@@ -7008,7 +7070,7 @@
     border-radius: 4px;
     background: transparent;
     color: var(--text);
-    font-size: 13px;
+    font-size: var(--fs-13);
     text-align: left;
   }
 
@@ -7078,7 +7140,7 @@
   .selection-count {
     padding: 0 6px;
     color: var(--accent-text);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     white-space: nowrap;
   }
 
@@ -7112,7 +7174,7 @@
     overflow: hidden;
     color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 14px;
+    font-size: var(--fs-14);
     white-space: nowrap;
   }
 
@@ -7171,7 +7233,7 @@
     background: transparent;
     color: var(--text);
     font-family: var(--font-mono);
-    font-size: 13px;
+    font-size: var(--fs-13);
     text-align: left;
     white-space: nowrap;
     overflow: hidden;
@@ -7185,7 +7247,7 @@
   .search-path {
     gap: 6px;
     font-family: var(--font-ui);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .search-query {
@@ -7202,7 +7264,7 @@
     border-radius: 99px;
     background: var(--surface-2);
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .search-state {
@@ -7236,7 +7298,7 @@
     flex: 0 0 auto;
     color: var(--text);
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .selection-kind {
@@ -7245,7 +7307,7 @@
     border-radius: 99px;
     background: var(--surface-2);
     color: var(--text-2);
-    font-size: 11px;
+    font-size: var(--fs-11);
   }
 
   @media (max-width: 760px) {
@@ -7261,7 +7323,7 @@
     background: var(--surface-2);
     color: var(--text-2);
     font-family: var(--font-ui);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .content {
@@ -7291,7 +7353,7 @@
     border-radius: 8px;
     background: var(--surface-2);
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .browser {
@@ -7300,14 +7362,14 @@
   .browser.refreshing {
     pointer-events: none;
     opacity: 0.55;
-    transition: opacity 120ms linear;
+    transition: opacity var(--motion-fast) var(--ease);
   }
 
   .file-table {
     width: 100%;
     border-collapse: collapse;
     table-layout: fixed;
-    font-size: 15px;
+    font-size: var(--fs-14);
     font-weight: 500;
   }
 
@@ -7315,7 +7377,7 @@
     height: 36px;
     padding: 0 12px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     font-weight: 500;
     text-align: left;
   }
@@ -7403,7 +7465,7 @@
     display: flex;
     min-width: 0;
     overflow: hidden;
-    font-size: 15px;
+    font-size: var(--fs-14);
     font-weight: 600;
     white-space: nowrap;
   }
@@ -7448,7 +7510,7 @@
 
   .size-stale {
     opacity: 0.55;
-    transition: opacity 0.2s ease;
+    transition: opacity var(--motion-base) var(--ease);
   }
 
   .file-table .modified {
@@ -7495,7 +7557,7 @@
     justify-content: space-between;
     margin-bottom: 12px;
     color: var(--text-2);
-    font-size: 14px;
+    font-size: var(--fs-14);
   }
 
   .search-header-actions {
@@ -7525,7 +7587,7 @@
     align-items: center;
     gap: 6px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .search-filters input,
@@ -7600,14 +7662,14 @@
     overflow: hidden;
     color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .search-size {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-align: right;
   }
 
@@ -7631,7 +7693,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .sort-button.active,
@@ -7773,13 +7835,13 @@
     gap: 12px;
     min-height: 50vh;
     color: var(--text-2);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
     text-align: center;
   }
 
   .slow-network-hint {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     opacity: 0.8;
   }
 
@@ -7856,7 +7918,7 @@
     min-width: 0;
     overflow: hidden;
     color: var(--text);
-    font-size: 15px;
+    font-size: var(--fs-14);
     font-weight: 600;
     line-height: 1.35;
     text-align: left;
@@ -7866,7 +7928,7 @@
   .tile-meta {
     overflow: hidden;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -7947,7 +8009,7 @@
     min-width: 0;
     overflow: hidden;
     color: var(--text);
-    font-size: 15px;
+    font-size: var(--fs-14);
     font-weight: 600;
     line-height: 1.4;
     white-space: nowrap;
@@ -7955,7 +8017,7 @@
 
   .card-meta {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .upload-input {
@@ -8064,7 +8126,7 @@
     :global(input),
     :global(textarea),
     :global(select) {
-      font-size: 16px;
+      font-size: var(--fs-16);
     }
 
     :global(button),
@@ -8110,7 +8172,7 @@
     .context-menu button[role='menuitem'],
     .context-menu .submenu button {
       min-height: 44px;
-      font-size: 15px;
+      font-size: var(--fs-14);
     }
 
     .context-menu.has-submenu {
@@ -8166,7 +8228,7 @@
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
     text-align: left;
   }
 
@@ -8233,7 +8295,7 @@
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
     text-align: left;
   }
 
@@ -8297,12 +8359,12 @@
     border-top: 1px solid var(--border);
     border-bottom: 0;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .editor-header strong {
     overflow: hidden;
-    font-size: 16px;
+    font-size: var(--fs-16);
     font-weight: 500;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -8314,7 +8376,7 @@
     border-radius: var(--radius-pill);
     background: var(--accent-soft);
     color: var(--accent-text);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
   }
 
   .editor-actions,
@@ -8336,7 +8398,7 @@
     border: 1px solid var(--border);
     border-radius: 999px;
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
     font-weight: 500;
     white-space: nowrap;
   }
@@ -8349,7 +8411,7 @@
     padding: 8px 20px;
     border-bottom: 1px solid var(--border);
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .markdown-preview {
@@ -8357,7 +8419,7 @@
     overflow: auto;
     padding: 20px;
     color: var(--text);
-    font-size: 16px;
+    font-size: var(--fs-16);
     line-height: 1.7;
   }
 
@@ -8504,7 +8566,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .editor-footer .ghost,
@@ -8530,13 +8592,13 @@
     margin: 0;
     padding: 8px 14px;
     color: var(--danger);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .load-more {
     padding: 18px;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
     text-align: center;
   }
 
@@ -8569,7 +8631,7 @@
   h1 {
     margin: 0;
     color: var(--text);
-    font-size: 22px;
+    font-size: var(--fs-20);
     font-weight: 500;
     line-height: 1.4;
   }
@@ -8577,7 +8639,7 @@
   p {
     max-width: 420px;
     margin: 0;
-    font-size: 14.5px;
+    font-size: var(--fs-14);
   }
 
   .overlay {
@@ -8676,7 +8738,7 @@
     .selection-count {
       padding: 0 6px;
       color: var(--accent-text);
-      font-size: 12.5px;
+      font-size: var(--fs-12);
       white-space: nowrap;
     }
 
@@ -8724,7 +8786,7 @@
     .top-avatar-button {
       width: 30px;
       height: 30px;
-      font-size: 12px;
+      font-size: var(--fs-12);
     }
 
     .top-actions {
@@ -8766,7 +8828,7 @@
     outline: 0;
     background: transparent;
     color: var(--text);
-    font-size: 16px;
+    font-size: var(--fs-16);
   }
 
   .search-go {
@@ -8777,7 +8839,7 @@
     border-radius: var(--radius-sm);
     background: var(--accent);
     color: var(--on-accent);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .search-go:disabled {
@@ -8851,7 +8913,7 @@
 
     .context-menu .submenu button {
       min-height: 44px;
-      font-size: 15px;
+      font-size: var(--fs-14);
     }
   }
 </style>

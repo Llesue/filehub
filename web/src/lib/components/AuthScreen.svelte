@@ -155,7 +155,7 @@
     align-items: center;
     gap: 10px;
     margin-bottom: 28px;
-    font-size: 17px;
+    font-size: var(--fs-16);
     font-weight: 600;
   }
 
@@ -174,7 +174,7 @@
     border-radius: 7px;
     background: var(--accent);
     color: var(--on-accent);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
     font-weight: 600;
   }
 
@@ -185,7 +185,7 @@
   h1 {
     margin: 0 0 6px;
     color: var(--text);
-    font-size: 24px;
+    font-size: var(--fs-24);
     font-weight: 500;
     line-height: 1.4;
   }
@@ -193,7 +193,7 @@
   .lede {
     margin: 0 0 24px;
     color: var(--text-2);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
   }
 
   form {
@@ -207,7 +207,7 @@
     flex-direction: column;
     gap: 6px;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
     font-weight: 500;
   }
 
@@ -220,7 +220,7 @@
     outline: 0;
     background: var(--surface);
     color: var(--text);
-    font-size: 16px;
+    font-size: var(--fs-16);
   }
 
   input:focus {
@@ -249,13 +249,13 @@
   .error {
     margin: 0;
     color: var(--danger);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .hint {
     margin: 18px 0 0;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     line-height: 1.5;
   }
 

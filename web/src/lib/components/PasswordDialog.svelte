@@ -104,7 +104,7 @@
   .dialog-overlay {
     position: fixed;
     inset: 0;
-    z-index: 80;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     padding: 24px;
@@ -113,9 +113,9 @@
 
   .password-dialog {
     display: grid;
-    width: min(420px, 100%);
+    width: min(var(--modal-sm), 100%);
     gap: 12px;
-    padding: 22px;
+    padding: var(--modal-padding);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface);
@@ -124,14 +124,14 @@
 
   h2 {
     margin: 0 0 4px;
-    font-size: 22px;
+    font-size: var(--fs-20);
   }
 
   label {
     display: grid;
     gap: 5px;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   input {
@@ -146,7 +146,7 @@
   .error {
     margin: 0;
     color: var(--danger);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .actions {

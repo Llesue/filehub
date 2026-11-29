@@ -60,3 +60,139 @@ button:disabled {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Inline edit affordance: hidden until the surrounding control is hovered
+   or focused. The element keeps its space so text does not shift. */
+.pencil-hint {
+  display: inline-flex;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease);
+}
+
+button:hover .pencil-hint,
+button:focus-visible .pencil-hint {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .pencil-hint {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pencil-hint {
+    transition: none;
+  }
+}
+
+/* Shared card and row primitives. Component-specific layout can add grid
+   columns, but border, radius, surface, padding and type hierarchy come from
+   here so settings, shares and remote cards stay consistent. */
+.ui-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.ui-card-row {
+  border-top: 0;
+}
+
+.ui-card-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.ui-card-title {
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--fs-15);
+  font-weight: var(--fw-semibold);
+}
+
+.ui-card-meta {
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-weight: var(--fw-regular);
+}
+
+.ui-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.ui-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 36px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+
+.ui-card-row.ui-row {
+  border-top: 0;
+}
+
+.ui-row-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-regular);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-row-meta {
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-weight: var(--fw-regular);
+}
+
+.ui-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.ui-action {
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  cursor: pointer;
+  font-size: var(--fs-12);
+  font-weight: var(--fw-regular);
+  white-space: nowrap;
+}
+
+.ui-action-danger {
+  color: var(--danger);
+}
+
+.ui-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-11);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+}
+
+.ui-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}

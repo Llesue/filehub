@@ -54,19 +54,19 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .progress-title span {
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   p {
     overflow: hidden;
     margin: 5px 0 9px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -78,7 +78,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .progress-track {
@@ -92,7 +92,7 @@
     height: 100%;
     border-radius: 99px;
     background: var(--accent);
-    transition: width 180ms var(--ease);
+    transition: width var(--motion-base) var(--ease);
   }
 
   .progress-panel.error .progress-fill {

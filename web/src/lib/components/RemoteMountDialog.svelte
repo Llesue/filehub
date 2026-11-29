@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import { slide } from 'svelte/transition';
   import {
     api,
     ApiError,
@@ -7,8 +8,17 @@
     type RemoteMount,
   } from '../api';
   import { language, t } from '../i18n';
+  import { relativeTimeParts } from '../time';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
+  import PencilHint from './PencilHint.svelte';
+  import CollapseToggle from './CollapseToggle.svelte';
+
+  const collapseDuration =
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? 0
+      : 180;
 
   let {
     open,
@@ -49,6 +59,7 @@
   type AvailableGrant = { id: number; label: string; mode: 'ro' | 'rw'; mounted: boolean; mount_id: number | null };
   let availableByGroup = $state<Record<string, AvailableGrant[]>>({});
   let attachBusy = $state(false);
+  let expandedGroups = $state<Record<string, boolean>>({});
   let backdropPressed = $state(false);
 
   let wizardStep = $state<1 | 2>(1);
@@ -99,6 +110,7 @@
 
   $effect(() => {
     if (!open) return;
+    expandedGroups = {};
     view = 'list';
     load();
   });
@@ -107,6 +119,49 @@
     if (value instanceof ApiError) return value.message;
     if (value instanceof Error) return value.message;
     return String(value);
+  }
+
+  function formatLastSeen(seconds: number): string {
+    const parts = relativeTimeParts(seconds);
+    switch (parts.unit) {
+      case 'just-now':
+        return t($language, '刚刚');
+      case 'minute':
+        return t($language, '{count} 分钟前', { count: parts.count });
+      case 'hour':
+        return t($language, '{count} 小时前', { count: parts.count });
+      case 'day':
+        return t($language, '{count} 天前', { count: parts.count });
+      case 'week':
+        return t($language, '{count} 周前', { count: parts.count });
+      case 'month':
+        return t($language, '{count} 个月前', { count: parts.count });
+      default:
+        return t($language, '{count} 年前', { count: parts.count });
+    }
+  }
+
+  function mountTooltip(mount: RemoteMount, group: Group): string {
+    const parts = [mount.alias, mount.base_url];
+    const version = mount.peer_version || group.version;
+    if (version) parts.push(`v${version.replace(/^v/, '')}`);
+    parts.push(mount.mode === 'rw' ? t($language, '读写') : t($language, '只读'));
+    if (mount.state === 'online') {
+      const ping = latency[group.key];
+      parts.push(ping && ping > 0 ? `${ping}ms` : t($language, '在线'));
+    } else {
+      parts.push(t($language, '离线'));
+      parts.push(
+        mount.last_ok_at
+          ? `${t($language, '上次在线')} ${formatLastSeen(mount.last_ok_at)}`
+          : t($language, '从未连接'),
+      );
+    }
+    return parts.join(' · ');
+  }
+
+  function toggleGroup(key: string): void {
+    expandedGroups = { ...expandedGroups, [key]: !expandedGroups[key] };
   }
 
   async function load(): Promise<void> {
@@ -150,9 +205,37 @@
     error = '';
     try {
       const result = await api.remoteTestMount(mount.id, csrf);
-      latency = { ...latency, [group.key]: result.latency_ms };
+      const nextLatency = { ...latency };
+      if (result.ok && result.latency_ms > 0) {
+        nextLatency[group.key] = result.latency_ms;
+      } else {
+        delete nextLatency[group.key];
+      }
+      latency = nextLatency;
+      const ids = new Set(group.mounts.map((item) => item.id));
+      const version = result.server_version?.trim();
+      mounts = mounts.map((item) => {
+        if (!ids.has(item.id)) return item;
+        return {
+          ...item,
+          state: result.ok ? 'online' : 'offline',
+          peer_version: version || item.peer_version,
+        };
+      });
+      if (result.removed) {
+        await load();
+        return;
+      }
+      if (result.ok) {
+        await loadAvailable();
+      } else {
+        error = result.message || t($language, '测试失败');
+      }
     } catch (value) {
       error = message(value);
+      const nextLatency = { ...latency };
+      delete nextLatency[group.key];
+      latency = nextLatency;
     } finally {
       testingKey = null;
     }
@@ -411,7 +494,7 @@
 
         {#each groups as group (group.key)}
           {@const ping = latency[group.key]}
-          <section class="group">
+          <section class="group ui-card">
             <div class="group-head">
               {#if editingGroupKey === group.key}
                 <input
@@ -426,7 +509,7 @@
                 />
               {:else}
                 <button type="button" class="group-name" onclick={() => beginGroupRename(group)}>
-                  {group.name}<Icon name="pencil" size={12} />
+                  {group.name}<PencilHint size={12} />
                 </button>
               {/if}
               <span class="server">{group.baseUrl}</span>
@@ -455,9 +538,17 @@
               <button type="button" class="link" onclick={() => void test(group)}>
                 {testingKey === group.key ? t($language, '测试中…') : t($language, '测试链接')}
               </button>
+              <CollapseToggle
+                expanded={!!expandedGroups[group.key]}
+                label={expandedGroups[group.key] ? t($language, '折叠') : t($language, '展开')}
+                controls={`mount-group-${group.key}`}
+                onToggle={() => toggleGroup(group.key)}
+              />
             </div>
+            {#if expandedGroups[group.key]}
+              <div class="group-body" id={`mount-group-${group.key}`} transition:slide={{ duration: collapseDuration }}>
             {#each group.mounts as mount (mount.id)}
-              <div class="mount-row">
+              <div class="mount-row" title={mountTooltip(mount, group)}>
                 {#if editingId === mount.id}
                   <input
                     class="alias-input"
@@ -473,8 +564,8 @@
                     }}
                   />
                 {:else}
-                  <button type="button" class="alias" title={mount.alias} onclick={() => beginRename(mount)}>
-                    <span class="alias-name">{mount.alias}</span><Icon name="pencil" size={12} />
+                  <button type="button" class="alias" title={mountTooltip(mount, group)} onclick={() => beginRename(mount)}>
+                    <span class="alias-name">{mount.alias}</span><PencilHint size={12} />
                   </button>
                 {/if}
                 <span class="cache">
@@ -511,6 +602,8 @@
                 </div>
               </div>
             {/each}
+              </div>
+            {/if}
           </section>
         {:else}
           {#if !loading}<p class="hint">{t($language, '还没有连接远程目录。')}</p>{/if}
@@ -670,15 +763,15 @@
 {/if}
 
 <style>
-  .backdrop { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 24px; background: var(--scrim); }
-  .backdrop.nested { z-index: 95; }
-  .dialog { display: grid; width: min(860px, 100%); max-height: calc(100vh - 48px); overflow: auto; gap: 14px; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-2); }
-  .dialog.small { width: min(520px, 100%); }
+  .backdrop { position: fixed; inset: 0; z-index: var(--z-modal); display: grid; place-items: center; padding: 24px; background: var(--scrim); }
+  .backdrop.nested { z-index: var(--z-modal-nested); }
+  .dialog { display: grid; width: min(var(--modal-lg), 100%); max-height: calc(100vh - 48px); overflow: auto; gap: 14px; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-2); }
+  .dialog.small { width: min(var(--modal-md), 100%); }
   header { display: flex; align-items: flex-start; gap: 12px; }
-  header h2 { margin: 0; font-size: 1.15rem; }
-  header p { margin: 4px 0 0; color: var(--text-2); font-size: .85rem; }
+  header h2 { margin: 0; font-size: var(--fs-18); }
+  header p { margin: 4px 0 0; color: var(--text-2); font-size: var(--fs-14); }
   .icon { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; }
-  .group { border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+  .group { overflow: hidden; }
   .group-head {
     display: flex;
     align-items: center;
@@ -688,8 +781,8 @@
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
   }
-  .group-name { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; padding: 0; }
-  .server { color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
+  .group-name { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-16); font-weight: 600; cursor: pointer; padding: 0; }
+  .server { color: var(--text-2); font-size: var(--fs-13); overflow-wrap: anywhere; }
   .plus {
     display: grid;
     width: 22px;
@@ -707,11 +800,11 @@
     border-radius: 999px;
     background: var(--surface-2);
     color: var(--text-2);
-    font-size: 11px;
+    font-size: var(--fs-11);
   }
-  .link { border: none; background: transparent; color: var(--text-2); cursor: pointer; font-size: 12px; }
+  .link { border: none; background: transparent; color: var(--text-2); cursor: pointer; font-size: var(--fs-12); }
   .group-head .link { margin-left: auto; }
-  .latency { font-size: 12px; }
+  .latency { font-size: var(--fs-12); }
   .latency.good { color: var(--success); }
   .latency.warn { color: var(--warning); }
   .latency.bad { color: var(--danger); }
@@ -722,36 +815,36 @@
     column-gap: 12px;
     padding: 7px 14px;
     border: 0;
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
   .mount-row.unmounted { padding-bottom: 12px; }
   .alias, .alias-input { grid-column: 1; }
-  .alias { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; font-size: 12px; }
+  .alias { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; font-size: var(--fs-13); font-weight: var(--fw-regular); }
   .alias-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .alias-text { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-  .alias-input { min-width: 0; width: 100%; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font-size: 12px; }
-  .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: 11px; white-space: nowrap; }
+  .alias-text { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-13); font-weight: var(--fw-regular); }
+  .alias-input { min-width: 0; width: 100%; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font-size: var(--fs-12); }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: var(--fs-11); white-space: nowrap; }
   .badge.online-badge { color: var(--success); }
   .badge.offline-badge { color: var(--danger); }
   .row-actions { grid-column: 4; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
   .mode-toggle { border: 0; cursor: pointer; }
-  .cache { grid-column: 2; min-width: 0; overflow: hidden; color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; text-overflow: ellipsis; }
-  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; white-space: nowrap; }
-  .add-mount { border: none; background: transparent; color: var(--success); cursor: pointer; font-size: 12px; white-space: nowrap; }
+  .cache { grid-column: 2; min-width: 0; overflow: hidden; color: var(--text-2); font-size: var(--fs-12); font-variant-numeric: tabular-nums; white-space: nowrap; text-overflow: ellipsis; }
+  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: var(--fs-12); white-space: nowrap; }
+  .add-mount { border: none; background: transparent; color: var(--success); cursor: pointer; font-size: var(--fs-12); white-space: nowrap; }
   footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 6px; }
-  .loading { margin-right: auto; color: var(--text-2); font-size: 12px; }
+  .loading { margin-right: auto; color: var(--text-2); font-size: var(--fs-12); }
   footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
-  .hint, .error { margin: 0; color: var(--text-2); font-size: .85rem; }
+  .hint, .error { margin: 0; color: var(--text-2); font-size: var(--fs-14); }
   .error { color: var(--danger); }
   .field { display: grid; gap: 6px; }
-  .field > span { color: var(--text-2); font-size: .85rem; }
+  .field > span { color: var(--text-2); font-size: var(--fs-14); }
   input, textarea { padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
   .token-row { display: flex; gap: 8px; }
   .token-row input { flex: 1; }
   .token-row button { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
-  .probe { display: grid; gap: 3px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text-2); font-size: .82rem; }
+  .probe { display: grid; gap: 3px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text-2); font-size: var(--fs-13); }
   .probe strong { color: var(--text); }
   .list { display: grid; gap: 8px; }
   .grant-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; text-align: left; }
@@ -770,9 +863,10 @@
     }
     .dialog > footer { margin-top: auto; }
     .dialog.small { width: 100%; height: auto; max-height: 100dvh; border-radius: 0; }
-    header h2 { font-size: 1rem; }
+    header h2 { font-size: var(--fs-16); }
+    .group-name { font-size: var(--fs-14); }
     .group-head { margin: 0 8px; gap: 6px; }
-    .server { width: 100%; order: 3; font-size: 12px; }
+    .server { width: 100%; order: 3; font-size: var(--fs-12); }
     .group-head .link { margin-left: auto; }
     .mount-row { grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; padding: 8px 10px; }
     .alias, .alias-input { grid-column: 1; }

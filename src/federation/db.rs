@@ -1134,6 +1134,25 @@ impl Db {
         .await
     }
 
+    pub async fn federation_update_mount_peer_version(
+        &self,
+        user_id: i64,
+        base_url: &str,
+        peer_version: &str,
+    ) -> anyhow::Result<()> {
+        let base_url = base_url.to_owned();
+        let peer_version = peer_version.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE federation_mounts SET peer_version = ?1 \
+                 WHERE user_id = ?2 AND base_url = ?3",
+                params![peer_version, user_id, base_url],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn federation_update_mount_capabilities(
         &self,
         id: i64,

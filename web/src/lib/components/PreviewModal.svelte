@@ -953,7 +953,7 @@
 
   .lightbox-bar,
   .lightbox-footer {
-    transition: opacity 0.18s ease;
+    transition: opacity var(--motion-base) var(--ease);
   }
 
   .lightbox.chrome-hidden .lightbox-bar,
@@ -994,7 +994,7 @@
   .lightbox-bar strong {
     overflow: hidden;
     max-width: 60vw;
-    font-size: 15px;
+    font-size: var(--fs-14);
     font-weight: 500;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1004,7 +1004,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .lightbox-actions button,
@@ -1015,7 +1015,7 @@
     border-radius: 4px;
     background: rgb(255 255 255 / 8%);
     color: var(--lightbox-fg);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .lightbox-actions button:hover,
@@ -1109,7 +1109,7 @@
 
   .preview-frame .preview-blur.fading {
     opacity: 0;
-    transition: opacity 120ms linear;
+    transition: opacity var(--motion-fast) var(--ease);
   }
 
   .preview-frame .preview-blur.hidden-blur {
@@ -1127,7 +1127,7 @@
     max-height: none;
     object-fit: contain;
     opacity: 0;
-    transition: opacity 80ms linear;
+    transition: opacity var(--motion-fast) var(--ease);
   }
 
   .preview-frame .preview-hi.loaded {
@@ -1167,7 +1167,7 @@
   .lightbox-footer {
     justify-content: center;
     gap: 16px;
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .audio-warning {
@@ -1184,7 +1184,7 @@
     border-radius: 10px;
     background: var(--surface);
     color: var(--text);
-    font-size: 13px;
+    font-size: var(--fs-13);
     transform: translateX(-50%);
     box-shadow: var(--shadow);
   }

@@ -114,6 +114,6 @@
 
   .byte-error {
     color: var(--danger);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 </style>

@@ -114,7 +114,7 @@
     border-radius: var(--radius-pill);
     background: var(--danger);
     color: var(--on-accent);
-    font-size: 10px;
+    font-size: var(--fs-11);
     font-weight: 700;
     line-height: 16px;
     text-align: center;
@@ -148,7 +148,7 @@
   }
 
   .notification-head strong {
-    font-size: 14px;
+    font-size: var(--fs-14);
   }
 
   .notification-action {
@@ -156,7 +156,7 @@
     border: 0;
     background: none;
     color: var(--accent-text);
-    font-size: 12px;
+    font-size: var(--fs-12);
     cursor: pointer;
   }
 
@@ -168,7 +168,7 @@
     margin: 0;
     padding: 28px 14px;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
     text-align: center;
   }
 
@@ -216,7 +216,7 @@
   .notification-message {
     overflow-wrap: anywhere;
     color: var(--text);
-    font-size: 13px;
+    font-size: var(--fs-13);
     line-height: 1.45;
   }
 
@@ -226,7 +226,7 @@
 
   .notification-meta {
     color: var(--text-2);
-    font-size: 11px;
+    font-size: var(--fs-11);
   }
 
   .notification-foot {

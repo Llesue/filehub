@@ -251,7 +251,7 @@
     background: var(--surface);
     color: var(--text);
     font-family: var(--font-mono);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
     line-height: 1.6;
   }
 
@@ -265,6 +265,6 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 </style>

@@ -19,6 +19,6 @@
     background: var(--surface);
     color: var(--text);
     box-shadow: var(--shadow-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 </style>

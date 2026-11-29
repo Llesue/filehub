@@ -150,7 +150,7 @@
   .share-overlay {
     position: fixed;
     inset: 0;
-    z-index: 65;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     padding: 24px;
@@ -187,13 +187,13 @@
 
   h2 {
     margin: 0 0 4px;
-    font-size: 20px;
+    font-size: var(--fs-20);
     font-weight: 500;
   }
 
   header span {
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   form {
@@ -207,7 +207,7 @@
     flex-direction: column;
     gap: 5px;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   input,
@@ -255,7 +255,7 @@
   .created p {
     margin: 0 0 8px;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   code {
@@ -266,13 +266,13 @@
     background: var(--surface-2);
     color: var(--text);
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .error {
     margin: 0;
     color: var(--danger);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .icon-button {

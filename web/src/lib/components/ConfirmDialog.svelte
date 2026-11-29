@@ -131,7 +131,7 @@
 
   h2 {
     margin: 0 0 8px;
-    font-size: 20px;
+    font-size: var(--fs-20);
     font-weight: 500;
   }
 
@@ -143,7 +143,7 @@
     overflow: auto;
     margin: 0 0 16px;
     color: var(--text-2);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
     line-height: 1.6;
   }
 
@@ -160,7 +160,7 @@
     margin: 0 0 8px;
     padding: 0;
     color: var(--text-2);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
     line-height: 1.6;
     list-style: none;
   }
@@ -175,7 +175,7 @@
   .more {
     margin: 0 0 16px;
     color: var(--text-2);
-    font-size: 14px;
+    font-size: var(--fs-14);
   }
 
   .delete-x {

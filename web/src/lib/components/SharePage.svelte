@@ -968,7 +968,7 @@
     align-items: center;
     gap: 10px;
     margin-bottom: 18px;
-    font-size: 16px;
+    font-size: var(--fs-16);
     font-weight: 600;
   }
 
@@ -987,7 +987,7 @@
     border-radius: 7px;
     background: var(--accent);
     color: var(--on-accent);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
   }
 
   .brand-mark.has-icon {
@@ -997,7 +997,7 @@
   h1 {
     margin: 0;
     color: var(--text);
-    font-size: 24px;
+    font-size: var(--fs-24);
     font-weight: 500;
   }
 
@@ -1008,7 +1008,7 @@
     min-height: 18px;
     margin-top: 8px;
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .share-activity {
@@ -1021,7 +1021,7 @@
     gap: 10px;
     max-width: 320px;
     color: var(--text-2);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
   }
 
   .unlock input {
@@ -1066,7 +1066,7 @@
     gap: 6px;
     color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .path button {
@@ -1110,7 +1110,7 @@
     background: var(--accent);
     color: var(--on-accent);
     cursor: pointer;
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .upload-button input {
@@ -1129,7 +1129,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface-2);
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .selection-actions {
@@ -1163,7 +1163,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .selection-actions button:not(.ghost),
@@ -1245,7 +1245,7 @@
   .entry-name {
     overflow: hidden;
     color: var(--text);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -1253,7 +1253,7 @@
   .entry-meta {
     overflow: hidden;
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -1284,7 +1284,7 @@
 
   .entry-size {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-align: right;
   }
 
@@ -1323,7 +1323,7 @@
     align-items: center;
     justify-content: space-between;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
 
   .upload-row {
@@ -1332,7 +1332,7 @@
     align-items: center;
     gap: 10px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .upload-name {
@@ -1353,7 +1353,7 @@
     height: 100%;
     border-radius: 99px;
     background: var(--accent);
-    transition: width 0.2s ease;
+    transition: width var(--motion-base) var(--ease);
   }
 
   .upload-state {
@@ -1372,12 +1372,12 @@
 
   .muted {
     color: var(--text-2);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
   }
 
   .error {
     color: var(--danger);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   @media (max-width: 640px) {

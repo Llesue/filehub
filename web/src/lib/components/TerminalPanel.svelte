@@ -525,7 +525,7 @@
     border-radius: 6px 6px 0 0;
     background: var(--terminal-bg);
     color: var(--terminal-fg);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .tab-dot {
@@ -576,7 +576,7 @@
     white-space: pre-wrap;
     word-break: break-word;
     font-family: var(--font-mono);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
     line-height: 1.55;
   }
 
@@ -644,7 +644,7 @@
     border-radius: 5px;
     background: transparent;
     color: var(--terminal-muted);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .prompt-line {
@@ -658,7 +658,7 @@
   .prompt {
     flex: 0 0 auto;
     color: var(--accent);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
     white-space: nowrap;
   }
 
@@ -671,7 +671,7 @@
     background: transparent;
     color: var(--terminal-fg);
     font-family: var(--font-mono);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .statusbar {
@@ -683,6 +683,6 @@
     padding: 0 12px;
     background: var(--terminal-titlebar);
     color: var(--terminal-muted);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
   }
 </style>

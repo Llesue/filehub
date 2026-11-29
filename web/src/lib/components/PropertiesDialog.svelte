@@ -173,7 +173,7 @@
 
   h2 {
     margin: 0;
-    font-size: 20px;
+    font-size: var(--fs-20);
   }
 
   .icon-button {
@@ -187,7 +187,7 @@
     grid-template-columns: minmax(90px, 30%) minmax(0, 1fr);
     gap: 8px 14px;
     margin: 0;
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   dt {
@@ -201,7 +201,7 @@
 
   .mono {
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .muted {

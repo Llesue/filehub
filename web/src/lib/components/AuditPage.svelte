@@ -130,13 +130,13 @@
   }
   h1 {
     margin: 0 0 4px;
-    font-size: 24px;
+    font-size: var(--fs-24);
     font-weight: 500;
   }
   p {
     margin: 0;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
   .back {
     display: inline-flex;
@@ -162,7 +162,7 @@
     gap: 10px;
     padding: 9px 12px;
     border-bottom: 1px solid var(--border);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
   .audit-row:last-child {
     border-bottom: 0;
@@ -212,12 +212,12 @@
     border-radius: 99px;
     background: var(--surface-2);
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
   }
   .sentinel {
     min-height: 32px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     text-align: center;
   }
   .muted {

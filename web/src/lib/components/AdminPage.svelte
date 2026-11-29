@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
+  import { slide } from 'svelte/transition';
   import { SvelteMap } from 'svelte/reactivity';
   import { api, type AdminRoot, type ServerPath, type SettingsResponse, type User } from '../api';
   import { branding, brandMark, loadBranding } from '../branding';
@@ -12,10 +13,18 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import ExternalPathDialog from './ExternalPathDialog.svelte';
   import Icon from './Icon.svelte';
+  import PencilHint from './PencilHint.svelte';
+  import CollapseToggle from './CollapseToggle.svelte';
   import NameDialog from './NameDialog.svelte';
   import NewUserDialog from './NewUserDialog.svelte';
   import QuotaDialog from './QuotaDialog.svelte';
   import ByteSizeInput from './ByteSizeInput.svelte';
+
+  const collapseDuration =
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? 0
+      : 180;
 
   let {
     csrf,
@@ -25,6 +34,7 @@
 
   let adminTab = $state<'access' | 'settings'>('access');
   let users = $state<User[]>([]);
+  let expandedUsers = $state<Record<number, boolean>>({});
   let paths = $state<ServerPath[]>([]);
   let settings = $state<SettingsResponse | null>(null);
   let usage = $state<Record<number, number | null>>({});
@@ -98,6 +108,10 @@
       avatarCropSrc = '';
       avatarTarget = null;
     }
+  }
+
+  function toggleUserExpanded(id: number): void {
+    expandedUsers = { ...expandedUsers, [id]: !expandedUsers[id] };
   }
 
   async function load(): Promise<void> {
@@ -1172,7 +1186,7 @@
   {#if loading}<p class="muted">{t($language, '加载中…')}</p>{:else}
     {#if status}
       <section class="admin-section" class:tab-hidden={adminTab !== 'settings'}>
-        <div class="section-heading">
+        <div class="section-heading ui-section-header">
           <h2>{t($language, '系统状态')}</h2>
         </div>
         <div class="status-grid">
@@ -1218,7 +1232,7 @@
       </section>
     {/if}
     <section class="admin-section" class:tab-hidden={adminTab !== 'access'}>
-      <div class="section-heading">
+      <div class="section-heading ui-section-header">
         <h2>{t($language, '外部路径')}</h2>
         <button type="button" class="add-button" onclick={() => (pathOpen = true)}
           >{t($language, '+ 添加外部路径')}</button
@@ -1231,7 +1245,7 @@
         )}
       </p>
       {#each paths as path (path.id)}
-        <div class="path-card">
+        <div class="path-card ui-card">
           {#if editingPathId === path.id}
             <div class="path-alias-form">
               <input
@@ -1252,9 +1266,9 @@
               />
             </div>
           {:else}
-            <button type="button" class="path-alias" onclick={() => beginPathAlias(path)}
-              >{path.alias}</button
-            >
+            <button type="button" class="path-alias" onclick={() => beginPathAlias(path)}>
+              <span class="path-alias-text">{path.alias}</span><PencilHint size={11} />
+            </button>
           {/if}
           {#if savingPathId === path.id}
             <small class="setting-save">{t($language, '保存中…')}</small>
@@ -1270,7 +1284,7 @@
     </section>
 
     <section class="admin-section" class:tab-hidden={adminTab !== 'access'}>
-      <div class="section-heading">
+      <div class="section-heading ui-section-header">
         <h2>{t($language, '用户')}</h2>
         <button type="button" class="add-button" onclick={() => (createOpen = true)}
           >{t($language, '+ 新建用户')}</button
@@ -1284,7 +1298,7 @@
         onchange={chooseAvatarFile}
       />
       {#each users as user (user.id)}
-        <article class="user-card">
+        <article class="user-card ui-card">
           <div class="user-line">
             <button
               type="button"
@@ -1323,6 +1337,14 @@
             <button type="button" class="text-button danger" onclick={() => (deleteUser = user)}
               >{t($language, '删除')}</button
             >
+            <span class="user-collapse">
+              <CollapseToggle
+                expanded={!!expandedUsers[user.id]}
+                label={expandedUsers[user.id] ? t($language, '折叠') : t($language, '展开')}
+                controls={`user-roots-${user.id}`}
+                onToggle={() => toggleUserExpanded(user.id)}
+              />
+            </span>
           </div>
           <div class="feature-row">
             <label>
@@ -1379,8 +1401,9 @@
             <span>{t($language, '最后登录')} {formatDate(user.last_login_at)}</span>
             {#if user.disabled}<span class="danger-text">{t($language, '已禁用')}</span>{/if}
           </div>
-          <div class="roots">
-            {#each roots[user.id] ?? [] as root (root.id)}
+          {#if expandedUsers[user.id]}
+            <div class="roots" id={`user-roots-${user.id}`} transition:slide={{ duration: collapseDuration }}>
+              {#each roots[user.id] ?? [] as root (root.id)}
               <div class="root-row">
                 <span class="root-alias">{root.alias}</span>
                 <span class="root-path">{root.real_path}</span>
@@ -1399,10 +1422,11 @@
                 >
               </div>
             {/each}
-            <button type="button" class="assign-button" onclick={() => (assignUser = user)}
-              >{t($language, '+ 分配外部路径')}</button
-            >
-          </div>
+              <button type="button" class="assign-button" onclick={() => (assignUser = user)}
+                >{t($language, '+ 分配外部路径')}</button
+              >
+            </div>
+          {/if}
         </article>
       {/each}
     </section>
@@ -1995,13 +2019,13 @@
   }
   h1 {
     margin: 0 0 4px;
-    font-size: 24px;
+    font-size: var(--fs-24);
     font-weight: 500;
   }
   .admin-header p {
     margin: 0;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
   .audit-button,
   .add-button {
@@ -2054,7 +2078,7 @@
     border-radius: var(--radius-sm);
     background: color-mix(in srgb, var(--danger) 8%, var(--surface));
     color: var(--danger);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
   .settings-group {
     display: flex;
@@ -2064,7 +2088,7 @@
   .settings-group h3 {
     margin: 8px 0 0;
     color: var(--text);
-    font-size: 14px;
+    font-size: var(--fs-14);
     font-weight: 600;
   }
   .group-heading {
@@ -2105,7 +2129,7 @@
     border: 1px solid var(--border);
     border-radius: 999px;
     color: var(--text-2);
-    font-size: 10.5px;
+    font-size: var(--fs-11);
   }
 
   .online-dot {
@@ -2130,7 +2154,7 @@
   .setting-save {
     margin-left: 6px;
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
     font-weight: 400;
   }
 
@@ -2145,13 +2169,13 @@
   .setting-source {
     margin-left: 6px;
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
   }
 
   .settings-hint {
     margin: 0;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
   .settings-group textarea {
     width: 100%;
@@ -2162,7 +2186,7 @@
     background: var(--surface-2);
     color: var(--text);
     font-family: var(--font-mono);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
     resize: vertical;
   }
   .css-actions {
@@ -2172,25 +2196,17 @@
   .small.ghost {
     background: transparent;
   }
-  .section-heading {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
   h2 {
     margin: 0;
-    font-size: 18px;
-    font-weight: 600;
+    font-size: var(--fs-16);
+    font-weight: var(--fw-semibold);
   }
   .user-card,
   .path-card {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
+    padding: 12px;
   }
   .user-line {
     display: flex;
@@ -2198,8 +2214,14 @@
     align-items: center;
     gap: 10px;
   }
+
+  .user-collapse {
+    display: flex;
+    margin-left: auto;
+  }
   .user-line strong {
-    font-size: 16px;
+    font-size: var(--fs-15);
+    font-weight: var(--fw-semibold);
   }
   .avatar-input {
     display: none;
@@ -2236,14 +2258,14 @@
   .user-meta,
   .muted {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
   .status-grid {
     display: flex;
     flex-direction: column;
     gap: 6px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .status-row {
@@ -2254,7 +2276,7 @@
     border-bottom: 1px solid var(--border);
     color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
 
   .status-row:last-child {
@@ -2264,7 +2286,7 @@
   .slow-requests {
     margin-top: 10px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .slow-requests summary {
@@ -2276,7 +2298,7 @@
     border-radius: 99px;
     background: var(--surface-2);
     color: var(--text-2);
-    font-size: 11px;
+    font-size: var(--fs-11);
   }
 
   .feature-row {
@@ -2284,7 +2306,7 @@
     flex-wrap: wrap;
     gap: 0.75rem 1.25rem;
     margin-top: 0.5rem;
-    font-size: 0.9rem;
+    font-size: var(--fs-14);
   }
 
   .feature-row label {
@@ -2307,7 +2329,7 @@
     border-radius: 99px;
     background: var(--surface-2);
     color: var(--text);
-    font-size: 12px;
+    font-size: var(--fs-12);
   }
   .quota-button {
     border-color: var(--accent);
@@ -2318,7 +2340,7 @@
     border: 0;
     background: transparent;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
   .text-button:hover {
     color: var(--accent-text);
@@ -2342,9 +2364,9 @@
   .root-alias {
     width: 110px;
     overflow: hidden;
-    color: var(--text-2);
-    font-size: 12px;
-    font-weight: 400;
+    color: var(--text);
+    font-size: var(--fs-13);
+    font-weight: var(--fw-regular);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -2353,7 +2375,7 @@
     overflow: hidden;
     color: var(--text-2);
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: var(--fs-12);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -2369,20 +2391,31 @@
     border: 0;
     background: transparent;
     color: var(--accent-text);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
   .path-card {
     flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
   }
   .path-alias {
-    width: 100px;
-    overflow: hidden;
+    display: inline-flex;
+    width: 140px;
+    align-items: center;
+    gap: 4px;
     padding: 0;
     border: 0;
     background: transparent;
     color: var(--text);
-    font-weight: 400;
+    font-size: var(--fs-13);
+    font-weight: var(--fw-regular);
     text-align: left;
+  }
+
+  .path-alias-text {
+    min-width: 0;
+    overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -2422,13 +2455,13 @@
   .setting-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
-    min-height: 52px;
+    min-height: 44px;
     align-items: center;
     gap: 8px 12px;
     padding: 10px 16px;
     border-top: 1px solid var(--border);
     color: var(--text);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
 
   .setting-row > span {
@@ -2448,7 +2481,7 @@
   .slow-hint {
     margin: 6px 0 2px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .zip-fields {
@@ -2463,7 +2496,7 @@
     align-items: center;
     gap: 6px;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
     white-space: nowrap;
   }
 
@@ -2507,7 +2540,7 @@
   .brand-hint {
     margin: 10px 0 0;
     color: var(--text-2);
-    font-size: 13px;
+    font-size: var(--fs-13);
     line-height: 1.5;
   }
 
@@ -2555,7 +2588,7 @@
     }
 
     h1 {
-      font-size: 22px;
+      font-size: var(--fs-20);
     }
 
     .audit-button {

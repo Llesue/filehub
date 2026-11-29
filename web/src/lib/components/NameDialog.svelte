@@ -75,7 +75,7 @@
   .dialog-overlay {
     position: fixed;
     inset: 0;
-    z-index: 70;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     padding: 24px;
@@ -83,8 +83,8 @@
   }
 
   .name-dialog {
-    width: min(420px, 100%);
-    padding: 22px;
+    width: min(var(--modal-sm), 100%);
+    padding: var(--modal-padding);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface);
@@ -93,7 +93,7 @@
 
   h2 {
     margin: 0 0 16px;
-    font-size: 22px;
+    font-size: var(--fs-20);
     font-weight: 600;
   }
 
@@ -101,7 +101,7 @@
     display: grid;
     gap: 6px;
     color: var(--text-2);
-    font-size: 14px;
+    font-size: var(--fs-14);
   }
 
   input {

@@ -95,7 +95,7 @@
   }
 
   header strong {
-    font-size: 16px;
+    font-size: var(--fs-16);
     font-weight: 600;
   }
 
@@ -121,7 +121,7 @@
     border-radius: 50%;
     background: var(--accent-soft);
     color: var(--accent-text);
-    font-size: 22px;
+    font-size: var(--fs-20);
     font-weight: 600;
   }
 

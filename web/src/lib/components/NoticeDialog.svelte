@@ -96,7 +96,7 @@
   }
 
   header strong {
-    font-size: 17px;
+    font-size: var(--fs-16);
   }
 
   .icon-button {
@@ -113,7 +113,7 @@
   p {
     margin: 14px 0 20px;
     color: var(--text-2);
-    font-size: 14.5px;
+    font-size: var(--fs-14);
     line-height: 1.6;
     overflow-wrap: anywhere;
   }

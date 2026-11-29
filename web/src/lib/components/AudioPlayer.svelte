@@ -296,7 +296,7 @@
     min-width: 0;
     overflow: hidden;
     color: var(--text);
-    font-size: 13px;
+    font-size: var(--fs-13);
     font-weight: 500;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -309,7 +309,7 @@
     border: 0;
     background: transparent;
     color: var(--text-2);
-    font-size: 18px;
+    font-size: var(--fs-18);
   }
 
   .audio-controls {
@@ -328,7 +328,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface-2);
     color: var(--text);
-    font-size: 12.5px;
+    font-size: var(--fs-12);
   }
 
   .audio-controls button.primary {
@@ -342,7 +342,7 @@
     align-items: center;
     gap: 6px;
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: var(--fs-11);
   }
 
   .audio-progress input {

@@ -7,8 +7,17 @@
     type Root,
   } from '../api';
   import { copyText } from '../clipboard';
+  import { slide } from 'svelte/transition';
   import { language, t } from '../i18n';
   import Icon from './Icon.svelte';
+  import PencilHint from './PencilHint.svelte';
+  import CollapseToggle from './CollapseToggle.svelte';
+
+  const collapseDuration =
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? 0
+      : 180;
 
   let {
     csrf,
@@ -47,6 +56,7 @@
   let editingGrantLabel = $state('');
   let editingTokenId = $state<number | null>(null);
   let editingTokenName = $state('');
+  let expandedTokens = $state<Record<number, boolean>>({});
 
   let detailsToken = $state<RemoteTokenInfo | null>(null);
   let details = $state<
@@ -71,6 +81,7 @@
       editingExpiryId = null;
       editingGrantId = null;
       editingTokenId = null;
+      expandedTokens = {};
       error = '';
       return;
     }
@@ -119,6 +130,10 @@
 
   function displayPath(grant: RemoteGrantInfo): string {
     return grant.display_path || grant.path;
+  }
+
+  function toggleTokenExpanded(id: number): void {
+    expandedTokens = { ...expandedTokens, [id]: !expandedTokens[id] };
   }
 
   function beginGrantRename(grant: RemoteGrantInfo): void {
@@ -434,7 +449,7 @@
 
       {#if error}<p class="error">{error}</p>{/if}
 
-      <div class="section-head">
+      <div class="section-head ui-section-header">
         <h3>{t($language, '授权目录')}</h3>
         <button type="button" class="add-button" onclick={() => (grantOpen = true)}>
           + {t($language, '添加授权目录')}
@@ -442,7 +457,7 @@
       </div>
       <div class="list">
         {#each grants as grant (grant.id)}
-          <div class="grant-row">
+          <div class="grant-row ui-card">
             <div class="meta">
               {#if editingGrantId === grant.id}
                 <input
@@ -462,7 +477,7 @@
                   title={t($language, '重命名')}
                   onclick={() => beginGrantRename(grant)}
                 >
-                  <span class="inline-text">{grant.label}</span><Icon name="pencil" size={11} />
+                  <span class="inline-text">{grant.label}</span><PencilHint size={11} />
                 </button>
               {/if}
               <span class="path">{displayPath(grant)}</span>
@@ -477,7 +492,7 @@
         {/each}
       </div>
 
-      <div class="section-head">
+      <div class="section-head ui-section-header">
         <h3>{t($language, '访问令牌')}</h3>
         <button type="button" class="add-button" onclick={() => (tokenOpen = true)}>
           + {t($language, '添加访问令牌')}
@@ -485,7 +500,7 @@
       </div>
       <div class="list">
         {#each tokens as token (token.id)}
-          <div class="token-card">
+          <div class="token-card ui-card">
             <div class="token-head">
               <div class="token-title">
                 {#if editingTokenId === token.id}
@@ -506,7 +521,7 @@
                     title={t($language, '重命名')}
                     onclick={() => beginTokenRename(token)}
                   >
-                    <span class="inline-text">{token.name}</span><Icon name="pencil" size={11} />
+                    <span class="inline-text">{token.name}</span><PencilHint size={11} />
                   </button>
                 {/if}
                 <code>{token.prefix}…</code>
@@ -540,9 +555,16 @@
                 <button type="button" class="danger" disabled={busy} onclick={() => void revokeToken(token.id)}>
                   {t($language, '撤销')}
                 </button>
+                <CollapseToggle
+                  expanded={!!expandedTokens[token.id]}
+                  label={expandedTokens[token.id] ? t($language, '折叠') : t($language, '展开')}
+                  controls={`token-grants-${token.id}`}
+                  onToggle={() => toggleTokenExpanded(token.id)}
+                />
               </div>
             </div>
-            <div class="token-grants">
+            {#if expandedTokens[token.id]}
+              <div class="token-grants" id={`token-grants-${token.id}`} transition:slide={{ duration: collapseDuration }}>
               {#each token.grant_ids as grantId (grantId)}
                 <div class="token-grant">
                   <span class="token-grant-name">{grantLabelOf(grantId)}</span>
@@ -557,10 +579,11 @@
                   </div>
                 </div>
               {/each}
-              <button type="button" class="add-dir" onclick={() => openAddDir(token)}>
-                + {t($language, '添加目录')}
-              </button>
-            </div>
+                <button type="button" class="add-dir" onclick={() => openAddDir(token)}>
+                  + {t($language, '添加目录')}
+                </button>
+              </div>
+            {/if}
           </div>
         {:else}
           {#if !loading}<p class="hint">{t($language, '还没有访问令牌。')}</p>{/if}
@@ -782,48 +805,47 @@
 {/if}
 
 <style>
-  .backdrop { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 24px; background: var(--scrim); }
-  .backdrop.nested { z-index: 95; }
-  .dialog { display: grid; width: min(820px, 100%); max-height: calc(100vh - 48px); overflow: auto; gap: 14px; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-2); }
-  .dialog.small { width: min(520px, 100%); }
+  .backdrop { position: fixed; inset: 0; z-index: var(--z-modal); display: grid; place-items: center; padding: 24px; background: var(--scrim); }
+  .backdrop.nested { z-index: var(--z-modal-nested); }
+  .dialog { display: grid; width: min(var(--modal-lg), 100%); max-height: calc(100vh - 48px); overflow: auto; gap: 14px; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-2); }
+  .dialog.small { width: min(var(--modal-md), 100%); }
   .dialog.small.wide { width: min(680px, 100%); }
   header { display: flex; align-items: flex-start; gap: 12px; }
-  header h2 { margin: 0; font-size: 1.15rem; }
-  header p, .hint { margin: 4px 0 0; color: var(--text-2); font-size: .85rem; }
+  header h2 { margin: 0; font-size: var(--fs-18); }
+  header p, .hint { margin: 4px 0 0; color: var(--text-2); font-size: var(--fs-14); }
   .icon { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; }
-  .section-head { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
-  .section-head h3 { margin: 0; font-size: .95rem; }
+  .section-head { margin-top: 4px; }
+  .section-head h3 { margin: 0; font-size: var(--fs-16); }
   .add-button { height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   .list { display: grid; gap: 8px; }
-  .grant-row, .token-card { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
   .grant-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 10px 12px; }
   .grant-row .meta { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
   .meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
   .inline-name { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 4px; min-width: 0; max-width: 100%; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer; }
   .inline-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .grant-name { font-size: 14px; }
-  .inline-input { min-width: 0; width: 150px; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
+  .grant-name { font-size: var(--fs-13); font-weight: var(--fw-regular); }
+  .inline-input { min-width: 0; width: 150px; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-13); }
   .grant-name-input { width: 140px; }
-  .path, .count { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+  .path, .count { color: var(--text-2); font-size: var(--fs-12); overflow-wrap: anywhere; }
   .path { display: block; }
   .grant-row .path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
+  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: var(--fs-12); }
   .token-card { padding: 10px 12px; display: grid; gap: 8px; }
   .token-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
   .token-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-  .token-name { font-size: 13px; }
+  .token-name { font-size: var(--fs-15); }
   .token-head-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
-  code { font-size: 12px; color: var(--text-2); }
-  .link { border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: 12px; }
+  code { font-size: var(--fs-12); color: var(--text-2); }
+  .link { border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: var(--fs-12); }
   .days-input { width: 70px; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); }
   .token-grants { display: grid; gap: 4px; border-top: 1px solid var(--border); padding-top: 8px; }
-  .token-grant { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-  .token-grant-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .token-grant { display: flex; align-items: center; gap: 8px; font-size: var(--fs-12); }
+  .token-grant-name { flex: 1; min-width: 0; overflow: hidden; color: var(--text-2); text-overflow: ellipsis; white-space: nowrap; }
   .token-grant-actions { display: flex; align-items: center; gap: 10px; margin-left: auto; }
-  .mode { color: var(--success); font-size: 12px; }
-  .add-dir { justify-self: start; border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: 12px; padding: 2px 0; }
+  .mode { color: var(--success); font-size: var(--fs-12); }
+  .add-dir { justify-self: start; border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: var(--fs-12); padding: 2px 0; }
   footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-  .loading { margin-right: auto; color: var(--text-2); font-size: 12px; }
+  .loading { margin-right: auto; color: var(--text-2); font-size: var(--fs-12); }
   footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
@@ -831,26 +853,26 @@
   .path-input { display: flex; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
   .path-input input { flex: 1; border: 0; background: transparent; cursor: pointer; }
   .chevron { padding-right: 10px; color: var(--text-2); }
-  .backdrop.picker { z-index: 110; }
-  .picker-dialog { width: min(560px, 100%); gap: 0; padding: 0; overflow: hidden; }
+  .backdrop.picker { z-index: var(--z-picker); }
+  .picker-dialog { width: min(var(--modal-md), 100%); gap: 0; padding: 0; overflow: hidden; }
   .picker-path { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
-  .picker-path code { font-size: 15px; color: var(--text); }
+  .picker-path code { font-size: var(--fs-14); color: var(--text); }
   .picker-list { display: grid; max-height: 360px; overflow: auto; padding: 8px 0; background: var(--surface-2); }
-  .picker-row { display: flex; align-items: center; gap: 10px; padding: 9px 20px; border: 0; background: transparent; color: var(--text); font-size: 14px; text-align: left; cursor: pointer; }
+  .picker-row { display: flex; align-items: center; gap: 10px; padding: 9px 20px; border: 0; background: transparent; color: var(--text); font-size: var(--fs-14); text-align: left; cursor: pointer; }
   .picker-row:hover { background: var(--hover); }
   .picker-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .picker-dialog footer { padding: 14px 20px; background: var(--surface); }
   .picker-empty { padding: 16px 20px; }
-  .field > span { color: var(--text-2); font-size: .85rem; }
+  .field > span { color: var(--text-2); font-size: var(--fs-14); }
   input, select { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
   .grant-picker { display: grid; gap: 4px; max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
-  .check-row { display: flex; align-items: center; gap: 8px; padding: 6px; font-size: 12px; }
+  .check-row { display: flex; align-items: center; gap: 8px; padding: 6px; font-size: var(--fs-12); }
   .check-row.disabled { opacity: .55; }
-  .check-name { font-size: 13px; }
-  .check-path { color: var(--text-2); font-size: 11px; overflow-wrap: anywhere; }
-  .tag { margin-left: auto; color: var(--text-2); font-size: 11px; }
+  .check-name { font-size: var(--fs-13); }
+  .check-path { color: var(--text-2); font-size: var(--fs-11); overflow-wrap: anywhere; }
+  .tag { margin-left: auto; color: var(--text-2); font-size: var(--fs-11); }
   .details { display: grid; gap: 2px; max-height: 320px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
-  .detail-row { display: grid; grid-template-columns: 120px 70px minmax(0, 1fr) 120px 80px; gap: 8px; font-size: 11px; color: var(--text-2); padding: 4px 6px; }
+  .detail-row { display: grid; grid-template-columns: 120px 70px minmax(0, 1fr) 120px 80px; gap: 8px; font-size: var(--fs-11); color: var(--text-2); padding: 4px 6px; }
   .detail-op { color: var(--text); }
   .detail-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .detail-bytes { text-align: right; font-variant-numeric: tabular-nums; }
@@ -892,7 +914,7 @@
       border-bottom: 1px solid var(--border);
     }
     .detail-row:last-child { border-bottom: 0; }
-    .detail-op { grid-area: op; font-size: 12px; font-weight: 600; }
+    .detail-op { grid-area: op; font-size: var(--fs-12); font-weight: 600; }
     .detail-bytes { grid-area: bytes; }
     .detail-path { grid-area: path; }
     .detail-time { grid-area: time; }

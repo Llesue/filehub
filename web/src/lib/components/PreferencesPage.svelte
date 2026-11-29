@@ -98,7 +98,7 @@
     <Icon name="settings" size={24} />
   </header>
 
-  <section class="pref-card">
+  <section class="pref-card ui-card">
     <h2>{t($language, '账号')}</h2>
     <div class="profile-row">
       <button type="button" class="avatar-button" onclick={() => avatarInput?.click()}>
@@ -107,7 +107,7 @@
         {:else}
           {user.username.slice(0, 1).toUpperCase()}
         {/if}
-        <span class="avatar-edit"><Icon name="pencil" size={14} /></span>
+        <span class="avatar-edit pencil-hint"><Icon name="pencil" size={14} /></span>
       </button>
       <div class="profile-info">
         <strong>{user.username}</strong>
@@ -126,7 +126,7 @@
   </section>
 
   {#if canShareRemote}
-    <section class="pref-card">
+    <section class="pref-card ui-card">
       <h2>{t($language, '远程共享设置')}</h2>
       <p class="hint">{t($language, '把本地目录授权给其他 FileHub 实例。')}</p>
       <button type="button" class="pref-action" onclick={() => (sharingOpen = true)}>
@@ -136,7 +136,7 @@
     <RemoteShareSettings {csrf} open={sharingOpen} onClose={() => (sharingOpen = false)} />
   {/if}
 
-  <section class="pref-card">
+  <section class="pref-card ui-card">
     <h2>{t($language, '外观')}</h2>
     <label class="pref-row">
       <span>{t($language, '主题')}</span>
@@ -185,7 +185,7 @@
     {/if}
   </section>
 
-  <section class="pref-card">
+  <section class="pref-card ui-card">
     <h2>{t($language, '文件浏览')}</h2>
     {#if canMountRemote}
       <div class="pref-row">
@@ -274,26 +274,23 @@
   }
   h1 {
     margin: 0 0 4px;
-    font-size: 24px;
+    font-size: var(--fs-24);
     font-weight: 500;
   }
   .page-header p {
     margin: 0;
     color: var(--text-2);
-    font-size: 13.5px;
+    font-size: var(--fs-13);
   }
   .pref-card {
     display: flex;
     flex-direction: column;
     gap: 14px;
-    padding: 18px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
+    padding: 16px;
   }
   h2 {
     margin: 0;
-    font-size: 17px;
+    font-size: var(--fs-16);
     font-weight: 600;
   }
   .profile-row {
@@ -315,7 +312,7 @@
     border-radius: 50%;
     background: var(--accent-soft);
     color: var(--accent-text);
-    font-size: 24px;
+    font-size: var(--fs-24);
     font-weight: 600;
   }
   .avatar-button img {
@@ -344,7 +341,7 @@
     gap: 4px;
   }
   .profile-info strong {
-    font-size: 16px;
+    font-size: var(--fs-16);
   }
   .link {
     align-self: flex-start;
@@ -352,7 +349,7 @@
     border: 0;
     background: transparent;
     color: var(--accent-text);
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
   .hidden-input {
     display: none;
@@ -369,12 +366,12 @@
 
   .pref-row {
     display: flex;
-    min-height: 36px;
+    min-height: 44px;
     align-items: center;
     justify-content: space-between;
     gap: 16px;
     color: var(--text);
-    font-size: 14px;
+    font-size: var(--fs-13);
   }
   .pref-row select {
     width: min(220px, 50%);
@@ -392,7 +389,7 @@
   }
   .saving {
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-12);
     text-align: right;
   }
 </style>
