@@ -47,6 +47,11 @@ fn should_compress_response(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
+    // Server-sent events must stay unbuffered; compressing them can delay or
+    // coalesce events and break live updates.
+    if mime == "text/event-stream" {
+        return false;
+    }
     mime.starts_with("text/")
         || matches!(
             mime.as_str(),
@@ -294,4 +299,31 @@ async fn shutdown_signal() {
     }
 
     tracing::info!("shutdown signal received");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compress(content_type: &'static str) -> bool {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        should_compress_response(
+            StatusCode::OK,
+            Version::HTTP_11,
+            &headers,
+            &Extensions::new(),
+        )
+    }
+
+    #[test]
+    fn compression_targets_compressible_responses_only() {
+        assert!(compress("text/html; charset=utf-8"));
+        assert!(compress("application/json"));
+        assert!(compress("image/svg+xml"));
+        assert!(!compress("text/event-stream"));
+        assert!(!compress("video/x-matroska"));
+        assert!(!compress("application/zip"));
+        assert!(!compress("application/octet-stream"));
+    }
 }
