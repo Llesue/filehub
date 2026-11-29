@@ -16,6 +16,7 @@
 - Pencil edit affordances appear on hover or keyboard focus and remain visible on touch devices.
 - Sidebar directory reordering uses a live placement animation and the normal pointer cursor. The selection summary no longer repeats directory counts and 0 B.
 - Copy, move and upload progress show the transfer speed; the cancel action sits below the progress bar.
+- Media, archives and other pre-compressed downloads skip gzip, and byte sizes scale automatically from KB through TB.
 
 ### Fixed
 
