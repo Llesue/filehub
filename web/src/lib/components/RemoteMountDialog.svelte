@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import {
     api,
     ApiError,
@@ -30,7 +31,7 @@
     mounts: RemoteMount[];
   };
 
-  let view = $state<'list' | 'wizard' | 'attach'>('list');
+  let view = $state<'list' | 'wizard'>('list');
   let mounts = $state<RemoteMount[]>([]);
   let loading = $state(false);
   let error = $state('');
@@ -42,8 +43,8 @@
   let addressBusy = $state(false);
   let editingId = $state<number | null>(null);
   let editingAlias = $state('');
-  let bindGroup = $state<Group | null>(null);
-  let availableGrants = $state<Array<{ id: number; label: string; mode: 'ro' | 'rw' }>>([]);
+  type AvailableGrant = { id: number; label: string; mode: 'ro' | 'rw'; mounted: boolean };
+  let availableByGroup = $state<Record<string, AvailableGrant[]>>({});
   let attachBusy = $state(false);
 
   let wizardStep = $state<1 | 2>(1);
@@ -107,11 +108,32 @@
     error = '';
     try {
       mounts = (await api.remoteMounts()).mounts;
+      await tick();
+      await loadAvailable();
     } catch (value) {
       error = message(value);
     } finally {
       loading = false;
     }
+  }
+
+  async function loadAvailable(): Promise<void> {
+    const next: Record<string, AvailableGrant[]> = {};
+    for (const group of groups) {
+      const mount = group.mounts[0];
+      if (!mount || mount.state !== 'online') continue;
+      try {
+        next[group.key] = (await api.remoteMountGrants(mount.id)).grants.map((grant) => ({
+          id: grant.id,
+          label: grant.label,
+          mode: grant.mode,
+          mounted: grant.mounted,
+        }));
+      } catch {
+        // Offline peers simply have no unmounted rows.
+      }
+    }
+    availableByGroup = next;
   }
 
   async function test(group: Group): Promise<void> {
@@ -191,36 +213,13 @@
     }
   }
 
-  async function openAttach(group: Group): Promise<void> {
+  async function attach(group: Group, grantId: number): Promise<void> {
     const mount = group.mounts[0];
-    if (!mount) return;
-    error = '';
-    try {
-      const result = await api.remoteMountGrants(mount.id);
-      availableGrants = result.grants
-        .filter((grant) => !grant.mounted)
-        .map((grant) => ({ id: grant.id, label: grant.label, mode: grant.mode }));
-      if (availableGrants.length === 0) {
-        error = t($language, '没有可添加的目录');
-        return;
-      }
-      bindGroup = group;
-      view = 'attach';
-    } catch (value) {
-      error = message(value);
-    }
-  }
-
-  async function attach(grantId: number): Promise<void> {
-    const group = bindGroup;
-    const mount = group?.mounts[0];
     if (!mount) return;
     attachBusy = true;
     error = '';
     try {
       await api.remoteAttachGrant(mount.id, grantId, csrf);
-      bindGroup = null;
-      view = 'list';
       await load();
       onMounted(null);
     } catch (value) {
@@ -337,10 +336,13 @@
               <button
                 type="button"
                 class="plus"
+                aria-label={t($language, '管理服务器地址')}
                 title={t($language, '管理服务器地址')}
                 onclick={() => openAddresses(group)}
-              >⊕ {group.addresses.length > 1 ? `+${group.addresses.length - 1}` : ''}</button
-              >
+              ><Icon name="plus" size={13} /></button>
+              {#if group.addresses.length > 1}
+                <span class="addr-count">+{group.addresses.length - 1}</span>
+              {/if}
               {#if group.version}<span class="badge">v{group.version}</span>{/if}
               <button type="button" class="link" onclick={() => void test(group)}>
                 {testingKey === group.key
@@ -382,51 +384,36 @@
                 </button>
               </div>
             {/each}
-            {#if group.mounts.length > 0}
-              <button type="button" class="add-grant" onclick={() => void openAttach(group)}>
-                + {t($language, '添加挂载')}
-              </button>
-            {/if}
+            {#each (availableByGroup[group.key] ?? []).filter((grant) => !grant.mounted) as grant (grant.id)}
+              <div class="mount-row unmounted">
+                <span class="alias-text">{grant.label}</span>
+                <span class="badge" class:rw={grant.mode === 'rw'}>
+                  {grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
+                </span>
+                <span class="online">{t($language, '在线')}</span>
+                <button
+                  type="button"
+                  class="add-mount"
+                  disabled={attachBusy}
+                  onclick={() => void attach(group, grant.id)}
+                >{t($language, '添加挂载')}</button>
+              </div>
+            {/each}
           </section>
         {:else}
           {#if !loading}<p class="hint">{t($language, '还没有连接远程目录。')}</p>{/if}
         {/each}
 
         <footer>
-          <button type="button" onclick={onClose}>{t($language, '关闭')}</button>
+          <button type="button" class="secondary" onclick={onClose}>{t($language, '关闭')}</button>
           <button
             type="button"
-            class="add-button"
+            class="primary"
             onclick={() => {
               resetWizard();
               view = 'wizard';
-            }}>+ {t($language, '添加挂载')}</button
+            }}>{t($language, '添加挂载')}</button
           >
-        </footer>
-      {:else if view === 'attach'}
-        <header>
-          <h2>{t($language, '添加挂载')}</h2>
-          <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={() => (view = 'list')}>
-            <Icon name="close" size={16} />
-          </button>
-        </header>
-        <p class="hint">{bindGroup?.name}</p>
-        {#if error}<p class="error">{error}</p>{/if}
-        <div class="list">
-          {#each availableGrants as grant (grant.id)}
-            <button
-              type="button"
-              class="grant-row"
-              disabled={attachBusy}
-              onclick={() => void attach(grant.id)}
-            >
-              <span>{grant.label}</span>
-              <span class="badge">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
-            </button>
-          {/each}
-        </div>
-        <footer>
-          <button type="button" onclick={() => (view = 'list')}>{t($language, '返回')}</button>
         </footer>
       {:else}
         <header>
@@ -567,40 +554,61 @@
   header p { margin: 4px 0 0; color: var(--text-2); font-size: .85rem; }
   .icon { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; }
   .group { border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
-  .group-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-  .server { color: var(--text-2); font-size: .85rem; overflow-wrap: anywhere; }
-  .plus { border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-2); cursor: pointer; padding: 1px 7px; }
-  .link { margin-left: auto; border: none; background: transparent; color: var(--accent-text); cursor: pointer; }
+  .group-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 14px;
+    padding: 13px 0;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .group-head strong { font-size: 14px; }
+  .server { color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
+  .plus {
+    display: grid;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    place-items: center;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text-2);
+    cursor: pointer;
+  }
+  .addr-count {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-2);
+    font-size: 11px;
+  }
+  .link { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; font-size: 12px; }
   .mount-row {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 10px 14px;
-    border-top: 1px solid var(--border);
-    flex-wrap: wrap;
-  }
-  .alias { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; }
-  .alias-input { min-width: 120px; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); }
-  .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: .75rem; }
-  .badge.rw { color: var(--success); }
-  .online { color: var(--success); font-size: .8rem; }
-  .offline { color: var(--danger); font-size: .8rem; }
-  .cache { color: var(--text-2); font-size: .78rem; }
-  .danger { margin-left: auto; border: none; background: transparent; color: var(--danger); cursor: pointer; }
-  .add-grant {
-    align-self: flex-start;
-    padding: 8px 14px;
+    padding: 7px 14px;
     border: 0;
-    background: transparent;
-    color: var(--accent-text);
-    font-size: 12.5px;
-    cursor: pointer;
-    text-align: left;
+    flex-wrap: wrap;
+    font-size: 12px;
   }
-  footer { display: flex; justify-content: flex-end; gap: 8px; }
+  .mount-row.unmounted { padding-bottom: 12px; }
+  .alias { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; font-size: 12px; }
+  .alias-text { font-size: 12px; }
+  .alias-input { min-width: 120px; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font-size: 12px; }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: 11px; }
+  .badge.rw { color: var(--success); }
+  .online { color: var(--success); font-size: 12px; }
+  .offline { color: var(--danger); font-size: 12px; }
+  .cache { color: var(--text-2); font-size: 12px; }
+  .danger { margin-left: auto; border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
+  .add-mount { margin-left: auto; border: none; background: transparent; color: var(--success); cursor: pointer; font-size: 12px; }
+  footer { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; }
   footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
+  footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
-  footer .add-button { border: 1px solid var(--border); background: var(--surface); color: var(--text); }
   .hint, .error { margin: 0; color: var(--text-2); font-size: .85rem; }
   .error { color: var(--danger); }
   .field { display: grid; gap: 6px; }
