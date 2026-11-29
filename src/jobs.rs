@@ -13,6 +13,10 @@ use crate::db::{Db, JobRecord, unix_now};
 use crate::error::AppError;
 use crate::events::EventBus;
 
+/// How long a cancelled job may keep running so it can abort transfers and
+/// remove partial files before the runtime drops it.
+const CANCELLATION_GRACE: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JobKind {
     DirSize,
@@ -589,10 +593,29 @@ impl JobManager {
             id: id.clone(),
             cancel: token.clone(),
         };
-        let outcome = tokio::select! {
-            biased;
-            () = token.cancelled() => Err(AppError::Cancelled),
-            result = run(context) => result,
+        let mut cancelled_by_user = false;
+        let outcome = {
+            let job = run(context);
+            tokio::pin!(job);
+            tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    // Let the job see the token so it can abort writers and
+                    // delete partial files. Force it to stop if it ignores the
+                    // cancellation for too long.
+                    cancelled_by_user = true;
+                    match tokio::time::timeout(CANCELLATION_GRACE, &mut job).await {
+                        Ok(result) => result,
+                        Err(_) => Err(AppError::Cancelled),
+                    }
+                }
+                result = &mut job => result,
+            }
+        };
+        let outcome = if cancelled_by_user {
+            Err(AppError::Cancelled)
+        } else {
+            outcome
         };
         drop(permit);
         let elapsed_ms = started.elapsed().as_millis();

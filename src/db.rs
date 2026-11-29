@@ -1623,7 +1623,11 @@ impl Db {
     ) -> anyhow::Result<()> {
         let id = id.to_owned();
         self.call_serialized(move |connection| {
-            let transaction = connection.transaction()?;
+            // A deferred transaction would read first and then fail with
+            // SQLITE_BUSY_SNAPSHOT when another writer commits in between.
+            // Take the writer lock up front instead.
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (total_size, chunk_size, mut bitmap): (i64, i64, Vec<u8>) = transaction.query_row(
                 "SELECT total_size, chunk_size, chunk_bitmap FROM upload_sessions \
                      WHERE id = ?1 AND user_id = ?2",
