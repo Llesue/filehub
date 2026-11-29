@@ -90,6 +90,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
         42,
         include_str!("../migrations/0042_user_password_state.sql"),
     ),
+    (43, include_str!("../migrations/0043_reserved_preview.sql")),
+    (44, include_str!("../migrations/0044_reserved_preview.sql")),
+    (45, include_str!("../migrations/0045_mount_tokens.sql")),
 ];
 
 pub fn unix_now() -> i64 {

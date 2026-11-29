@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.10 - 2026-11-29
+
+### Added
+
+- Remote directory management is grouped by access token and shows the token name, server address, alternate-address count and peer version.
+- Two-step mount wizard: connect to a server, then select and rename multiple remote folders.
+- Mounted folders show online/offline state and thumbnail cache usage; aliases can be edited in place and unmounting asks for confirmation.
+- Server addresses are managed in a separate dialog and are tried from top to bottom.
+
 ## v0.2.9 - 2026-11-29
 
 ### Fixed

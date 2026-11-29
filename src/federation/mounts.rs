@@ -16,7 +16,7 @@ use crate::db::User;
 use crate::error::AppError;
 use crate::federation::client::PeerClient;
 use crate::federation::crypto;
-use crate::federation::db::FederationMount;
+use crate::federation::db::{FederationMount, FederationMountToken};
 use crate::federation::ssrf;
 use crate::state::AppState;
 
@@ -331,6 +331,25 @@ async fn ensure_mount_limit(state: &Arc<AppState>, user_id: i64) -> Result<(), A
     Ok(())
 }
 
+async fn remember_mount_token(state: &Arc<AppState>, mount_id: i64, token: &str, grants: &Value) {
+    let token_key = auth::sha256_hex(token);
+    let token_prefix: String = token.chars().take(10).collect();
+    let token_name = grants
+        .get("token_name")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&token_prefix)
+        .to_owned();
+    let expires_at = grants.get("token_expires_at").and_then(Value::as_i64);
+    if let Err(error) = state
+        .db
+        .federation_upsert_mount_token(mount_id, &token_key, &token_name, &token_prefix, expires_at)
+        .await
+    {
+        tracing::warn!(mount = mount_id, %error, "failed to store remote token metadata");
+    }
+}
+
 async fn mount_inner(
     state: &Arc<AppState>,
     user: &User,
@@ -489,6 +508,7 @@ async fn mount_inner(
             Some(user.id),
             json!({ "user_id": user.id }),
         );
+        remember_mount_token(state, existing.id, token, &grants).await;
         let root = state
             .db
             .find_root(existing.root_id, user.id)
@@ -559,6 +579,7 @@ async fn mount_inner(
             return Err(error);
         }
     };
+    remember_mount_token(state, mount_id, token, &grants).await;
     state
         .db
         .federation_replace_endpoints(mount_id, urls)
@@ -1160,6 +1181,53 @@ pub(crate) fn refresh_capabilities_now(state: &Arc<AppState>, mount: &Federation
     });
 }
 
+async fn mount_token_meta(
+    state: &Arc<AppState>,
+    mount: &FederationMount,
+) -> Result<FederationMountToken, AppError> {
+    if let Some(meta) = state
+        .db
+        .federation_mount_token(mount.id)
+        .await
+        .map_err(AppError::internal)?
+    {
+        return Ok(meta);
+    }
+    let key = crypto::mount_key(&state.db)
+        .await
+        .map_err(AppError::internal)?;
+    let raw = crypto::decrypt(&key, &mount.token_ciphertext).unwrap_or_default();
+    let token_key = if raw.is_empty() {
+        format!("mount-{}", mount.id)
+    } else {
+        auth::sha256_hex(&raw)
+    };
+    let token_prefix: String = raw.chars().take(10).collect();
+    let token_name = if token_prefix.is_empty() {
+        format!("令牌 {}", mount.id)
+    } else {
+        token_prefix.clone()
+    };
+    let meta = FederationMountToken {
+        mount_id: mount.id,
+        token_key,
+        token_name,
+        token_prefix,
+        expires_at: None,
+    };
+    let _ = state
+        .db
+        .federation_upsert_mount_token(
+            mount.id,
+            &meta.token_key,
+            &meta.token_name,
+            &meta.token_prefix,
+            meta.expires_at,
+        )
+        .await;
+    Ok(meta)
+}
+
 pub async fn list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1185,6 +1253,7 @@ pub async fn list(
             .join("federation-thumbs")
             .join(mount.id.to_string());
         let thumb_cache_bytes = directory_size(&thumb_dir);
+        let token_meta = mount_token_meta(&state, &mount).await?;
         let state_name = match mount.last_error_code.as_deref() {
             Some("TOKEN_REVOKED" | "TOKEN_EXPIRED") => "token_invalid",
             Some("GRANT_REVOKED") => "grant_revoked",
@@ -1222,6 +1291,11 @@ pub async fn list(
             "mode": mount.mode,
             "owner_name": mount.owner_name,
             "avatar_version": mount.avatar_version,
+            "token_key": token_meta.token_key,
+            "token_name": token_meta.token_name,
+            "token_prefix": token_meta.token_prefix,
+            "token_expires_at": token_meta.expires_at,
+            "peer_version": mount.peer_version,
             "capabilities": serde_json::from_str::<Value>(&mount.capabilities)
                 .unwrap_or_else(|_| json!([])),
             "thumb_cache_bytes": thumb_cache_bytes,

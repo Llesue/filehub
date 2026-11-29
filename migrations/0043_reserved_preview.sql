@@ -1,0 +1,2 @@
+-- M43: reserved for a rolled-back preview schema.
+-- Kept as a no-op so databases that saw user_version 43 can still move forward.

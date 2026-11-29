@@ -697,7 +697,12 @@ pub async fn grants(
             })
         })
         .collect();
-    Ok(Json(json!({ "grants": items })))
+    Ok(Json(json!({
+        "token_name": auth.token.name,
+        "token_prefix": auth.token.prefix,
+        "token_expires_at": auth.token.expires_at,
+        "grants": items,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

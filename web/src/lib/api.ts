@@ -82,6 +82,11 @@ export interface RemoteMount {
   capabilities: string[];
   owner_name?: string;
   avatar_version?: number;
+  token_key?: string;
+  token_name?: string;
+  token_prefix?: string;
+  token_expires_at?: number | null;
+  peer_version?: string;
   thumb_cache_bytes?: number;
   state: 'online' | 'offline' | 'token_invalid' | 'grant_revoked' | 'unsupported';
   last_ok_at: number | null;

@@ -1,0 +1,2 @@
+-- M44: reserved for a rolled-back preview schema.
+-- Kept as a no-op so databases that saw user_version 44 can still move forward.

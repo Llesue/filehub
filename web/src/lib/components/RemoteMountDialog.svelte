@@ -1,8 +1,13 @@
 <script lang="ts">
-  import { api, ApiError, type RemoteMount } from '../api';
+  import {
+    api,
+    ApiError,
+    type RemoteGrant,
+    type RemoteMount,
+  } from '../api';
   import { language, t } from '../i18n';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
-  import RemoteMountWizard from './RemoteMountWizard.svelte';
 
   let {
     open,
@@ -16,61 +21,79 @@
     onMounted: (rootId: number | null) => void;
   } = $props();
 
-  let view = $state<'list' | 'wizard' | 'grants'>('list');
-  let mounts = $state<RemoteMount[]>([]);
-  let busy = $state(false);
-  let backdropPressed = $state(false);
-  let error = $state('');
-  let reconnectId = $state<number | null>(null);
-  let reconnectToken = $state('');
-  let confirmRemove = $state<number | null>(null);
-  let renameId = $state<number | null>(null);
-  let renameAlias = $state('');
-  let latency = $state<Record<number, number>>({});
-  let grantsMount = $state<RemoteMount | null>(null);
-  let availableGrants = $state<
-    Array<{
-      id: number;
-      label: string;
-      mode: 'ro' | 'rw';
-      mounted: boolean;
-      mount_id: number | null;
-      current: boolean;
-    }>
-  >([]);
-  let grantsBusy = $state(false);
-  let grantsError = $state('');
-  let menuId = $state<number | null>(null);
-  let addressEditId = $state<number | null>(null);
-  let addressEditText = $state('');
-  let addressEditBusy = $state(false);
-  let addressEditError = $state('');
-  let menuPosition = $state<{ left: number; top: number; maxHeight: number } | null>(null);
-  const menuMount = $derived(menuId === null ? null : (mounts.find((item) => item.id === menuId) ?? null));
+  type Group = {
+    key: string;
+    name: string;
+    baseUrl: string;
+    version: string;
+    addresses: string[];
+    mounts: RemoteMount[];
+  };
 
-  $effect(() => {
-    if (open) {
-      view = 'list';
-      confirmRemove = null;
-      reconnectId = null;
-      reconnectToken = '';
-      menuId = null;
-      addressEditId = null;
-      addressEditError = '';
-      void load();
+  let view = $state<'list' | 'wizard' | 'attach'>('list');
+  let mounts = $state<RemoteMount[]>([]);
+  let loading = $state(false);
+  let error = $state('');
+  let latency = $state<Record<string, number>>({});
+  let testingKey = $state<string | null>(null);
+  let removeTarget = $state<RemoteMount | null>(null);
+  let addressGroup = $state<Group | null>(null);
+  let addressText = $state('');
+  let addressBusy = $state(false);
+  let editingId = $state<number | null>(null);
+  let editingAlias = $state('');
+  let bindGroup = $state<Group | null>(null);
+  let availableGrants = $state<Array<{ id: number; label: string; mode: 'ro' | 'rw' }>>([]);
+  let attachBusy = $state(false);
+
+  let wizardStep = $state<1 | 2>(1);
+  let wizardUrl = $state('');
+  let wizardToken = $state('');
+  let showToken = $state(false);
+  let wizardBusy = $state(false);
+  let wizardError = $state('');
+  let wizardVersion = $state('');
+  let wizardIps = $state<string[]>([]);
+  let wizardAddressClass = $state('');
+  let wizardGrants = $state<RemoteGrant[]>([]);
+  let wizardSelected = $state<number[]>([]);
+  let wizardAliases = $state<Record<number, string>>({});
+
+  const groups = $derived.by(() => {
+    const result: Record<string, Group> = {};
+    for (const mount of mounts) {
+      const key = mount.token_key ?? `${mount.base_url}:${mount.token_prefix ?? ''}`;
+      const existing = result[key];
+      const addresses = [mount.base_url];
+      for (const address of mount.addresses ?? []) {
+        if (!addresses.includes(address.url)) addresses.push(address.url);
+      }
+      if (existing) {
+        existing.mounts.push(mount);
+        for (const address of addresses) {
+          if (!existing.addresses.includes(address)) existing.addresses.push(address);
+        }
+      } else {
+        result[key] = {
+          key,
+          name: mount.token_name || mount.token_prefix || t($language, '远程令牌'),
+          baseUrl: mount.base_url,
+          version: '',
+          addresses,
+          mounts: [mount],
+        };
+      }
     }
+    for (const group of Object.values(result)) {
+      group.version = group.mounts.find((mount) => mount.peer_version)?.peer_version ?? '';
+    }
+    return Object.values(result);
   });
 
   $effect(() => {
-    if (menuId === null) return;
-    const close = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest('.row-actions') || target?.closest('.row-menu')) return;
-      menuId = null;
-      menuPosition = null;
-    };
-    window.addEventListener('pointerdown', close);
-    return () => window.removeEventListener('pointerdown', close);
+    if (!open) return;
+    view = 'list';
+    load();
   });
 
   function message(value: unknown): string {
@@ -79,1012 +102,500 @@
     return String(value);
   }
 
-  $effect(() => {
-    if (menuId === null) return;
-    const close = () => {
-      menuId = null;
-      menuPosition = null;
-    };
-    const onScroll = (event: Event) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest('.row-menu')) return;
-      close();
-    };
-    window.addEventListener('scroll', onScroll, true);
-    window.addEventListener('resize', close);
-    return () => {
-      window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('resize', close);
-    };
-  });
-
-  function openRowMenu(event: MouseEvent, mount: RemoteMount): void {
-    event.stopPropagation();
-    if (menuId === mount.id) {
-      menuId = null;
-      menuPosition = null;
-      return;
-    }
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    const width = 168;
-    const margin = 8;
-    const left = Math.max(margin, Math.min(rect.right - width, window.innerWidth - width - margin));
-    const height = 168;
-    const up = rect.bottom + height + margin > window.innerHeight;
-    const top = up
-      ? Math.max(margin, rect.top - height - 4)
-      : rect.bottom + 4;
-    menuId = mount.id;
-    menuPosition = {
-      left,
-      top,
-      maxHeight: Math.max(120, window.innerHeight - top - margin),
-    };
-  }
-
   async function load(): Promise<void> {
+    loading = true;
+    error = '';
     try {
       mounts = (await api.remoteMounts()).mounts;
     } catch (value) {
       error = message(value);
+    } finally {
+      loading = false;
     }
   }
 
-  async function test(id: number): Promise<void> {
-    busy = true;
+  async function test(group: Group): Promise<void> {
+    const mount = group.mounts[0];
+    if (!mount) return;
+    testingKey = group.key;
     error = '';
     try {
-      const result = await api.remoteTestMount(id, csrf);
-      if (!result.ok) {
-        error = result.message ?? t($language, '连接失败');
-        if (result.removed) {
-          onMounted(null);
-          await load();
-          return;
-        }
-      } else {
-        latency = { ...latency, [id]: result.latency_ms };
-      }
-      await load();
+      const result = await api.remoteTestMount(mount.id, csrf);
+      latency = { ...latency, [group.key]: result.latency_ms };
     } catch (value) {
       error = message(value);
     } finally {
-      busy = false;
+      testingKey = null;
     }
   }
 
-  async function remove(id: number): Promise<void> {
-    if (confirmRemove !== id) {
-      confirmRemove = id;
-      return;
-    }
-    busy = true;
-    error = '';
-    try {
-      await api.remoteDeleteMount(id, csrf);
-      confirmRemove = null;
-      await load();
-      onMounted(null);
-    } catch (value) {
-      error = message(value);
-    } finally {
-      busy = false;
-    }
+  function openAddresses(group: Group): void {
+    addressGroup = group;
+    addressText = group.addresses.join('\n');
   }
 
-  async function rename(id: number): Promise<void> {
-    if (!renameAlias.trim()) return;
-    busy = true;
-    error = '';
-    try {
-      await api.remoteRenameMount(id, renameAlias.trim(), csrf);
-      renameId = null;
-      renameAlias = '';
-      await load();
-      onMounted(null);
-    } catch (value) {
-      error = message(value);
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function reconnect(id: number): Promise<void> {
-    if (!reconnectToken.trim()) return;
-    busy = true;
-    error = '';
-    try {
-      await api.remoteReauthMount(id, reconnectToken.trim(), csrf);
-      reconnectId = null;
-      reconnectToken = '';
-      await load();
-      onMounted(null);
-    } catch (value) {
-      error = message(value);
-    } finally {
-      busy = false;
-    }
-  }
-
-  function latencyClass(value: number): string {
-    if (value <= 100) return 'good';
-    if (value <= 300) return 'warn';
-    return 'bad';
-  }
-
-  function cacheLabel(bytes: number | undefined): string {
-    if (!bytes) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB'];
-    let value = bytes;
-    let unit = 0;
-    while (value >= 1024 && unit < units.length - 1) {
-      value /= 1024;
-      unit += 1;
-    }
-    return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
-  }
-
-  async function openMountGrants(mount: RemoteMount): Promise<void> {
-    grantsMount = mount;
-    view = 'grants';
-    grantsError = '';
-    grantsBusy = true;
-    try {
-      const result = await api.remoteMountGrants(mount.id);
-      availableGrants = result.grants;
-    } catch (value) {
-      grantsError = message(value);
-      availableGrants = [];
-    } finally {
-      grantsBusy = false;
-    }
-  }
-
-  async function attachGrant(grantId: number): Promise<void> {
-    if (!grantsMount) return;
-    grantsBusy = true;
-    grantsError = '';
-    try {
-      const result = await api.remoteAttachGrant(grantsMount.id, grantId, csrf);
-      onMounted(result.root_id);
-      await openMountGrants(grantsMount);
-      await load();
-    } catch (value) {
-      grantsError = message(value);
-    } finally {
-      grantsBusy = false;
-    }
-  }
-
-  function activeAddress(mount: RemoteMount): string {
-    return (
-      mount.addresses?.find((address) => address.active)?.url ??
-      mount.base_url
-    );
-  }
-
-  function addressCount(mount: RemoteMount): number {
-    return mount.addresses?.length ?? 0;
-  }
-
-  function addressTitle(mount: RemoteMount): string {
-    const addresses = mount.addresses ?? [];
-    if (addresses.length === 0) return mount.base_url;
-    return addresses
-      .map(
-        (address) =>
-          `${address.active ? '✓ ' : ''}${address.url}${
-            address.state && address.state !== 'online' ? ` (${address.state})` : ''
-          }`,
-      )
-      .join('\n');
-  }
-
-  function openAddressEditor(mount: RemoteMount): void {
-    addressEditId = mount.id;
-    addressEditText = (mount.addresses?.length
-      ? mount.addresses.map((address) => address.url)
-      : [mount.base_url]
-    ).join('\n');
-    addressEditError = '';
-    menuId = null;
-  }
-
-  async function saveAddresses(mount: RemoteMount): Promise<void> {
-    const urls = addressEditText
+  async function saveAddresses(): Promise<void> {
+    const group = addressGroup;
+    if (!group) return;
+    const urls = addressText
       .split(/[\n,]+/)
       .map((value) => value.trim())
       .filter(Boolean);
     if (urls.length === 0) {
-      addressEditError = t($language, '至少需要一个地址');
+      error = t($language, '至少需要一个地址');
       return;
     }
-    addressEditBusy = true;
-    addressEditError = '';
+    addressBusy = true;
+    error = '';
     try {
-      await api.remoteUpdateMountAddresses(mount.id, urls, csrf);
-      addressEditId = null;
-      await load();
-      const updated = mounts.find((item) => item.id === mount.id) ?? null;
-      if (view === 'grants' && updated) {
-        grantsMount = updated;
-        await openMountGrants(updated);
+      for (const mount of group.mounts) {
+        await api.remoteUpdateMountAddresses(mount.id, urls, csrf);
       }
+      addressGroup = null;
+      await load();
+    } catch (value) {
+      error = message(value);
+    } finally {
+      addressBusy = false;
+    }
+  }
+
+  function beginRename(mount: RemoteMount): void {
+    editingId = mount.id;
+    editingAlias = mount.alias;
+  }
+
+  async function finishRename(mount: RemoteMount): Promise<void> {
+    if (editingId !== mount.id) return;
+    const alias = editingAlias.trim();
+    editingId = null;
+    if (!alias || alias === mount.alias) return;
+    try {
+      await api.remoteRenameMount(mount.id, alias, csrf);
+      mounts = mounts.map((item) => (item.id === mount.id ? { ...item, alias } : item));
+    } catch (value) {
+      error = message(value);
+    }
+  }
+
+  async function confirmRemove(): Promise<void> {
+    const mount = removeTarget;
+    removeTarget = null;
+    if (!mount) return;
+    try {
+      await api.remoteDeleteMount(mount.id, csrf);
+      await load();
       onMounted(null);
     } catch (value) {
-      addressEditError = message(value);
+      error = message(value);
+    }
+  }
+
+  async function openAttach(group: Group): Promise<void> {
+    const mount = group.mounts[0];
+    if (!mount) return;
+    error = '';
+    try {
+      const result = await api.remoteMountGrants(mount.id);
+      availableGrants = result.grants
+        .filter((grant) => !grant.mounted)
+        .map((grant) => ({ id: grant.id, label: grant.label, mode: grant.mode }));
+      if (availableGrants.length === 0) {
+        error = t($language, '没有可添加的目录');
+        return;
+      }
+      bindGroup = group;
+      view = 'attach';
+    } catch (value) {
+      error = message(value);
+    }
+  }
+
+  async function attach(grantId: number): Promise<void> {
+    const group = bindGroup;
+    const mount = group?.mounts[0];
+    if (!mount) return;
+    attachBusy = true;
+    error = '';
+    try {
+      await api.remoteAttachGrant(mount.id, grantId, csrf);
+      bindGroup = null;
+      view = 'list';
+      await load();
+      onMounted(null);
+    } catch (value) {
+      error = message(value);
     } finally {
-      addressEditBusy = false;
+      attachBusy = false;
     }
   }
 
-  function stateLabel(state: RemoteMount['state']): string {
-    switch (state) {
-      case 'online':
-        return t($language, '在线');
-      case 'offline':
-        return t($language, '离线');
-      case 'token_invalid':
-        return t($language, '令牌无效');
-      case 'grant_revoked':
-        return t($language, '授权已撤销');
-      case 'unsupported':
-        return t($language, '对端不支持');
+  function resetWizard(): void {
+    wizardStep = 1;
+    wizardUrl = '';
+    wizardToken = '';
+    showToken = false;
+    wizardError = '';
+    wizardVersion = '';
+    wizardIps = [];
+    wizardAddressClass = '';
+    wizardGrants = [];
+    wizardSelected = [];
+    wizardAliases = {};
+  }
+
+  async function probeAndPreview(): Promise<void> {
+    if (!wizardUrl.trim() || !wizardToken.trim()) return;
+    wizardBusy = true;
+    wizardError = '';
+    try {
+      const probe = await api.remoteProbe(wizardUrl.trim(), csrf);
+      wizardVersion = probe.server_version;
+      wizardIps = probe.resolved_ips;
+      wizardAddressClass = probe.address_class;
+      const preview = await api.remotePreview(wizardUrl.trim(), wizardToken.trim(), csrf);
+      wizardGrants = preview.grants;
+      wizardSelected = preview.grants.map((grant) => grant.id);
+      for (const grant of preview.grants) {
+        wizardAliases[grant.id] = grant.label;
+      }
+      wizardStep = 2;
+    } catch (value) {
+      wizardError = message(value);
+    } finally {
+      wizardBusy = false;
     }
   }
 
-  function close(): void {
-    view = 'list';
-    onClose();
+  async function mountSelected(): Promise<void> {
+    if (wizardSelected.length === 0) return;
+    wizardBusy = true;
+    wizardError = '';
+    const rootIds: number[] = [];
+    try {
+      for (const grantId of wizardSelected) {
+        const grant = wizardGrants.find((item) => item.id === grantId);
+        if (!grant) continue;
+        const created = await api.remoteCreateMount(
+          [wizardUrl.trim()],
+          wizardToken.trim(),
+          grantId,
+          (wizardAliases[grantId] ?? grant.label).trim() || grant.label,
+          csrf,
+        );
+        rootIds.push(created.root_id);
+      }
+      resetWizard();
+      view = 'list';
+      await load();
+      onMounted(rootIds[0] ?? null);
+    } catch (value) {
+      wizardError = message(value);
+    } finally {
+      wizardBusy = false;
+    }
+  }
+
+  function formatCache(bytes: number | undefined): string {
+    if (!bytes || bytes <= 0) return '';
+    if (bytes < 1024) return `${bytes}B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+    return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
   }
 </script>
 
 {#if open}
-  {#if view === 'wizard'}
-    <RemoteMountWizard
-      open={true}
-      {csrf}
-      onClose={() => {
-        view = 'list';
-        void load();
-      }}
-      onMounted={(rootId) => {
-        onMounted(rootId);
-        void load();
-      }}
-    />
-  {:else if view === 'grants'}
+  <div class="backdrop" role="presentation" onclick={onClose}>
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div
-      class="backdrop"
-      role="presentation"
-      onpointerdown={(event) => (backdropPressed = event.target === event.currentTarget)}
-      onclick={(event) => {
-        if (backdropPressed && event.target === event.currentTarget) view = 'list';
-        backdropPressed = false;
-      }}
+      class="dialog"
+      role="dialog"
+      tabindex="-1"
+      aria-modal="true"
+      aria-label={t($language, '远程目录')}
+      onclick={(event) => event.stopPropagation()}
     >
-      <div class="dialog grants-dialog" role="dialog" aria-modal="true" aria-label={t($language, '令牌目录')}>
+      {#if view === 'list'}
         <header>
-          <button type="button" class="back" onclick={() => (view = 'list')}>
-            ← {t($language, '返回')}
-          </button>
-          <h2>{t($language, '令牌目录')}</h2>
-          <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={close}>
+          <div>
+            <h2>{t($language, '远程目录')}</h2>
+            <p>{t($language, '挂载另一个 FileHub 实例授权的目录。')}</p>
+          </div>
+          <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={onClose}>
             <Icon name="close" size={16} />
           </button>
         </header>
-        <div class="grants-address">
-          <p class="hint" title={grantsMount ? addressTitle(grantsMount) : ''}>
-            {grantsMount ? activeAddress(grantsMount) : ''}
-          </p>
-          {#if grantsMount}
-            <button
-              type="button"
-              class="pencil"
-              aria-label={t($language, '编辑地址')}
-              title={t($language, '编辑地址')}
-              onclick={() => {
-                if (grantsMount) openAddressEditor(grantsMount);
-              }}
-            >
-              <Icon name="pencil" size={14} />
-            </button>
-          {/if}
-        </div>
-        {#if grantsMount && addressEditId === grantsMount.id}
-          <div class="address-editor">
-            <label for={`addresses-grants-${grantsMount.id}`}>{t($language, '地址列表')}</label>
-            <textarea
-              id={`addresses-grants-${grantsMount.id}`}
-              bind:value={addressEditText}
-              rows="3"
-              placeholder="https://nas.example.com"
-            ></textarea>
-            <p class="hint">{t($language, '每行一个地址，第一行为优先；内网建议放第一行。')}</p>
-            {#if addressEditError}
-              <p class="error">{addressEditError}</p>
-            {/if}
-            <div class="address-actions">
+
+        {#if error}<p class="error">{error}</p>{/if}
+        {#if loading}<p class="hint">{t($language, '加载中…')}</p>{/if}
+
+        {#each groups as group (group.key)}
+          <section class="group">
+            <div class="group-head">
+              <strong>{group.name}</strong>
+              <span class="server">{group.baseUrl}</span>
               <button
                 type="button"
-                class="ghost"
-                disabled={addressEditBusy}
-                onclick={() => (addressEditId = null)}>{t($language, '取消')}</button
+                class="plus"
+                title={t($language, '管理服务器地址')}
+                onclick={() => openAddresses(group)}
+              >⊕ {group.addresses.length > 1 ? `+${group.addresses.length - 1}` : ''}</button
               >
-              <button
-                type="button"
-                disabled={addressEditBusy}
-                onclick={() => grantsMount && void saveAddresses(grantsMount)}>{t(
-                  $language,
-                  '保存地址',
-                )}</button
-              >
+              {#if group.version}<span class="badge">v{group.version}</span>{/if}
+              <button type="button" class="link" onclick={() => void test(group)}>
+                {testingKey === group.key
+                  ? t($language, '测试中…')
+                  : latency[group.key]
+                    ? `${latency[group.key]}ms`
+                    : t($language, '测试链接')}
+              </button>
             </div>
-          </div>
-        {/if}
-        {#if grantsError}
-          <p class="error">{grantsError}</p>
-        {/if}
-        {#if grantsBusy}
-          <p class="hint">{t($language, '加载中…')}</p>
-        {:else if availableGrants.length === 0}
-          <p class="hint">{t($language, '这个令牌没有可用的目录。')}</p>
-        {:else}
-          <div class="list">
-            {#each availableGrants as grant (grant.id)}
-              <div class="grant-row">
-                <div class="grant-info">
-                  <strong>{grant.label}</strong>
-                  <span class="badge" class:rw={grant.mode === 'rw'}>
-                    {grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
-                  </span>
-                  {#if grant.current}
-                    <span class="badge current">{t($language, '当前')}</span>
-                  {:else if grant.mounted}
-                    <span class="badge">{t($language, '已挂载')}</span>
-                  {/if}
-                </div>
-                {#if !grant.mounted}
-                  <button
-                    type="button"
-                    class="primary"
-                    disabled={grantsBusy}
-                    onclick={() => void attachGrant(grant.id)}
-                  >
-                    {t($language, '挂载')}
+            {#each group.mounts as mount (mount.id)}
+              <div class="mount-row">
+                {#if editingId === mount.id}
+                  <input
+                    class="alias-input"
+                    bind:value={editingAlias}
+                    onblur={() => void finishRename(mount)}
+                    onkeydown={(event) => {
+                      if (event.key === 'Enter') event.currentTarget.blur();
+                      if (event.key === 'Escape') {
+                        editingId = null;
+                        editingAlias = '';
+                      }
+                    }}
+                  />
+                {:else}
+                  <button type="button" class="alias" onclick={() => beginRename(mount)}>
+                    {mount.alias}<Icon name="pencil" size={12} />
                   </button>
                 {/if}
+                <span class="badge" class:rw={mount.mode === 'rw'}>{mount.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+                <span class:online={mount.state === 'online'} class:offline={mount.state !== 'online'}>
+                  {mount.state === 'online' ? t($language, '在线') : t($language, '离线')}
+                </span>
+                {#if formatCache(mount.thumb_cache_bytes)}
+                  <span class="cache">{t($language, '缩略图缓存')} {formatCache(mount.thumb_cache_bytes)}</span>
+                {/if}
+                <button type="button" class="danger" onclick={() => (removeTarget = mount)}>
+                  {t($language, '断开挂载')}
+                </button>
               </div>
             {/each}
-          </div>
-        {/if}
+            {#if group.mounts.length > 0}
+              <button type="button" class="add-grant" onclick={() => void openAttach(group)}>
+                {t($language, '添加挂载')}
+              </button>
+            {/if}
+          </section>
+        {:else}
+          {#if !loading}<p class="hint">{t($language, '还没有连接远程目录。')}</p>{/if}
+        {/each}
+
         <footer>
-          <button type="button" onclick={() => (view = 'list')}>
-            {t($language, '返回')}
-          </button>
+          <button type="button" onclick={onClose}>{t($language, '关闭')}</button>
+          <button
+            type="button"
+            class="primary"
+            onclick={() => {
+              resetWizard();
+              view = 'wizard';
+            }}>{t($language, '添加挂载')}</button
+          >
         </footer>
-      </div>
-    </div>
-  {:else}
-    <div
-      class="backdrop"
-      role="presentation"
-      onpointerdown={(event) => (backdropPressed = event.target === event.currentTarget)}
-      onclick={(event) => {
-        if (backdropPressed && event.target === event.currentTarget) close();
-        backdropPressed = false;
-      }}
-    >
-      <div class="dialog" role="dialog" aria-modal="true" aria-label={t($language, '远程目录')}>
+      {:else if view === 'attach'}
         <header>
-          <h2>{t($language, '远程目录')}</h2>
-          <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={close}>
+          <h2>{t($language, '添加挂载')}</h2>
+          <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={() => (view = 'list')}>
+            <Icon name="close" size={16} />
+          </button>
+        </header>
+        <p class="hint">{bindGroup?.name}</p>
+        {#if error}<p class="error">{error}</p>{/if}
+        <div class="list">
+          {#each availableGrants as grant (grant.id)}
+            <button
+              type="button"
+              class="grant-row"
+              disabled={attachBusy}
+              onclick={() => void attach(grant.id)}
+            >
+              <span>{grant.label}</span>
+              <span class="badge">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+            </button>
+          {/each}
+        </div>
+        <footer>
+          <button type="button" onclick={() => (view = 'list')}>{t($language, '返回')}</button>
+        </footer>
+      {:else}
+        <header>
+          <div>
+            <h2>{wizardStep === 1 ? t($language, '连接远程服务器') : t($language, '挂载远程目录')}</h2>
+            {#if wizardStep === 1}
+              <p>{t($language, '先校验地址，未保存的令牌不会发送。')}</p>
+            {/if}
+          </div>
+          <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={() => (view = 'list')}>
             <Icon name="close" size={16} />
           </button>
         </header>
 
-        <p class="hint">{t($language, '挂载另一个 FileHub 实例授权的目录。')}</p>
-
-        {#if error}
-          <p class="error">{error}</p>
-        {/if}
-
-        {#if mounts.length === 0}
-          <p class="empty">{t($language, '还没有挂载远程目录。')}</p>
+        {#if wizardStep === 1}
+          <label class="field">
+            <span>{t($language, '服务器地址')}</span>
+            <input bind:value={wizardUrl} placeholder="https://nas.example.com" />
+          </label>
+          <label class="field">
+            <span>{t($language, '令牌')}</span>
+            <div class="token-row">
+              <input type={showToken ? 'text' : 'password'} bind:value={wizardToken} />
+              <button type="button" onclick={() => (showToken = !showToken)}>
+                {showToken ? t($language, '隐藏') : t($language, '显示')}
+              </button>
+            </div>
+          </label>
+          <p class="hint">{t($language, '也可以直接粘贴对方给的邀请信息。')}</p>
+          {#if wizardVersion}
+            <div class="probe">
+              <strong>FileHub {wizardVersion}</strong>
+              <span>{wizardIps.join(', ')} · {wizardAddressClass}</span>
+            </div>
+          {/if}
+          {#if wizardError}<p class="error">{wizardError}</p>{/if}
+          <footer>
+            <button type="button" onclick={() => (view = 'list')}>{t($language, '取消')}</button>
+            <button
+              type="button"
+              class="primary"
+              disabled={wizardBusy || !wizardUrl.trim() || !wizardToken.trim()}
+              onclick={() => void probeAndPreview()}
+            >
+              {wizardBusy ? t($language, '校验中…') : t($language, '下一步')}
+            </button>
+          </footer>
         {:else}
+          <p class="hint">{wizardUrl} {#if wizardVersion}<span class="badge">v{wizardVersion}</span>{/if}</p>
           <div class="list">
-            {#each mounts as item (item.id)}
-              <div class="row">
-                <div class="mount-info">
-                  <div class="title-line">
-                    <strong>{item.alias}</strong>
-                    <button
-                      type="button"
-                      class="url"
-                      title={addressTitle(item)}
-                      onclick={() => void openMountGrants(item)}
-                    >{activeAddress(item)}{#if addressCount(item) > 1}<span class="address-count"
-                          >+{addressCount(item) - 1}</span
-                        >{/if}</button
-                    >
-                    <button
-                      type="button"
-                      class="pencil"
-                      aria-label={t($language, '编辑地址')}
-                      title={t($language, '编辑地址')}
-                      onclick={() => openAddressEditor(item)}
-                    >
-                      <Icon name="pencil" size={14} />
-                    </button>
-                  </div>
-                  <div class="detail-line">
-                    <em class:rw={item.mode === 'rw'}>
-                      {item.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
-                    </em>
-                    <span class="state" class:bad={item.state !== 'online'}>
-                      {stateLabel(item.state)}
-                    </span>
-                    {#if latency[item.id] !== undefined}
-                      <span class="latency {latencyClass(latency[item.id] ?? 0)}">
-                        {latency[item.id]} ms
-                      </span>
-                    {/if}
-                    <span class="latency"
-                      >{t($language, '缩略图缓存')} {cacheLabel(item.thumb_cache_bytes)}</span
-                    >
-                    <div class="row-actions">
-                      <button
-                        type="button"
-                        class="menu-trigger"
-                        aria-label={t($language, '更多操作')}
-                        title={t($language, '更多操作')}
-                        onclick={(event) => openRowMenu(event, item)}>⋮</button
-                      >
-                    </div>
-                  </div>
-                </div>
-              </div>
-              {#if addressEditId === item.id}
-                <div class="address-editor">
-                  <label for={`addresses-${item.id}`}>{t($language, '地址列表')}</label>
-                  <textarea
-                    id={`addresses-${item.id}`}
-                    bind:value={addressEditText}
-                    rows="3"
-                    placeholder="https://nas.example.com"
-                  ></textarea>
-                  <p class="hint">{t($language, '每行一个地址，第一行为优先；内网建议放第一行。')}</p>
-                  {#if addressEditError}
-                    <p class="error">{addressEditError}</p>
-                  {/if}
-                  <div class="address-actions">
-                    <button
-                      type="button"
-                      class="ghost"
-                      disabled={addressEditBusy}
-                      onclick={() => (addressEditId = null)}>{t($language, '取消')}</button
-                    >
-                    <button
-                      type="button"
-                      disabled={addressEditBusy}
-                      onclick={() => void saveAddresses(item)}>{t($language, '保存地址')}</button
-                    >
-                  </div>
-                </div>
-              {/if}
-              {#if confirmRemove === item.id}
-                <p class="warn">{t($language, '只删除本地挂载记录，不会删除对方文件。')}</p>
-              {/if}
-              {#if renameId === item.id}
-                <div class="reconnect">
-                  <input bind:value={renameAlias} autocomplete="off" />
-                  <button
-                    type="button"
-                    disabled={busy || !renameAlias.trim()}
-                    onclick={() => void rename(item.id)}
-                  >
-                    {t($language, '保存')}
-                  </button>
-                </div>
-              {/if}
-              {#if reconnectId === item.id}
-                <div class="reconnect">
-                  <input
-                    type="password"
-                    bind:value={reconnectToken}
-                    placeholder="fhfed_..."
-                    autocomplete="off"
-                  />
-                  <button
-                    type="button"
-                    disabled={busy || !reconnectToken.trim()}
-                    onclick={() => void reconnect(item.id)}
-                  >
-                    {t($language, '保存令牌')}
-                  </button>
-                </div>
-              {/if}
+            {#each wizardGrants as grant (grant.id)}
+              <label class="grant-row">
+                <input type="checkbox" bind:group={wizardSelected} value={grant.id} />
+                <span>{grant.label}</span>
+                <span class="badge">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+                <input
+                  class="alias-input"
+                  value={wizardAliases[grant.id] ?? grant.label}
+                  oninput={(event) => (wizardAliases[grant.id] = event.currentTarget.value)}
+                  aria-label={t($language, '目录名称')}
+                />
+              </label>
             {/each}
           </div>
+          {#if wizardError}<p class="error">{wizardError}</p>{/if}
+          <footer>
+            <button type="button" onclick={() => (wizardStep = 1)}>{t($language, '返回')}</button>
+            <button
+              type="button"
+              class="primary"
+              disabled={wizardBusy || wizardSelected.length === 0}
+              onclick={() => void mountSelected()}
+            >
+              {wizardBusy ? t($language, '挂载中…') : t($language, '挂载')}
+            </button>
+          </footer>
         {/if}
+      {/if}
+    </div>
+  </div>
 
-        <footer>
-          <button type="button" class="ghost" onclick={close}>
-            {t($language, '关闭')}
+  {#if removeTarget}
+    <ConfirmDialog
+      open
+      title={t($language, '断开挂载')}
+      message={t($language, '确定断开「{alias}」？只删除本地挂载，不会撤销远端授权。', {
+        alias: removeTarget.alias,
+      })}
+      confirmLabel={t($language, '断开挂载')}
+      danger
+      onConfirm={confirmRemove}
+      onCancel={() => (removeTarget = null)}
+    />
+  {/if}
+
+  {#if addressGroup}
+    <div
+      class="backdrop nested"
+      role="presentation"
+      onclick={() => (addressGroup = null)}
+      onkeydown={() => {}}
+    >
+      <div
+        class="dialog small"
+        role="dialog"
+        tabindex="-1"
+        aria-modal="true"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => e.stopPropagation()}
+      >
+        <header>
+          <h2>{t($language, '服务器地址')}</h2>
+          <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={() => (addressGroup = null)}>
+            <Icon name="close" size={16} />
           </button>
-          <button type="button" class="primary" onclick={() => (view = 'wizard')}>
-            {t($language, '添加挂载')}
+        </header>
+        <p class="hint">{t($language, '每行一个地址，第一行为主地址；测试和连接按从上到下尝试。')}</p>
+        <textarea bind:value={addressText} rows="6"></textarea>
+        {#if error}<p class="error">{error}</p>{/if}
+        <footer>
+          <button type="button" onclick={() => (addressGroup = null)}>{t($language, '取消')}</button>
+          <button type="button" class="primary" disabled={addressBusy} onclick={() => void saveAddresses()}>
+            {addressBusy ? t($language, '保存中…') : t($language, '保存')}
           </button>
         </footer>
       </div>
-      {#if menuMount && menuPosition}
-        <div
-          class="row-menu fixed"
-          role="menu"
-          tabindex="-1"
-          style={`left:${menuPosition.left}px;top:${menuPosition.top}px;max-height:${menuPosition.maxHeight}px`}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            disabled={busy}
-            onclick={() => {
-              const mount = menuMount;
-              menuId = null;
-              menuPosition = null;
-              if (mount) void test(mount.id);
-            }}>{t($language, '测试连接')}</button
-          >
-          <button
-            type="button"
-            role="menuitem"
-            disabled={busy}
-            onclick={() => {
-              const mount = menuMount;
-              menuId = null;
-              menuPosition = null;
-              if (mount) {
-                renameId = mount.id;
-                renameAlias = mount.alias;
-                reconnectId = null;
-                confirmRemove = null;
-              }
-            }}>{t($language, '改名')}</button
-          >
-          <button
-            type="button"
-            role="menuitem"
-            disabled={busy}
-            onclick={() => {
-              const mount = menuMount;
-              menuId = null;
-              menuPosition = null;
-              if (mount) {
-                reconnectId = mount.id;
-                reconnectToken = '';
-                renameId = null;
-                confirmRemove = null;
-              }
-            }}>{t($language, '重新连接')}</button
-          >
-          <button
-            type="button"
-            role="menuitem"
-            class="danger"
-            disabled={busy}
-            onclick={() => {
-              const mount = menuMount;
-              menuId = null;
-              menuPosition = null;
-              if (mount) void remove(mount.id);
-            }}>{confirmRemove === menuMount?.id
-              ? t($language, '确认断开')
-              : t($language, '断开挂载')}</button
-          >
-        </div>
-      {/if}
     </div>
   {/if}
 {/if}
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 80;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: rgba(0, 0, 0, 0.35);
-  }
-
-  .dialog {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    width: min(680px, calc(100vw - 32px));
-    max-height: calc(100vh - 64px);
-    padding: 20px;
-    overflow: auto;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
-  }
-
-  header {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-
-  h2 {
-    margin: 0;
-    font-size: 17px;
-    font-weight: 600;
-  }
-
-  .icon {
-    margin-left: auto;
-    border: none;
-    background: transparent;
-    color: var(--text-2);
-    cursor: pointer;
-  }
-
-  .hint,
-  .empty,
-  .warn {
-    margin: 0;
-    color: var(--text-2);
-    font-size: 12.5px;
-  }
-
-  .error {
-    margin: 0;
-    color: var(--danger);
-    font-size: 12.5px;
-  }
-
-  .warn {
-    padding: 0 10px 8px;
-    color: var(--warning, var(--danger));
-  }
-
-  .list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-  }
-
-  .mount-info {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .title-line,
-  .detail-line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .detail-line em {
-    font-style: normal;
-    font-size: 11.5px;
-    color: var(--text-2);
-  }
-
-  .detail-line em.rw {
-    color: var(--success, #2e7d32);
-  }
-
-  .title-line strong {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .title-line .url {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    max-width: 360px;
-    padding: 0;
-    border: none;
-    background: none;
-    color: var(--accent-text);
-    font: inherit;
-    font-size: 12px;
-    text-decoration: underline;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .address-count {
-    margin-left: 4px;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-2);
-    font-size: 10.5px;
-    text-decoration: none;
-  }
-
-  .pencil,
-  .menu-trigger {
-    display: inline-grid;
-    flex: 0 0 auto;
-    width: 28px;
-    height: 28px;
-    place-items: center;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text-2);
-    cursor: pointer;
-  }
-
-  .pencil:hover,
-  .menu-trigger:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
-
-  .row-actions {
-    position: relative;
-    margin-left: auto;
-  }
-
-  .row-menu {
-    position: absolute;
-    top: calc(100% + 4px);
-    right: 0;
-    z-index: 5;
-    display: flex;
-    min-width: 148px;
-    flex-direction: column;
-    padding: 4px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface);
-    box-shadow: var(--shadow);
-  }
-
-  .row-menu.fixed {
-    position: fixed;
-    right: auto;
-    z-index: 90;
-    overflow-y: auto;
-  }
-
-  .row-menu button {
-    min-height: 36px;
-    padding: 0 10px;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text);
-    font-size: 13px;
-    text-align: left;
-  }
-
-  .row-menu button:hover {
-    background: var(--hover);
-  }
-
-  .row-menu button.danger {
-    color: var(--danger);
-  }
-
-  .address-editor {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--surface-2);
-  }
-
-  .address-editor label {
-    color: var(--text-2);
-    font-size: 12px;
-  }
-
-  .address-editor textarea {
-    width: 100%;
-    box-sizing: border-box;
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--surface);
-    color: var(--text);
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-    resize: vertical;
-  }
-
-  .address-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-
-  .grants-address {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .grants-address .hint {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .state {
-    font-size: 11.5px;
-    color: var(--success, #2e7d32);
-  }
-
-  .state.bad {
-    color: var(--danger);
-  }
-
-  .latency {
-    font-size: 11.5px;
-    color: var(--text-2);
-  }
-
-  .grants-dialog {
-    width: min(560px, calc(100vw - 32px));
-  }
-
-  .grant-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-  }
-
-  .grant-info {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    align-items: center;
-  }
-
-  .badge {
-    padding: 1px 6px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    color: var(--text-2);
-    font-size: 11px;
-  }
-
-  .badge.rw {
-    color: var(--success, #2e7d32);
-  }
-
-  .badge.current {
-    border-color: var(--accent);
-    color: var(--accent-text);
-  }
-
-  .back {
-    border: none;
-    background: transparent;
-    color: var(--text-2);
-    cursor: pointer;
-    font-size: 12.5px;
-  }
-
-  .latency.good {
-    color: var(--success, #2e7d32);
-  }
-
-  .latency.warn {
-    color: var(--warning, #b7791f);
-  }
-
-  .latency.bad {
-    color: var(--danger);
-  }
-
-  .actions {
-    display: flex;
-    flex: 0 0 auto;
-    gap: 6px;
-  }
-
-  .reconnect {
-    display: flex;
-    gap: 8px;
-    padding: 0 10px 8px;
-  }
-
-  .reconnect input {
-    flex: 1;
-    padding: 7px 9px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--surface);
-    color: var(--text);
-    font: inherit;
-  }
-
-  footer {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-
-  button {
-    padding: 7px 12px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--surface-2);
-    color: var(--text);
-    cursor: pointer;
-  }
-
-  button.primary {
-    background: var(--accent);
-    color: #fff;
-  }
-
-  button.ghost {
-    background: var(--surface-2);
-  }
-
-  button.danger {
-    color: var(--danger);
-  }
-
-  button:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  @media (max-width: 640px) {
-    .dialog {
-      width: 100vw;
-      height: 100dvh;
-      max-height: none;
-      border-radius: 0;
-      padding-bottom: max(20px, env(safe-area-inset-bottom, 20px));
-    }
-
-    .row {
-      align-items: flex-start;
-      flex-direction: column;
-    }
-
-    .actions {
-      flex-wrap: wrap;
-    }
-  }
+  .backdrop { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 24px; background: var(--scrim); }
+  .backdrop.nested { z-index: 95; }
+  .dialog { display: grid; width: min(860px, 100%); max-height: calc(100vh - 48px); overflow: auto; gap: 14px; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-2); }
+  .dialog.small { width: min(520px, 100%); }
+  header { display: flex; align-items: flex-start; gap: 12px; }
+  header h2 { margin: 0; font-size: 1.15rem; }
+  header p { margin: 4px 0 0; color: var(--text-2); font-size: .85rem; }
+  .icon { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; }
+  .group { border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+  .group-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .server { color: var(--text-2); font-size: .85rem; overflow-wrap: anywhere; }
+  .plus { border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-2); cursor: pointer; padding: 1px 7px; }
+  .link { margin-left: auto; border: none; background: transparent; color: var(--accent-text); cursor: pointer; }
+  .mount-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-top: 1px solid var(--border); flex-wrap: wrap; }
+  .mount-row:first-of-type { border-top: none; }
+  .alias { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; }
+  .alias-input { min-width: 120px; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: .75rem; }
+  .badge.rw { color: var(--success); }
+  .online { color: var(--success); font-size: .8rem; }
+  .offline { color: var(--danger); font-size: .8rem; }
+  .cache { color: var(--text-2); font-size: .78rem; }
+  .danger { margin-left: auto; border: none; background: transparent; color: var(--danger); cursor: pointer; }
+  .add-grant { border: none; background: transparent; color: var(--text-2); cursor: pointer; padding: 6px 12px; text-align: left; }
+  footer { display: flex; justify-content: flex-end; gap: 8px; }
+  footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
+  footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+  .hint, .error { margin: 0; color: var(--text-2); font-size: .85rem; }
+  .error { color: var(--danger); }
+  .field { display: grid; gap: 6px; }
+  .field > span { color: var(--text-2); font-size: .85rem; }
+  input, textarea { padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
+  .token-row { display: flex; gap: 8px; }
+  .token-row input { flex: 1; }
+  .token-row button { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
+  .probe { display: grid; gap: 3px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text-2); font-size: .82rem; }
+  .probe strong { color: var(--text); }
+  .list { display: grid; gap: 8px; }
+  .grant-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; text-align: left; }
+  .grant-row .alias-input { margin-left: auto; width: 180px; }
 </style>

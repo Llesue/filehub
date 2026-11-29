@@ -444,6 +444,15 @@ pub struct FederationMount {
 }
 
 #[derive(Debug, Clone)]
+pub struct FederationMountToken {
+    pub mount_id: i64,
+    pub token_key: String,
+    pub token_name: String,
+    pub token_prefix: String,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FederationMountEndpoint {
     pub id: i64,
     pub mount_id: i64,
@@ -538,6 +547,66 @@ impl Db {
             connection.execute(
                 "UPDATE user_roots SET mount_id = ?1 WHERE id = ?2",
                 params![mount_id, root_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn federation_mount_token(
+        &self,
+        mount_id: i64,
+    ) -> anyhow::Result<Option<FederationMountToken>> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT mount_id, token_key, token_name, token_prefix, expires_at \
+                     FROM federation_mount_tokens WHERE mount_id = ?1",
+                    params![mount_id],
+                    |row| {
+                        Ok(FederationMountToken {
+                            mount_id: row.get(0)?,
+                            token_key: row.get(1)?,
+                            token_name: row.get(2)?,
+                            token_prefix: row.get(3)?,
+                            expires_at: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+        })
+        .await
+    }
+
+    pub async fn federation_upsert_mount_token(
+        &self,
+        mount_id: i64,
+        token_key: &str,
+        token_name: &str,
+        token_prefix: &str,
+        expires_at: Option<i64>,
+    ) -> anyhow::Result<()> {
+        let token_key = token_key.to_owned();
+        let token_name = token_name.to_owned();
+        let token_prefix = token_prefix.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO federation_mount_tokens \
+                 (mount_id, token_key, token_name, token_prefix, expires_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(mount_id) DO UPDATE SET \
+                   token_key = excluded.token_key, token_name = excluded.token_name, \
+                   token_prefix = excluded.token_prefix, expires_at = excluded.expires_at, \
+                   updated_at = excluded.updated_at",
+                params![
+                    mount_id,
+                    token_key,
+                    token_name,
+                    token_prefix,
+                    expires_at,
+                    unix_now()
+                ],
             )?;
             Ok(())
         })
