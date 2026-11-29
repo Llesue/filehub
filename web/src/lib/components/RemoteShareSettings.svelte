@@ -756,4 +756,24 @@
   .token-actions button { padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
   .token-actions .primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
   .token-actions .secondary { background: var(--surface); color: var(--text); }
+
+  @media (max-width: 640px) {
+    .backdrop { padding: 0; align-items: stretch; }
+    .dialog { width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; padding: 14px; }
+    .dialog.small, .dialog.small.wide { width: 100%; height: auto; max-height: 100dvh; border-radius: 0; }
+    .section-head { align-items: flex-start; gap: 8px; }
+    .grant-row { align-items: flex-start; flex-wrap: wrap; }
+    .grant-row .meta { flex-basis: 100%; }
+    .token-head { gap: 6px; }
+    .token-head .danger { margin-left: auto; }
+    .token-grant { align-items: flex-start; }
+    .token-grant-actions { gap: 8px; }
+    .detail-row { grid-template-columns: 1fr; gap: 2px; padding: 6px 4px; }
+    .picker-dialog { width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; }
+    .picker-list { max-height: none; flex: 1; }
+    .check-row { align-items: flex-start; flex-wrap: wrap; }
+    .check-path { width: 100%; }
+    footer { flex-wrap: wrap; }
+    footer button { flex: 1; min-width: 120px; }
+  }
 </style>

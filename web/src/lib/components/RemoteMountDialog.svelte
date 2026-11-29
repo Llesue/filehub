@@ -389,7 +389,6 @@
         </header>
 
         {#if error}<p class="error">{error}</p>{/if}
-        {#if loading}<p class="hint">{t($language, '加载中…')}</p>{/if}
 
         {#each groups as group (group.key)}
           {@const ping = latency[group.key]}
@@ -493,6 +492,7 @@
         {/each}
 
         <footer>
+          {#if loading}<span class="loading">{t($language, '加载中…')}</span>{/if}
           <button type="button" class="secondary" onclick={onClose}>{t($language, '关闭')}</button>
           <button
             type="button"
@@ -711,7 +711,8 @@
   .cache { color: var(--text-2); font-size: 12px; }
   .danger { margin-left: auto; border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: 12px; }
   .add-mount { margin-left: auto; border: none; background: transparent; color: var(--success); cursor: pointer; font-size: 12px; }
-  footer { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; }
+  footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 6px; }
+  .loading { margin-right: auto; color: var(--text-2); font-size: 12px; }
   footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
@@ -728,4 +729,23 @@
   .list { display: grid; gap: 8px; }
   .grant-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; text-align: left; }
   .grant-row .alias-input { margin-left: auto; width: 180px; }
+
+  @media (max-width: 640px) {
+    .backdrop { padding: 0; align-items: stretch; }
+    .dialog { width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; padding: 14px; }
+    .dialog.small { width: 100%; height: auto; max-height: 100dvh; border-radius: 0; }
+    header h2 { font-size: 1rem; }
+    .group-head { margin: 0 8px; gap: 6px; }
+    .server { width: 100%; order: 3; font-size: 12px; }
+    .group-head .link { margin-left: auto; }
+    .mount-row { padding: 8px 10px; gap: 6px; }
+    .alias, .alias-text { max-width: 100%; }
+    .cache { width: 100%; order: 5; }
+    .danger, .add-mount { margin-left: auto; }
+    footer { flex-wrap: wrap; }
+    footer button { flex: 1; min-width: 120px; }
+    .loading { width: 100%; }
+    .grant-row { align-items: flex-start; }
+    .grant-row .alias-input { width: 100%; margin-left: 0; }
+  }
 </style>

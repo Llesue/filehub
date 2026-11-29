@@ -34,6 +34,7 @@
   --hover: #f1f3f4;
   --danger: #b3261e;
   --warning: #b06000;
+  --success: #188038;
   --on-accent: #ffffff;
   --scrim: rgba(32, 33, 36, 0.4);
   --scrim-strong: rgba(0, 0, 0, 0.72);
@@ -91,6 +92,7 @@
   --hover: #35363a;
   --danger: #f28b82;
   --warning: #fdd663;
+  --success: #81c995;
   --on-accent: #202124;
   --scrim: rgba(0, 0, 0, 0.55);
   --scrim-strong: rgba(0, 0, 0, 0.82);
