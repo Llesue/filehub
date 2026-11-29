@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.11 - 2026-11-29
+## v0.2.11 - 2026-11-30
 
 ### Added
 
@@ -26,6 +26,7 @@
 - Transfer failures now include per-file reasons and error codes, shown in a persistent notice instead of only a failed count.
 - Grant names use normal weight, token grant names are secondary, and revoked grants no longer remain in access tokens.
 - Cancelling a copy or move now lets the worker abort in-flight uploads and delete partial temp files instead of leaving them behind.
+- Server-sent events are no longer compressed, so live updates arrive immediately and shutdown no longer triggers an internal panic.
 
 ## v0.2.10 - 2026-11-29
 
