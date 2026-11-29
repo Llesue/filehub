@@ -15,6 +15,7 @@
 - Renaming a remote directory updates the sidebar immediately. Testing a link now updates the peer version and no longer reports 10000ms for offline peers.
 - Pencil edit affordances appear on hover or keyboard focus and remain visible on touch devices.
 - Sidebar directory reordering uses a live placement animation and the normal pointer cursor. The selection summary no longer repeats directory counts and 0 B.
+- Copy, move and upload progress show the transfer speed; the cancel action sits below the progress bar.
 
 ### Fixed
 

@@ -18,6 +18,39 @@
   let paused = $derived(items.filter((item) => item.status === 'paused').length);
   let active = $derived(items.filter((item) => item.status === 'uploading').length);
   let queued = $derived(items.filter((item) => item.status === 'queued').length);
+  let speed = $state(0);
+  let smoothedSpeed = 0;
+  let sampleBytes = 0;
+  let sampleAt = 0;
+
+  $effect(() => {
+    const bytes = doneBytes;
+    const now = performance.now();
+    if (sampleAt === 0) {
+      sampleBytes = bytes;
+      sampleAt = now;
+      return;
+    }
+    const elapsed = (now - sampleAt) / 1000;
+    if (elapsed < 0.5) return;
+    const instant = bytes >= sampleBytes ? (bytes - sampleBytes) / elapsed : 0;
+    smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.65 + instant * 0.35 : instant;
+    sampleBytes = bytes;
+    sampleAt = now;
+    speed = active > 0 ? smoothedSpeed : 0;
+  });
+
+  function formatBytes(bytes: number): string {
+    if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${Math.max(0, Math.round(bytes))} B`;
+  }
+
+  function formatRate(bytes: number): string {
+    if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB/s`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB/s`;
+    return `${Math.max(0, bytes).toFixed(0)} B/s`;
+  }
 
   function percentage(item: UploadItem): number {
     if (item.size === 0) return item.status === 'queued' || item.status === 'error' ? 0 : 100;
@@ -44,7 +77,9 @@
       <div class="upload-summary">
         <strong>{t($language, '上传文件')}</strong>
         <span
-          >{overall}% · {active > 0
+          >{overall}% · {formatBytes(doneBytes)} / {formatBytes(totalBytes)}{#if speed > 0}
+            · {formatRate(speed)}{/if}
+          · {active > 0
             ? `${active} ${t($language, '上传中')}`
             : `${queued} ${t($language, '排队')}`}</span
         >
@@ -127,16 +162,18 @@
 
   .upload-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 6px 10px;
   }
 
   .upload-summary {
     display: flex;
+    flex-wrap: wrap;
     min-width: 0;
     align-items: baseline;
-    gap: 8px;
+    gap: 2px 8px;
   }
 
   .upload-summary strong {

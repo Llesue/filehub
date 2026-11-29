@@ -2,6 +2,12 @@
   import { language, t } from '../i18n';
   import { progress } from '../progress';
 
+  function formatRate(bytes: number): string {
+    if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB/s`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB/s`;
+    return `${Math.max(0, bytes).toFixed(0)} B/s`;
+  }
+
   let percentage = $derived(
     $progress.total > 0
       ? Math.min(100, Math.round(($progress.current / $progress.total) * 100))
@@ -23,15 +29,19 @@
               : t($language, '处理中')}</span
       >
     </div>
-    <p>{$progress.detail || t($language, '请稍候…')}</p>
+    <p>
+      {$progress.detail || t($language, '请稍候…')}{#if $progress.status === 'running' && $progress.bytesPerSecond > 0}
+        <span class="speed">· {formatRate($progress.bytesPerSecond)}</span>
+      {/if}
+    </p>
+    <div class="progress-track">
+      <div class="progress-fill" style={`width:${percentage ?? 100}%`}></div>
+    </div>
     {#if $progress.onCancel && $progress.status === 'running'}
       <button type="button" class="cancel-button" onclick={() => $progress.onCancel?.()}
         >{t($language, '取消')}</button
       >
     {/if}
-    <div class="progress-track">
-      <div class="progress-fill" style={`width:${percentage ?? 100}%`}></div>
-    </div>
   </aside>
 {/if}
 
@@ -71,8 +81,13 @@
     white-space: nowrap;
   }
 
+  .speed {
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+
   .cancel-button {
-    margin: 0 0 9px;
+    margin: 9px 0 0;
     padding: 3px 9px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);

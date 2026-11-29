@@ -3367,7 +3367,7 @@
             : job.total > 0
               ? Math.min(100, Math.round((job.progress / job.total) * 100))
               : 0;
-        updateProgress(percent, detail, 100);
+        updateProgress(percent, detail, 100, job.bytes_done, job.bytes_total);
         if (job.status === 'completed') {
           const result = (job.result as TransferJobResult | null) ?? null;
           if (result?.failed) {
