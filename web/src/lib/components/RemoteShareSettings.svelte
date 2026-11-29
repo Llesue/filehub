@@ -811,8 +811,8 @@
   .dialog.small { width: min(var(--modal-md), 100%); }
   .dialog.small.wide { width: min(680px, 100%); }
   header { display: flex; align-items: flex-start; gap: 12px; }
-  header h2 { margin: 0; font-size: var(--fs-18); }
-  header p, .hint { margin: 4px 0 0; color: var(--text-2); font-size: var(--fs-14); }
+  header h2 { margin: 0; font-size: var(--fs-20); }
+  header p, .hint { margin: 4px 0 0; color: var(--text-2); font-size: var(--fs-13); }
   .icon { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; }
   .section-head { margin-top: 4px; }
   .section-head h3 { margin: 0; font-size: var(--fs-16); }

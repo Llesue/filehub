@@ -771,8 +771,8 @@
   .dialog { display: grid; width: min(var(--modal-lg), 100%); max-height: calc(100vh - 48px); overflow: auto; gap: 14px; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-2); }
   .dialog.small { width: min(var(--modal-md), 100%); }
   header { display: flex; align-items: flex-start; gap: 12px; }
-  header h2 { margin: 0; font-size: var(--fs-18); }
-  header p { margin: 4px 0 0; color: var(--text-2); font-size: var(--fs-14); }
+  header h2 { margin: 0; font-size: var(--fs-20); }
+  header p { margin: 4px 0 0; color: var(--text-2); font-size: var(--fs-13); }
   .icon { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; }
   .group { overflow: hidden; }
   .group-head {
@@ -866,8 +866,8 @@
     }
     .dialog > footer { margin-top: auto; }
     .dialog.small { width: 100%; height: auto; max-height: 100dvh; border-radius: 0; }
-    header h2 { font-size: var(--fs-16); }
-    .group-name { font-size: var(--fs-14); }
+    header h2 { font-size: var(--fs-18); }
+    .group-name { font-size: var(--fs-15); }
     .group-head { margin: 0 8px; gap: 6px; }
     .server { width: 100%; order: 3; font-size: var(--fs-12); }
     .group-head .link { margin-left: auto; }
