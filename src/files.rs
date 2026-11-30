@@ -547,6 +547,17 @@ pub async fn list(
         if query.hashes.unwrap_or(false) {
             attach_hashes(&state, &mut entries, &resolved.absolute).await?;
         }
+        mark_symlink_access(
+            &state,
+            current.user.id,
+            &resolved.root,
+            &resolved.relative,
+            &mut entries,
+        )
+        .await;
+        entries.retain(|entry| {
+            !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok")
+        });
         let focus_index = focus_offset - page_start;
         return Ok(Json(json!({
             "root": root_json(&resolved.root),
@@ -598,6 +609,18 @@ pub async fn list(
         attach_hashes(&state, &mut entries, &resolved.absolute).await?;
     }
 
+    mark_symlink_access(
+        &state,
+        current.user.id,
+        &resolved.root,
+        &resolved.relative,
+        &mut entries,
+    )
+    .await;
+    entries.retain(|entry| {
+        !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok")
+    });
+
     Ok(Json(json!({
         "root": root_json(&resolved.root),
         "path": resolved.relative,
@@ -612,6 +635,33 @@ pub async fn list(
             .await,
         "next_cursor": has_more.then(|| (offset + limit).to_string()),
     })))
+}
+
+async fn mark_symlink_access(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root: &Root,
+    base: &str,
+    entries: &mut [fsops::Entry],
+) {
+    for entry in entries.iter_mut() {
+        if !entry.is_symlink || entry.symlink_state.as_deref() != Some("ok") {
+            continue;
+        }
+        let path = if base.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{base}/{}", entry.name)
+        };
+        if let Err(error) = crate::authz::resolve(state, user_id, root.id, &path, false).await
+            && matches!(
+                error.code(),
+                "INVALID_PATH" | "PERMISSION_DENIED" | "FORBIDDEN" | "NOT_FOUND"
+            )
+        {
+            entry.symlink_state = Some("denied".to_owned());
+        }
+    }
 }
 
 async fn schedule_browse_index(

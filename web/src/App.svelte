@@ -4685,11 +4685,6 @@
               ondragend={onRootDragEnd}
             >
               <Icon name="folder" size={18} />
-              {#if root.external}
-                <span class="nav-external" title={t($language, '外部路径')}
-                  >{t($language, '外部')}</span
-                >
-              {/if}
               {#if root.shared}
                 <span class="nav-shared" title={t($language, '已共享给远程实例')}>
                   <Icon name="share" size={14} />
@@ -5684,7 +5679,7 @@
                                       size={14}
                                     />
                                   </span>
-                                {:else if !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
+                                {:else if !entry.is_dir && !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
                                   <span
                                     class="symlink-mark"
                                     title={`${t($language, '硬链接')} · ${entry.hardlink_count} ${t($language, '个链接')}`}
@@ -5860,7 +5855,7 @@
                                   size={14}
                                 />
                               </span>
-                            {:else if !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
+                            {:else if !entry.is_dir && !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
                               <span
                                 class="symlink-mark"
                                 title={`${t($language, '硬链接')} · ${entry.hardlink_count} ${t($language, '个链接')}`}
@@ -5987,7 +5982,7 @@
                                     size={14}
                                   />
                                 </span>
-                              {:else if !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
+                              {:else if !entry.is_dir && !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
                                 <span
                                   class="symlink-mark"
                                   title={`${t($language, '硬链接')} · ${entry.hardlink_count} ${t($language, '个链接')}`}
@@ -6937,14 +6932,6 @@
     color: var(--text-2);
     font-size: var(--fs-11);
     font-weight: 500;
-    line-height: 1.4;
-    white-space: nowrap;
-  }
-
-  .nav-external {
-    flex: 0 0 auto;
-    color: var(--text-2);
-    font-size: var(--fs-11);
     line-height: 1.4;
     white-space: nowrap;
   }

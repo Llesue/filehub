@@ -198,10 +198,8 @@ async fn list_reports_symlink_state() {
     assert_eq!(good["symlink_state"], "ok");
     assert_eq!(good["symlink_target"], "img.png");
     assert_eq!(good["is_dir"], false);
-    let bad = entries
-        .iter()
-        .find(|entry| entry["name"] == "bad-link")
-        .unwrap();
-    assert_eq!(bad["is_symlink"], true);
-    assert_eq!(bad["symlink_state"], "broken");
+    assert!(
+        !entries.iter().any(|entry| entry["name"] == "bad-link"),
+        "broken symlinks are hidden from listings"
+    );
 }

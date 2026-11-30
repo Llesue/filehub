@@ -124,7 +124,7 @@ pub fn list_dir(resolved: &ResolvedPath, sort: &str, order: &str) -> Result<Vec<
             writable = false;
         }
         #[cfg(unix)]
-        let hardlink_count = metadata.nlink() as u64;
+        let hardlink_count = if is_dir { 1 } else { metadata.nlink() as u64 };
         #[cfg(not(unix))]
         let hardlink_count = 1_u64;
 

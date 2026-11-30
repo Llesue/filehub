@@ -227,6 +227,34 @@ async fn list_download_range_and_etag() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn list_hides_symlink_targets_outside_authorized_roots() {
+    let app = setup_app().await;
+    let outside = app._dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, app.home.join("sub/outside-link")).unwrap();
+
+    let response = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/list?root={}&path=sub", app.root_id),
+        Some(&app.cookie),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert!(
+        !body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "outside-link"),
+        "symlink outside authorized roots should be hidden: {body:?}"
+    );
+}
+
 #[tokio::test]
 async fn upload_chunks_in_parallel_merge_the_bitmap() {
     let app = setup_app().await;
