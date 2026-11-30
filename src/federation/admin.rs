@@ -146,6 +146,18 @@ pub async fn create_grant(
             vec![instance_id],
         )
     };
+    if state
+        .db
+        .federation_list_grants(current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .iter()
+        .any(|grant| !grant.revoked && grant.real_path == real_path)
+    {
+        return Err(AppError::Conflict(
+            "an active grant for this directory already exists".to_owned(),
+        ));
+    }
     let chain_path = serde_json::to_string(&chain_path).map_err(AppError::internal)?;
     let id = state
         .db

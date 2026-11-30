@@ -1855,6 +1855,32 @@ async fn grant_update_changes_label_and_mode() {
 }
 
 #[tokio::test]
+async fn duplicate_grant_returns_conflict() {
+    let app = start().await;
+    let body = json!({"root": app.root_id, "path": "shared", "label": "once", "mode": "rw"});
+    let first = send_json(
+        &app.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&app.cookie),
+        Some(&app.csrf),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = send_json(
+        &app.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&app.cookie),
+        Some(&app.csrf),
+        body,
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn chained_sharing_requires_the_upstream_toggle() {
     let c = start().await;
     let b = start().await;
