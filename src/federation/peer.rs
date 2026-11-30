@@ -900,6 +900,10 @@ pub async fn list(
                 "modified": entry.modified,
                 "mime_type": entry.mime_type,
                 "has_preview": !entry.is_dir && crate::thumbs::can_preview(&entry.name, video_enabled),
+                "readable": entry.readable,
+                "writable": entry.writable,
+                "can_delete": entry.can_delete,
+                "hardlink_count": entry.hardlink_count,
             })
         })
         .collect();

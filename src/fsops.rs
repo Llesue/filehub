@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 #[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::fs::{FileTimes, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +31,10 @@ pub struct Entry {
     pub sha256: Option<String>,
     pub symlink_state: Option<String>,
     pub symlink_target: Option<String>,
+    pub readable: bool,
+    pub writable: bool,
+    pub can_delete: bool,
+    pub hardlink_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +58,8 @@ pub fn list_dir(resolved: &ResolvedPath, sort: &str, order: &str) -> Result<Vec<
     }
 
     let mut entries = Vec::new();
+    let read_only_mount = mount_read_only(&resolved.absolute);
+    let can_delete = directory_writable(&resolved.absolute) != Some(false);
     for entry in std::fs::read_dir(&resolved.absolute).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -111,6 +119,14 @@ pub fn list_dir(resolved: &ResolvedPath, sort: &str, order: &str) -> Result<Vec<
         let mime_type = mime_guess::from_path(&name)
             .first_or_octet_stream()
             .to_string();
+        let (readable, mut writable) = entry_access(&entry.path(), is_dir);
+        if read_only_mount {
+            writable = false;
+        }
+        #[cfg(unix)]
+        let hardlink_count = metadata.nlink() as u64;
+        #[cfg(not(unix))]
+        let hardlink_count = 1_u64;
 
         entries.push(Entry {
             name,
@@ -124,6 +140,10 @@ pub fn list_dir(resolved: &ResolvedPath, sort: &str, order: &str) -> Result<Vec<
             sha256: None,
             symlink_state,
             symlink_target,
+            readable,
+            writable,
+            can_delete,
+            hardlink_count,
         });
     }
 
@@ -737,6 +757,36 @@ pub(crate) fn io_error(error: std::io::Error) -> AppError {
         std::io::ErrorKind::AlreadyExists => AppError::Conflict(error.to_string()),
         _ => AppError::internal(anyhow::Error::from(error)),
     }
+}
+
+#[cfg(unix)]
+fn entry_access(path: &Path, is_dir: bool) -> (bool, bool) {
+    use rustix::fs::{Access, access};
+    let readable = if is_dir {
+        access(path, Access::READ_OK | Access::EXEC_OK).is_ok()
+    } else {
+        access(path, Access::READ_OK).is_ok()
+    };
+    let writable = access(path, Access::WRITE_OK).is_ok();
+    (readable, writable)
+}
+
+#[cfg(not(unix))]
+fn entry_access(_path: &Path, _is_dir: bool) -> (bool, bool) {
+    (true, true)
+}
+
+#[cfg(unix)]
+fn mount_read_only(path: &Path) -> bool {
+    use rustix::fs::{StatVfsMountFlags, statvfs};
+    statvfs(path)
+        .map(|stats| stats.f_flag.contains(StatVfsMountFlags::RDONLY))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn mount_read_only(_path: &Path) -> bool {
+    false
 }
 
 /// Whether the service process can create, rename or delete entries in `path`.

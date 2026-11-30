@@ -339,6 +339,8 @@ const en: Record<string, string> = {
   '链式已开': 'Chaining on',
   '允许链式': 'Allow chaining',
   链式: 'Chained',
+  硬链接: 'Hard link',
+  个链接: 'links',
   读写: 'Read/write',
   添加: 'Add',
   开关: 'Toggles',

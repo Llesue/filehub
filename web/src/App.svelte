@@ -1712,11 +1712,12 @@
           ? 'offline'
           : null;
       currentStale = result.stale === true;
-      entries = result.entries;
+      const listEntries = result.entries.filter((entry) => !isBrokenLink(entry));
+      entries = listEntries;
       filesLoadedOnce = true;
       nextCursor = result.next_cursor;
-      scheduleRemoteThumbWarm(result.root, result.path, result.entries);
-      loadDirectorySizes(entries, result.root.id, result.path, dirSizeGeneration, true);
+      scheduleRemoteThumbWarm(result.root, result.path, listEntries);
+      loadDirectorySizes(listEntries, result.root.id, result.path, dirSizeGeneration, true);
       if (focus && typeof result.focus_index === 'number') {
         const offset = result.focus_offset ?? 0;
         const pageStart = offset - result.focus_index;
@@ -1801,9 +1802,10 @@
       );
       if (generation !== listGeneration || controller.signal.aborted) return;
       if (rootId !== activeRootId || path !== currentPath) return;
-      entries = [...entries, ...result.entries];
+      const moreEntries = result.entries.filter((entry) => !isBrokenLink(entry));
+      entries = [...entries, ...moreEntries];
       nextCursor = result.next_cursor;
-      loadDirectorySizes(result.entries, result.root.id, result.path, dirSizeGeneration, false);
+      loadDirectorySizes(moreEntries, result.root.id, result.path, dirSizeGeneration, false);
     } catch (error) {
       if (!isAbortError(error)) handleFilesError(error);
     } finally {
@@ -2797,6 +2799,14 @@
     return entry.symlink_target
       ? `${t($language, '链接')} → ${entry.symlink_target}`
       : t($language, '链接');
+  }
+
+  function isBrokenLink(entry: Entry): boolean {
+    return (
+      entry.is_symlink &&
+      entry.symlink_state !== undefined &&
+      entry.symlink_state !== 'ok'
+    );
   }
 
   function enterEntry(entry: Entry): void {
@@ -5661,6 +5671,18 @@
                                       size={14}
                                     />
                                   </span>
+                                {:else if !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
+                                  <span
+                                    class="symlink-mark"
+                                    title={`${t($language, '硬链接')} · ${entry.hardlink_count} ${t($language, '个链接')}`}
+                                  >
+                                    <Icon name="link" size={14} />
+                                  </span>
+                                {/if}
+                                {#if entry.readable === false}
+                                  <span class="perm-badge">{t($language, '无权限')}</span>
+                                {:else if entry.writable === false}
+                                  <span class="perm-badge">{t($language, '只读')}</span>
                                 {/if}
                                 {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
                                 <span class="name-stem">{nameParts.stem}</span><span
@@ -5705,7 +5727,9 @@
                                 class="row-action action-delete"
                                 aria-label={t($language, '删除 {name}', { name: entry.name })}
                                 title={t($language, '删除')}
-                                disabled={!activeRoot || currentReadOnly}
+                                disabled={!activeRoot ||
+                                  currentReadOnly ||
+                                  entry.can_delete === false}
                                 onclick={(event) => {
                                   event.stopPropagation();
                                   void deleteEntry(entry);
@@ -7639,6 +7663,18 @@
 
   .symlink-mark.bad {
     color: var(--danger);
+  }
+
+  .perm-badge {
+    flex: 0 0 auto;
+    margin-right: 4px;
+    padding: 0 4px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--text-2);
+    font-size: var(--fs-11);
+    line-height: 1.4;
+    white-space: nowrap;
   }
 
   .name-ext {

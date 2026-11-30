@@ -176,6 +176,10 @@ export interface Entry {
   shared?: boolean;
   symlink_state?: 'ok' | 'broken' | 'denied';
   symlink_target?: string | null;
+  readable?: boolean;
+  writable?: boolean;
+  can_delete?: boolean;
+  hardlink_count?: number;
 }
 
 export interface ListResponse {

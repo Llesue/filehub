@@ -183,6 +183,10 @@ fn map_indexed_entry(entry: crate::db::IndexEntry, video_enabled: bool) -> fsops
         sha256: None,
         symlink_state: None,
         symlink_target: None,
+        readable: true,
+        writable: true,
+        can_delete: true,
+        hardlink_count: 1,
     }
 }
 
