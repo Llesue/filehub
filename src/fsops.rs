@@ -772,7 +772,7 @@ pub(crate) fn entry_access(path: &Path, is_dir: bool) -> (bool, bool) {
 }
 
 #[cfg(not(unix))]
-fn entry_access(_path: &Path, _is_dir: bool) -> (bool, bool) {
+pub(crate) fn entry_access(_path: &Path, _is_dir: bool) -> (bool, bool) {
     (true, true)
 }
 
