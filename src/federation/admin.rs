@@ -312,6 +312,8 @@ pub async fn update_grant(
             if mount.mode != "rw" || root.read_only {
                 return Err(AppError::Forbidden);
             }
+        } else if root.read_only {
+            return Err(AppError::Forbidden);
         }
     }
     let changed = state

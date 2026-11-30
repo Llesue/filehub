@@ -276,7 +276,7 @@ pub async fn create(
                 item.absolute.is_dir(),
                 password_hash.as_deref(),
                 request.expires_at,
-                request.read_only.unwrap_or(true),
+                request.read_only.unwrap_or(true) || item.access_read_only,
             )
             .await
             .map_err(AppError::internal)?;

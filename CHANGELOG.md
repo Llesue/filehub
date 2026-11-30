@@ -18,6 +18,7 @@
 - Remote public shares support root-directory ZIP, show the mount alias instead of the internal `__filehub_remote__` token, record downloads, and refresh on a timer because remote content has no local event stream.
 - Mode changes propagate to downstream mounts and public shares immediately; stale federation list caches and the open directory are refreshed.
 - Remote file permissions are preserved: 0444 files open read-only, valid remote symlinks are shown, and upload sessions are restricted to the grant path.
+- Disabling chained sharing now revokes existing downstream grants and public shares instead of only blocking new ones.
 
 ### Changed
 

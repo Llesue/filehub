@@ -648,6 +648,13 @@ pub struct FederationMount {
     pub chain_path: String,
 }
 
+/// Grants and shares revoked when chained sharing is disabled upstream.
+#[derive(Debug, Default)]
+pub struct RootRevoke {
+    pub grants: Vec<i64>,
+    pub shares: Vec<i64>,
+}
+
 /// Result of intersecting a mount's local mode with the upstream grant.
 #[derive(Debug, Default)]
 pub struct MountModeChange {
@@ -1671,6 +1678,49 @@ impl Db {
                 downgraded_grants,
                 downgraded_shares,
             }))
+        })
+        .await
+    }
+
+    /// Revoke every active grant and public share under a remote root.
+    /// Used when the upstream disables chained sharing.
+    pub async fn federation_revoke_root_downstream(
+        &self,
+        user_id: i64,
+        root_id: i64,
+    ) -> anyhow::Result<RootRevoke> {
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let grants = {
+                let mut statement = transaction.prepare(
+                    "SELECT id FROM federation_grants \
+                     WHERE user_id = ?1 AND root_id = ?2 AND revoked = 0",
+                )?;
+                let rows =
+                    statement.query_map(params![user_id, root_id], |row| row.get::<_, i64>(0))?;
+                rows.collect::<rusqlite::Result<Vec<i64>>>()?
+            };
+            let shares = {
+                let mut statement = transaction.prepare(
+                    "SELECT id FROM shares \
+                     WHERE creator_id = ?1 AND root_id = ?2 AND revoked = 0",
+                )?;
+                let rows =
+                    statement.query_map(params![user_id, root_id], |row| row.get::<_, i64>(0))?;
+                rows.collect::<rusqlite::Result<Vec<i64>>>()?
+            };
+            transaction.execute(
+                "UPDATE federation_grants SET revoked = 1 \
+                 WHERE user_id = ?1 AND root_id = ?2 AND revoked = 0",
+                params![user_id, root_id],
+            )?;
+            transaction.execute(
+                "UPDATE shares SET revoked = 1 \
+                 WHERE creator_id = ?1 AND root_id = ?2 AND revoked = 0",
+                params![user_id, root_id],
+            )?;
+            transaction.commit()?;
+            Ok(RootRevoke { grants, shares })
         })
         .await
     }

@@ -2509,6 +2509,16 @@
     const items = searchSelectedEntries();
     const rootId = searchSelectedRoot;
     if (items.length === 0 || rootId === null || rootId === undefined) return;
+    if (rootIsRemote(rootId)) {
+      if (!remoteMounts[rootId]?.allow_chain_share) {
+        showToast(t($language, '上游未允许链式分享，无法创建分享'));
+        return;
+      }
+      if (items.length !== 1) {
+        showToast(t($language, '远程目录一次只能分享一项'));
+        return;
+      }
+    }
     searchShare = {
       rootId,
       paths: items.map((item) => item.path),

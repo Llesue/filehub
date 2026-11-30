@@ -150,6 +150,49 @@ pub(crate) async fn refresh_mount_grant(
         )
         .await
         .map_err(AppError::internal)?;
+    if !allow_chain_share {
+        revoke_mount_downstream(state, mount.user_id, mount.root_id).await?;
+    }
+    Ok(())
+}
+
+/// Revoke all local downstream grants/shares when chained sharing is disabled.
+pub(crate) async fn revoke_mount_downstream(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root_id: i64,
+) -> Result<(), AppError> {
+    let revoked = state
+        .db
+        .federation_revoke_root_downstream(user_id, root_id)
+        .await
+        .map_err(AppError::internal)?;
+    for grant_id in &revoked.grants {
+        crate::federation::presence::notify_grant(
+            state,
+            user_id,
+            *grant_id,
+            "grant.revoked",
+            json!({ "grant": grant_id }),
+        );
+    }
+    for share_id in &revoked.shares {
+        state.events.publish(
+            "share.revoked",
+            Some(user_id),
+            json!({ "id": share_id }),
+        );
+        state
+            .events
+            .publish_share("share.revoked", *share_id, json!({ "id": share_id }));
+    }
+    if !revoked.grants.is_empty() || !revoked.shares.is_empty() {
+        state.events.publish(
+            "roots.changed",
+            Some(user_id),
+            json!({ "user_id": user_id, "root_id": root_id }),
+        );
+    }
     Ok(())
 }
 

@@ -502,6 +502,14 @@ async fn run_once(
                                             allow,
                                         )
                                         .await;
+                                    if !allow {
+                                        let _ = crate::federation::mounts::revoke_mount_downstream(
+                                            state,
+                                            mount.user_id,
+                                            mount.root_id,
+                                        )
+                                        .await;
+                                    }
                                 }
                                 state.events.publish(
                                     "roots.changed",
