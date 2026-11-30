@@ -121,20 +121,14 @@ pub async fn create(
         if path.contains("..") || path.contains('\\') {
             return Err(AppError::invalid_path("invalid remote path"));
         }
-        let (client, _) = crate::federation::mounts::client_for_root(
-            &state,
-            current.user.id,
-            root.id,
-        )
-        .await?;
+        let (client, _) =
+            crate::federation::mounts::client_for_root(&state, current.user.id, root.id).await?;
         let stat = client
             .stat(mount.grant_id, &path)
             .await
             .map_err(|error| error.into_app())?;
         let is_dir = stat.get("is_dir").and_then(Value::as_bool) == Some(true);
-        let read_only = request.read_only.unwrap_or(true)
-            || mount.mode != "rw"
-            || root.read_only;
+        let read_only = request.read_only.unwrap_or(true) || mount.mode != "rw" || root.read_only;
         let password_hash = match request
             .password
             .as_deref()
@@ -706,12 +700,8 @@ pub async fn create_upload(
     }
     if let Some((root, base)) = remote_share_source(&state, &share).await? {
         let remote_dir = share_remote_path(&base, &path)?;
-        let (client, mount) = crate::federation::mounts::client_for_write(
-            &state,
-            share.creator_id,
-            root.id,
-        )
-        .await?;
+        let (client, mount) =
+            crate::federation::mounts::client_for_write(&state, share.creator_id, root.id).await?;
         let created = client
             .create_upload(
                 mount.grant_id,
@@ -903,9 +893,11 @@ pub async fn upload_chunk(
         let _ = mount;
     } else {
         let bytes = body.to_vec();
-        tokio::task::spawn_blocking(move || fsops::write_upload_chunk(&temp, offset as u64, &bytes))
-            .await
-            .map_err(|error| AppError::internal(anyhow::anyhow!("chunk task failed: {error}")))??;
+        tokio::task::spawn_blocking(move || {
+            fsops::write_upload_chunk(&temp, offset as u64, &bytes)
+        })
+        .await
+        .map_err(|error| AppError::internal(anyhow::anyhow!("chunk task failed: {error}")))??;
     }
 
     let byte = (index / 8) as usize;
@@ -1021,12 +1013,9 @@ pub async fn cancel_upload(
             let (root, _) = remote_share_source(&state, &share)
                 .await?
                 .ok_or(AppError::NotFound)?;
-            let (client, _) = crate::federation::mounts::client_for_root(
-                &state,
-                share.creator_id,
-                root.id,
-            )
-            .await?;
+            let (client, _) =
+                crate::federation::mounts::client_for_root(&state, share.creator_id, root.id)
+                    .await?;
             let _ = client.cancel_upload(peer_id).await;
         } else {
             fsops::delete_temp(std::path::Path::new(&upload.temp_path));
@@ -1168,13 +1157,9 @@ pub async fn public_meta(
         let remote_zip_allowed = zip_allowed && zip_stream_supported(&mount);
         let remote_path = share_remote_path(&base, &path)?;
         if !share.is_dir {
-            let Json(value) = crate::federation::proxy::stat(
-                &state,
-                share.creator_id,
-                &root,
-                &remote_path,
-            )
-            .await?;
+            let Json(value) =
+                crate::federation::proxy::stat(&state, share.creator_id, &root, &remote_path)
+                    .await?;
             let name = display_name.clone();
             return Ok(Json(json!({
                 "name": name,

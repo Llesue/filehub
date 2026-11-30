@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 #[cfg(unix)]
 use std::fs::File;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::fs::{FileTimes, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

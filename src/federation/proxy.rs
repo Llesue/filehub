@@ -129,11 +129,7 @@ async fn sync_mode(
         .federation_apply_upstream_mode(mount.id, mount.user_id, mode)
         .await
     {
-        crate::federation::mounts::notify_mode_downgrades(
-            state,
-            mount.user_id,
-            &change,
-        );
+        crate::federation::mounts::notify_mode_downgrades(state, mount.user_id, &change);
         if change.mode_changed
             || !change.downgraded_grants.is_empty()
             || !change.downgraded_shares.is_empty()
@@ -226,7 +222,12 @@ fn render_list(
     let total = value
         .get("total")
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| entries.as_array().map(|items| items.len() as u64).unwrap_or(0));
+        .unwrap_or_else(|| {
+            entries
+                .as_array()
+                .map(|items| items.len() as u64)
+                .unwrap_or(0)
+        });
     let read_only = mount.mode != "rw"
         || root.read_only
         || value

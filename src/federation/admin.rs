@@ -134,11 +134,7 @@ pub async fn create_grant(
         if depth > 32 || (max > 0 && depth > max) {
             return Err(AppError::ChainDepthExceeded);
         }
-        (
-            join_virtual(&root.real_path, &path),
-            depth,
-            chain,
-        )
+        (join_virtual(&root.real_path, &path), depth, chain)
     } else {
         let resolved = authz::resolve(&state, current.user.id, root.id, &path, false).await?;
         if !resolved.absolute.is_dir() {
@@ -234,9 +230,12 @@ pub async fn list_grants(
                 }
             })
             .unwrap_or_else(|| grant.real_path.clone());
-        let available = roots.iter().find(|root| root.id == grant.root_id).is_some_and(
-            |root| root.is_remote() || std::path::Path::new(&grant.real_path).is_dir(),
-        );
+        let available = roots
+            .iter()
+            .find(|root| root.id == grant.root_id)
+            .is_some_and(|root| {
+                root.is_remote() || std::path::Path::new(&grant.real_path).is_dir()
+            });
         items.push(json!({
             "id": grant.id,
             "label": grant.label,

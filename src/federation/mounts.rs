@@ -118,6 +118,13 @@ pub(crate) async fn refresh_mount_grant(
             .federation_update_mount_grant(mount.id, mount.user_id, label, None)
             .await;
     }
+    if let Some(capabilities) = grant.get("capabilities") {
+        let encoded = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".to_owned());
+        let _ = state
+            .db
+            .federation_update_mount_capabilities(mount.id, mount.user_id, &encoded)
+            .await;
+    }
     if let Some(change) = state
         .db
         .federation_apply_upstream_mode(mount.id, mount.user_id, mode)
@@ -154,11 +161,9 @@ pub(crate) fn notify_mode_downgrades(
 ) {
     notify_grant_downgrades(state, user_id, &change.downgraded_grants);
     for share_id in &change.downgraded_shares {
-        state.events.publish(
-            "share.updated",
-            Some(user_id),
-            json!({ "id": share_id }),
-        );
+        state
+            .events
+            .publish("share.updated", Some(user_id), json!({ "id": share_id }));
         state
             .events
             .publish_share("share.updated", *share_id, json!({ "id": share_id }));
@@ -195,11 +200,7 @@ async fn notify_downstream_root_state(
 }
 
 /// Tell peers that mounted one of our grants that it became read-only.
-pub(crate) fn notify_grant_downgrades(
-    state: &Arc<AppState>,
-    user_id: i64,
-    grant_ids: &[i64],
-) {
+pub(crate) fn notify_grant_downgrades(state: &Arc<AppState>, user_id: i64, grant_ids: &[i64]) {
     for grant_id in grant_ids {
         crate::federation::presence::notify_grant(
             state,
@@ -1278,14 +1279,7 @@ async fn refresh_mount_health(
             latency_ms: first.map(|check| check.latency_ms).unwrap_or_default(),
         });
     }
-    notify_downstream_root_state(
-        state,
-        mount,
-        false,
-        code.as_deref(),
-        message.as_deref(),
-    )
-    .await;
+    notify_downstream_root_state(state, mount, false, code.as_deref(), message.as_deref()).await;
     state
         .db
         .federation_update_mount_state(mount.id, false, message.as_deref(), code.as_deref())
@@ -1387,12 +1381,9 @@ pub(crate) fn refresh_capabilities_now(state: &Arc<AppState>, mount: &Federation
                     .get("grants")
                     .and_then(Value::as_array)
                     .and_then(|grants| {
-                        grants
-                            .iter()
-                            .find(|grant| {
-                                grant.get("id").and_then(Value::as_i64)
-                                    == Some(mount.grant_id)
-                            })
+                        grants.iter().find(|grant| {
+                            grant.get("id").and_then(Value::as_i64) == Some(mount.grant_id)
+                        })
                     })
                     .and_then(|grant| grant.get("capabilities").cloned())
             })
@@ -1480,11 +1471,7 @@ pub async fn list(
     if query.refresh.unwrap_or(false) {
         let targets: Vec<FederationMount> = mounts.to_vec();
         let results = futures_util::future::join_all(targets.iter().map(|mount| async {
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                refresh_mount_grant(&state, mount),
-            )
-            .await
+            tokio::time::timeout(Duration::from_secs(8), refresh_mount_grant(&state, mount)).await
         }))
         .await;
         for (mount, result) in targets.iter().zip(results) {
@@ -1637,11 +1624,9 @@ pub(crate) async fn remove_mount(
         return Ok(false);
     };
     for share_id in revoked_shares {
-        state.events.publish(
-            "share.revoked",
-            Some(user_id),
-            json!({ "id": share_id }),
-        );
+        state
+            .events
+            .publish("share.revoked", Some(user_id), json!({ "id": share_id }));
         state
             .events
             .publish_share("share.revoked", share_id, json!({ "id": share_id }));
@@ -1938,7 +1923,11 @@ pub async fn test(
             .await;
     }
     let mut ok = outcome.online;
-    let mut latency_ms = if outcome.online { outcome.latency_ms } else { 0 };
+    let mut latency_ms = if outcome.online {
+        outcome.latency_ms
+    } else {
+        0
+    };
     let mut code = outcome.code.clone();
     let mut message = outcome.message.clone();
     if outcome.online {

@@ -93,14 +93,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (43, include_str!("../migrations/0043_reserved_preview.sql")),
     (44, include_str!("../migrations/0044_reserved_preview.sql")),
     (45, include_str!("../migrations/0045_mount_tokens.sql")),
-    (
-        46,
-        include_str!("../migrations/0046_chain_sharing.sql"),
-    ),
-    (
-        47,
-        include_str!("../migrations/0047_remote_shares.sql"),
-    ),
+    (46, include_str!("../migrations/0046_chain_sharing.sql")),
+    (47, include_str!("../migrations/0047_remote_shares.sql")),
     (
         48,
         include_str!("../migrations/0048_share_remote_upload.sql"),

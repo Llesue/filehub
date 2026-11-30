@@ -785,13 +785,13 @@ pub async fn grants(
         roots
             .iter()
             .find(|root| root.id == grant.root_id)
-            .is_some_and(|root| {
-                root.is_remote() || std::path::Path::new(&grant.real_path).is_dir()
-            })
+            .is_some_and(|root| root.is_remote() || std::path::Path::new(&grant.real_path).is_dir())
     }) {
         let root = roots.iter().find(|root| root.id == grant.root_id);
-        let mut capabilities: Vec<String> =
-            CAPABILITIES.iter().map(|value| (*value).to_owned()).collect();
+        let mut capabilities: Vec<String> = CAPABILITIES
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect();
         if let Some(root) = root
             && root.is_remote()
             && let Ok(Some(mount)) = state
@@ -894,9 +894,7 @@ pub async fn list(
             .filter(|entry| !entry.name.starts_with('.'))
             .collect()
     };
-    entries.retain(|entry| {
-        !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok")
-    });
+    entries.retain(|entry| !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok"));
     let video_enabled = {
         let settings = state.settings();
         settings.settings.thumbnails.enabled
@@ -986,10 +984,7 @@ pub async fn search(
             query.cursor.as_deref(),
         )
         .await?;
-        let results = value
-            .get("entries")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
+        let results = value.get("entries").cloned().unwrap_or_else(|| json!([]));
         return Ok(Json(json!({
             "indexed": value.get("indexed").cloned().unwrap_or(json!(true)),
             "results": results,
@@ -1306,11 +1301,9 @@ pub async fn mkdir(
                 )
                 .await;
                 let _ = result?;
-                return Ok((
-                    StatusCode::CREATED,
-                    Json(json!({ "path": request.path })),
-                )
-                    .into_response());
+                return Ok(
+                    (StatusCode::CREATED, Json(json!({ "path": request.path }))).into_response()
+                );
             }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
             let absolute = resolved.absolute.clone();
@@ -1388,11 +1381,9 @@ pub async fn touch(
                 )
                 .await;
                 let _ = result?;
-                return Ok((
-                    StatusCode::CREATED,
-                    Json(json!({ "path": request.path })),
-                )
-                    .into_response());
+                return Ok(
+                    (StatusCode::CREATED, Json(json!({ "path": request.path }))).into_response()
+                );
             }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
             let absolute = resolved.absolute.clone();
@@ -1471,7 +1462,11 @@ pub async fn rename(
                 )
                 .await;
                 let _ = result?;
-                let parent = request.path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+                let parent = request
+                    .path
+                    .rsplit_once('/')
+                    .map(|(dir, _)| dir)
+                    .unwrap_or("");
                 let new_path = if parent.is_empty() {
                     request.name.clone()
                 } else {
@@ -1925,7 +1920,11 @@ pub async fn zip(
     crate::files::zip_response(
         &state,
         entries,
-        request.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("filehub.zip"),
+        request
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("filehub.zip"),
     )
 }
 

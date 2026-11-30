@@ -237,16 +237,18 @@ async fn map_indexed_entries(
     entries
         .into_iter()
         .zip(permissions)
-        .map(|(entry, (readable, writable, can_delete, hardlink_count))| {
-            map_indexed_entry(
-                entry,
-                video_enabled,
-                readable,
-                writable,
-                can_delete,
-                hardlink_count,
-            )
-        })
+        .map(
+            |(entry, (readable, writable, can_delete, hardlink_count))| {
+                map_indexed_entry(
+                    entry,
+                    video_enabled,
+                    readable,
+                    writable,
+                    can_delete,
+                    hardlink_count,
+                )
+            },
+        )
         .collect()
 }
 
@@ -453,12 +455,9 @@ pub async fn list(
             .map_err(AppError::internal)?
         {
             if indexed_mtime == current_mtime {
-                let mut entries = map_indexed_entries(
-                    resolved.absolute.clone(),
-                    indexed_entries,
-                    video_enabled,
-                )
-                .await;
+                let mut entries =
+                    map_indexed_entries(resolved.absolute.clone(), indexed_entries, video_enabled)
+                        .await;
                 if entries.is_empty() && offset == 0 {
                     let _ = state.db.mark_index_stale(&real_path).await;
                 } else {
@@ -612,9 +611,7 @@ pub async fn list(
             &mut entries,
         )
         .await;
-        entries.retain(|entry| {
-            !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok")
-        });
+        entries.retain(|entry| !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok"));
         let focus_index = focus_offset - page_start;
         return Ok(Json(json!({
             "root": root_json(&resolved.root),
@@ -674,9 +671,7 @@ pub async fn list(
         &mut entries,
     )
     .await;
-    entries.retain(|entry| {
-        !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok")
-    });
+    entries.retain(|entry| !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok"));
 
     Ok(Json(json!({
         "root": root_json(&resolved.root),

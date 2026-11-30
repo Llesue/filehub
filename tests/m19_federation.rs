@@ -1932,7 +1932,10 @@ async fn chained_sharing_requires_the_upstream_toggle() {
     )
     .await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    assert_eq!(json_body(denied).await["error"]["code"], "CHAIN_SHARING_DISABLED");
+    assert_eq!(
+        json_body(denied).await["error"]["code"],
+        "CHAIN_SHARING_DISABLED"
+    );
 }
 
 #[tokio::test]
@@ -2003,7 +2006,10 @@ async fn chained_sharing_enforces_depth_and_read_only() {
         json!({"name": "to-a", "grant_ids": [second_id]}),
     )
     .await;
-    let token2 = json_body(token2).await["token"].as_str().unwrap().to_owned();
+    let token2 = json_body(token2).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let mounted2 = send_json(
         &a.router,
         Method::POST,
@@ -2052,7 +2058,10 @@ async fn chained_sharing_enforces_depth_and_read_only() {
     )
     .await;
     assert_eq!(too_deep.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(json_body(too_deep).await["error"]["code"], "CHAIN_DEPTH_EXCEEDED");
+    assert_eq!(
+        json_body(too_deep).await["error"]["code"],
+        "CHAIN_DEPTH_EXCEEDED"
+    );
 }
 
 #[tokio::test]
@@ -2078,8 +2087,15 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
     .await;
     let status = grant.status();
     let body = to_bytes(grant.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(status, StatusCode::OK, "create grant failed: {}", String::from_utf8_lossy(&body));
-    let grant_id = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_i64().unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "create grant failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let grant_id = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
     let token = send_json(
         &c.router,
         Method::POST,
@@ -2133,7 +2149,10 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
         json!({"name": "to-a", "grant_ids": [second_id]}),
     )
     .await;
-    let token2 = json_body(token2).await["token"].as_str().unwrap().to_owned();
+    let token2 = json_body(token2).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let mounted2 = send_json(
         &a.router,
@@ -2202,7 +2221,12 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
     )
     .await;
     assert_eq!(rename.status(), StatusCode::OK, "A rename failed");
-    assert!(c._dir.path().join("users/admin/shared/hello2.txt").is_file());
+    assert!(
+        c._dir
+            .path()
+            .join("users/admin/shared/hello2.txt")
+            .is_file()
+    );
 
     let zipped = send_json(
         &a.router,
@@ -2248,7 +2272,11 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
         json!({"token": preview["token"], "confirm_code": preview["confirm_code"]}),
     )
     .await;
-    assert!(delete.status().is_success(), "A delete failed: {}", delete.status());
+    assert!(
+        delete.status().is_success(),
+        "A delete failed: {}",
+        delete.status()
+    );
     assert!(!c._dir.path().join("users/admin/shared/nested.txt").exists());
 
     let copy = peer(
@@ -2293,7 +2321,11 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
         json!({"root": root_b, "path": "", "read_only": true}),
     )
     .await;
-    assert_eq!(public_share.status(), StatusCode::OK, "B public share failed");
+    assert_eq!(
+        public_share.status(),
+        StatusCode::OK,
+        "B public share failed"
+    );
     let public_token = json_body(public_share).await["token"]
         .as_str()
         .unwrap()
@@ -2324,8 +2356,14 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
         None,
     )
     .await;
-    assert_eq!(public_download.status(), StatusCode::OK, "public download failed");
-    let bytes = to_bytes(public_download.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        public_download.status(),
+        StatusCode::OK,
+        "public download failed"
+    );
+    let bytes = to_bytes(public_download.into_body(), usize::MAX)
+        .await
+        .unwrap();
     assert_eq!(bytes.as_ref(), b"hello");
 
     let public_zip = send_json(
@@ -2361,7 +2399,11 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
         json!({"root": root_b, "path": "", "read_only": false}),
     )
     .await;
-    assert_eq!(upload_share.status(), StatusCode::OK, "B upload share failed");
+    assert_eq!(
+        upload_share.status(),
+        StatusCode::OK,
+        "B upload share failed"
+    );
     let upload_token = json_body(upload_share).await["token"]
         .as_str()
         .unwrap()
@@ -2377,7 +2419,12 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
     .await;
     let status = created.status();
     let body = to_bytes(created.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(status, StatusCode::OK, "public upload create failed: {}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "public upload create failed: {}",
+        String::from_utf8_lossy(&body)
+    );
     let created = serde_json::from_slice::<Value>(&body).unwrap();
     let upload_id = created["upload_id"].as_str().unwrap();
     let chunk = send_bytes(
@@ -2399,13 +2446,21 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
         json!({}),
     )
     .await;
-    assert_eq!(completed.status(), StatusCode::OK, "public upload complete failed");
+    assert_eq!(
+        completed.status(),
+        StatusCode::OK,
+        "public upload complete failed"
+    );
     assert_eq!(
         std::fs::read(c._dir.path().join("users/admin/shared/public.txt")).unwrap(),
         b"hello"
     );
 
-    c.state.db.federation_revoke_grant(grant_id, 1).await.unwrap();
+    c.state
+        .db
+        .federation_revoke_grant(grant_id, 1)
+        .await
+        .unwrap();
     let list = send(
         &a.router,
         Method::GET,
@@ -2615,7 +2670,12 @@ async fn remote_mount_read_only_blocks_writes() {
     .await;
     assert_eq!(upload.status(), StatusCode::FORBIDDEN);
     assert!(!c._dir.path().join("users/admin/shared/blocked").exists());
-    assert!(!c._dir.path().join("users/admin/shared/blocked.txt").exists());
+    assert!(
+        !c._dir
+            .path()
+            .join("users/admin/shared/blocked.txt")
+            .exists()
+    );
 
     let patched = send_json(
         &b.router,
@@ -2935,7 +2995,10 @@ async fn unmount_revokes_remote_public_shares() {
     )
     .await;
     assert_eq!(shared.status(), StatusCode::OK);
-    let token = json_body(shared).await["token"].as_str().unwrap().to_owned();
+    let token = json_body(shared).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let deleted = send(
         &b.router,
@@ -3073,7 +3136,10 @@ async fn upstream_read_only_downgrades_chain_and_public_share() {
     .await;
     assert_eq!(updated.status(), StatusCode::OK);
 
-    assert!(wait_mount_mode(&b, mount_b, "ro").await, "B should downgrade");
+    assert!(
+        wait_mount_mode(&b, mount_b, "ro").await,
+        "B should downgrade"
+    );
     assert!(wait_mount_mode(&a, mount_a, "ro").await, "A should follow");
 
     let grants = send(
@@ -3169,7 +3235,10 @@ async fn remote_public_share_zip_and_name() {
     )
     .await;
     assert_eq!(shared.status(), StatusCode::OK);
-    let token = json_body(shared).await["token"].as_str().unwrap().to_owned();
+    let token = json_body(shared).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let meta = send(
         &b.router,
@@ -3298,4 +3367,81 @@ async fn remote_share_read_only_cannot_be_upgraded() {
     )
     .await;
     assert_eq!(upgraded.status(), StatusCode::FORBIDDEN);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_list_shows_valid_symlinks_and_hides_broken_ones() {
+    let c = start().await;
+    let b = start().await;
+    std::os::unix::fs::symlink(
+        c._dir.path().join("users/admin/shared/hello.txt"),
+        c._dir.path().join("users/admin/shared/link.txt"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        c._dir.path().join("users/admin/shared/missing.txt"),
+        c._dir.path().join("users/admin/shared/broken.txt"),
+    )
+    .unwrap();
+    let grant = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({
+            "root": c.root_id,
+            "path": "shared",
+            "label": "links",
+            "mode": "ro",
+            "allow_chain_share": true,
+        }),
+    )
+    .await;
+    assert_eq!(grant.status(), StatusCode::OK);
+    let grant_id = json_body(grant).await["id"].as_i64().unwrap();
+    let token = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"name": "to-b", "grant_ids": [grant_id]}),
+    )
+    .await;
+    let token = json_body(token).await["token"].as_str().unwrap().to_owned();
+    let mounted = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"urls": [c.base], "token": token, "grant_id": grant_id, "alias": "via-c"}),
+    )
+    .await;
+    assert_eq!(mounted.status(), StatusCode::OK);
+    let root_b = json_body(mounted).await["root_id"].as_i64().unwrap();
+
+    let list = send(
+        &b.router,
+        Method::GET,
+        &format!("/api/v1/list?root={root_b}&path="),
+        Some(&b.cookie),
+        None,
+    )
+    .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list = json_body(list).await;
+    let entries = list["entries"].as_array().unwrap();
+    let link = entries
+        .iter()
+        .find(|entry| entry["name"] == "link.txt")
+        .expect("valid remote symlink should be listed");
+    assert_eq!(link["is_symlink"], true);
+    assert_eq!(link["symlink_state"], "ok");
+    assert!(
+        !entries.iter().any(|entry| entry["name"] == "broken.txt"),
+        "broken remote symlink should be hidden"
+    );
 }

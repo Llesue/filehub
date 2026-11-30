@@ -6,6 +6,18 @@
 
 - Chained sharing: a mounted remote directory can be shared again when the upstream grant enables "Allow chained sharing"; loops, depth, and permissions are enforced hop by hop.
 - Remote directories can be exposed as public share links; the sharing instance proxies listing, downloads, thumbnails, ZIP and uploads to the origin instance.
+- The file-list context menu and the blank-area menu can share a remote folder or the current folder, including a mount root.
+- Remote share dialogs show the proxy hint and lock read-only when the upstream mount is read-only. Grant rows can switch between read-only and read-write and show chained depth.
+- Mount details show whether chained sharing is allowed and the source chain; administrators can set the maximum chained depth.
+
+### Fixed
+
+- A locally read-only remote mount now rejects mkdir, upload, delete, rename, copy, move, unzip and cross-root transfers instead of only hiding the editor save button.
+- Chained unzip requires write permission, so a read-only downstream grant can no longer write through the chain.
+- Nested grants keep the caller's path, so A can navigate a subdirectory grant without producing `sub/sub`.
+- Remote public shares support root-directory ZIP, show the mount alias instead of the internal `__filehub_remote__` token, record downloads, and refresh on a timer because remote content has no local event stream.
+- Mode changes propagate to downstream mounts and public shares immediately; stale federation list caches and the open directory are refreshed.
+- Remote file permissions are preserved: 0444 files open read-only, valid remote symlinks are shown, and upload sessions are restricted to the grant path.
 
 ### Changed
 
