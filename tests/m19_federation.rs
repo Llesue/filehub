@@ -2854,3 +2854,448 @@ async fn chained_unzip_requires_write() {
     assert_eq!(unzip.status(), StatusCode::FORBIDDEN);
     assert!(!c._dir.path().join("users/admin/shared/out").exists());
 }
+
+async fn wait_mount_mode(app: &Instance, mount_id: i64, mode: &str) -> bool {
+    for _ in 0..60 {
+        let list = send(
+            &app.router,
+            Method::GET,
+            "/api/v1/remote/mounts",
+            Some(&app.cookie),
+            None,
+        )
+        .await;
+        if list.status() == StatusCode::OK {
+            let body = json_body(list).await;
+            let current = body["mounts"]
+                .as_array()
+                .and_then(|mounts| mounts.iter().find(|item| item["id"] == mount_id))
+                .and_then(|item| item["mode"].as_str());
+            if current == Some(mode) {
+                return true;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn unmount_revokes_remote_public_shares() {
+    let c = start().await;
+    let b = start().await;
+    let grant = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({
+            "root": c.root_id,
+            "path": "shared",
+            "label": "chain",
+            "mode": "rw",
+            "allow_chain_share": true,
+        }),
+    )
+    .await;
+    assert_eq!(grant.status(), StatusCode::OK);
+    let grant_id = json_body(grant).await["id"].as_i64().unwrap();
+    let token = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"name": "to-b", "grant_ids": [grant_id]}),
+    )
+    .await;
+    let token = json_body(token).await["token"].as_str().unwrap().to_owned();
+    let mounted = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"urls": [c.base], "token": token, "grant_id": grant_id, "alias": "via-c"}),
+    )
+    .await;
+    assert_eq!(mounted.status(), StatusCode::OK);
+    let mounted = json_body(mounted).await;
+    let mount_id = mounted["id"].as_i64().unwrap();
+    let root_b = mounted["root_id"].as_i64().unwrap();
+
+    let shared = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/shares",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"root": root_b, "path": "", "read_only": true}),
+    )
+    .await;
+    assert_eq!(shared.status(), StatusCode::OK);
+    let token = json_body(shared).await["token"].as_str().unwrap().to_owned();
+
+    let deleted = send(
+        &b.router,
+        Method::DELETE,
+        &format!("/api/v1/remote/mounts/{mount_id}"),
+        Some(&b.cookie),
+        Some(&b.csrf),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    let meta = send(
+        &b.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(meta.status(), StatusCode::GONE);
+    let body = json_body(meta).await;
+    assert_eq!(body["error"]["code"], "SHARE_REVOKED");
+}
+
+#[tokio::test]
+async fn upstream_read_only_downgrades_chain_and_public_share() {
+    let c = start().await;
+    let b = start().await;
+    let a = start().await;
+    let grant = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({
+            "root": c.root_id,
+            "path": "shared",
+            "label": "chain",
+            "mode": "rw",
+            "allow_chain_share": true,
+        }),
+    )
+    .await;
+    assert_eq!(grant.status(), StatusCode::OK);
+    let grant_id = json_body(grant).await["id"].as_i64().unwrap();
+    let token = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"name": "to-b", "grant_ids": [grant_id]}),
+    )
+    .await;
+    let token = json_body(token).await["token"].as_str().unwrap().to_owned();
+    let mounted = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"urls": [c.base], "token": token, "grant_id": grant_id, "alias": "via-c"}),
+    )
+    .await;
+    assert_eq!(mounted.status(), StatusCode::OK);
+    let mounted = json_body(mounted).await;
+    let mount_b = mounted["id"].as_i64().unwrap();
+    let root_b = mounted["root_id"].as_i64().unwrap();
+
+    let nested = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({
+            "root": root_b,
+            "path": "",
+            "label": "to-a",
+            "mode": "rw",
+            "allow_chain_share": true,
+        }),
+    )
+    .await;
+    assert_eq!(nested.status(), StatusCode::OK);
+    let nested_id = json_body(nested).await["id"].as_i64().unwrap();
+    let token = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"name": "to-a", "grant_ids": [nested_id]}),
+    )
+    .await;
+    let token = json_body(token).await["token"].as_str().unwrap().to_owned();
+    let mounted = send_json(
+        &a.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&a.cookie),
+        Some(&a.csrf),
+        json!({"urls": [b.base], "token": token, "grant_id": nested_id, "alias": "via-b"}),
+    )
+    .await;
+    assert_eq!(mounted.status(), StatusCode::OK);
+    let mounted = json_body(mounted).await;
+    let mount_a = mounted["id"].as_i64().unwrap();
+    let root_a = mounted["root_id"].as_i64().unwrap();
+
+    let public_share = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/shares",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"root": root_b, "path": "", "read_only": false}),
+    )
+    .await;
+    assert_eq!(public_share.status(), StatusCode::OK);
+    let public_token = json_body(public_share).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let updated = send_json(
+        &c.router,
+        Method::PUT,
+        &format!("/api/v1/remote/grants/{grant_id}"),
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"mode": "ro"}),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+
+    assert!(wait_mount_mode(&b, mount_b, "ro").await, "B should downgrade");
+    assert!(wait_mount_mode(&a, mount_a, "ro").await, "A should follow");
+
+    let grants = send(
+        &b.router,
+        Method::GET,
+        "/api/v1/remote/grants",
+        Some(&b.cookie),
+        None,
+    )
+    .await;
+    let grants = json_body(grants).await;
+    let grant = grants["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == nested_id)
+        .unwrap();
+    assert_eq!(grant["mode"], "ro");
+
+    let meta = send(
+        &b.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{public_token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(meta.status(), StatusCode::OK);
+    assert_eq!(json_body(meta).await["read_only"], true);
+
+    let mkdir = send_json(
+        &a.router,
+        Method::POST,
+        "/api/v1/fs/mkdir",
+        Some(&a.cookie),
+        Some(&a.csrf),
+        json!({"root": root_a, "path": "", "name": "blocked"}),
+    )
+    .await;
+    assert_eq!(mkdir.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn remote_public_share_zip_and_name() {
+    let c = start().await;
+    let b = start().await;
+    let grant = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({
+            "root": c.root_id,
+            "path": "shared",
+            "label": "chain",
+            "mode": "ro",
+            "allow_chain_share": true,
+        }),
+    )
+    .await;
+    assert_eq!(grant.status(), StatusCode::OK);
+    let grant_id = json_body(grant).await["id"].as_i64().unwrap();
+    let token = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"name": "to-b", "grant_ids": [grant_id]}),
+    )
+    .await;
+    let token = json_body(token).await["token"].as_str().unwrap().to_owned();
+    let mounted = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"urls": [c.base], "token": token, "grant_id": grant_id, "alias": "via-c"}),
+    )
+    .await;
+    assert_eq!(mounted.status(), StatusCode::OK);
+    let root_b = json_body(mounted).await["root_id"].as_i64().unwrap();
+
+    let shared = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/shares",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"root": root_b, "path": "", "read_only": true}),
+    )
+    .await;
+    assert_eq!(shared.status(), StatusCode::OK);
+    let token = json_body(shared).await["token"].as_str().unwrap().to_owned();
+
+    let meta = send(
+        &b.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(meta.status(), StatusCode::OK);
+    let meta = json_body(meta).await;
+    assert_eq!(meta["name"], "via-c");
+    assert_eq!(meta["remote"], true);
+    assert_eq!(meta["zip_allowed"], true);
+
+    let preflight = send_json(
+        &b.router,
+        Method::POST,
+        &format!("/api/v1/public/shares/{token}/zip/preflight"),
+        None,
+        None,
+        json!({"path": ""}),
+    )
+    .await;
+    assert_eq!(preflight.status(), StatusCode::OK);
+    let preflight = json_body(preflight).await;
+    assert_eq!(preflight["allowed"], true);
+
+    let zipped = send_json(
+        &b.router,
+        Method::POST,
+        &format!("/api/v1/public/shares/{token}/zip"),
+        None,
+        None,
+        json!({"path": ""}),
+    )
+    .await;
+    assert_eq!(zipped.status(), StatusCode::OK);
+    let bytes = to_bytes(zipped.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+    let mut found = false;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).unwrap();
+        if entry.name().is_ok_and(|name| name.ends_with("hello.txt")) {
+            found = true;
+        }
+    }
+    assert!(found, "remote root ZIP should contain hello.txt");
+}
+
+#[tokio::test]
+async fn remote_share_read_only_cannot_be_upgraded() {
+    let c = start().await;
+    let b = start().await;
+    let grant = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({
+            "root": c.root_id,
+            "path": "shared",
+            "label": "chain",
+            "mode": "rw",
+            "allow_chain_share": true,
+        }),
+    )
+    .await;
+    assert_eq!(grant.status(), StatusCode::OK);
+    let grant_id = json_body(grant).await["id"].as_i64().unwrap();
+    let token = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"name": "to-b", "grant_ids": [grant_id]}),
+    )
+    .await;
+    let token = json_body(token).await["token"].as_str().unwrap().to_owned();
+    let mounted = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"urls": [c.base], "token": token, "grant_id": grant_id, "alias": "via-c"}),
+    )
+    .await;
+    assert_eq!(mounted.status(), StatusCode::OK);
+    let mounted = json_body(mounted).await;
+    let mount_id = mounted["id"].as_i64().unwrap();
+    let root_b = mounted["root_id"].as_i64().unwrap();
+
+    let shared = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/shares",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"root": root_b, "path": "", "read_only": true}),
+    )
+    .await;
+    assert_eq!(shared.status(), StatusCode::OK);
+    let share_id = json_body(shared).await["id"].as_i64().unwrap();
+
+    let patched = send_json(
+        &b.router,
+        Method::PATCH,
+        &format!("/api/v1/remote/mounts/{mount_id}/mode"),
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"mode": "ro"}),
+    )
+    .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+
+    let upgraded = send_json(
+        &b.router,
+        Method::PUT,
+        &format!("/api/v1/shares/{share_id}"),
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"read_only": false}),
+    )
+    .await;
+    assert_eq!(upgraded.status(), StatusCode::FORBIDDEN);
+}

@@ -74,7 +74,7 @@ pub async fn create(
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
     auth::require_csrf(&current, &headers)?;
-    let root = load_root(&state, current.user.id, request.root).await?;
+    let mut root = load_root(&state, current.user.id, request.root).await?;
     let candidates: Vec<String> = request
         .paths
         .clone()
@@ -98,6 +98,19 @@ pub async fn create(
         let mount = state
             .db
             .federation_mount_by_root(root.id, current.user.id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::GrantRevoked)?;
+        crate::federation::mounts::refresh_mount_grant(&state, &mount).await?;
+        let mount = state
+            .db
+            .federation_mount_by_root(root.id, current.user.id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::GrantRevoked)?;
+        root = state
+            .db
+            .find_root(root.id, current.user.id)
             .await
             .map_err(AppError::internal)?
             .ok_or(AppError::GrantRevoked)?;
@@ -333,9 +346,14 @@ pub async fn list(
         .map_err(AppError::internal)?;
     let has_more = shares.len() as i64 > limit;
     shares.truncate(limit as usize);
+    let mut items = Vec::with_capacity(shares.len());
+    for share in &shares {
+        let (name, remote, upstream_writable) = share_view(&state, share).await?;
+        items.push(share_json(share, &name, remote, upstream_writable));
+    }
     Ok(Json(json!({
         "next_cursor": has_more.then(|| (offset + limit).to_string()),
-        "shares": shares.iter().map(share_json).collect::<Vec<_>>()
+        "shares": items
     })))
 }
 
@@ -935,6 +953,7 @@ pub async fn complete_upload(
             .await
             .map_err(|error| error.into_app())?;
         let _ = state.db.delete_share_upload(&id, share.id).await;
+        crate::federation::proxy::invalidate_root(&state, root.id);
         let activity = json!({
             "id": share.id,
             "name": upload.filename.clone(),
@@ -1097,6 +1116,7 @@ pub async fn public_meta(
     let share = load_public_share(&state, &token).await?;
     require_ticket(&state, &share, &headers, query.ticket.as_deref())?;
     check_public_rate(&state, &share, &headers)?;
+    let display_name = share_display_name(&state, &share).await?;
     let path = query.path.unwrap_or_default();
     ensure_public_path(&share, &path)?;
     // Only the root page load counts as a visit; thumbnails, downloads and
@@ -1112,7 +1132,7 @@ pub async fn public_meta(
             "name": if share.kind == "collection" {
                 serde_json::Value::Null
             } else {
-                serde_json::Value::String(share_name(&share))
+                serde_json::Value::String(display_name.clone())
             },
             "path": path,
             "at": unix_now(),
@@ -1138,6 +1158,14 @@ pub async fn public_meta(
     };
 
     if let Some((root, base)) = remote_share_source(&state, &share).await? {
+        let mount = state
+            .db
+            .federation_mount_by_root(root.id, share.creator_id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::GrantRevoked)?;
+        let effective_read_only = share.read_only || mount.mode != "rw" || root.read_only;
+        let remote_zip_allowed = zip_allowed && zip_stream_supported(&mount);
         let remote_path = share_remote_path(&base, &path)?;
         if !share.is_dir {
             let Json(value) = crate::federation::proxy::stat(
@@ -1147,13 +1175,14 @@ pub async fn public_meta(
                 &remote_path,
             )
             .await?;
-            let name = share_name(&share);
+            let name = display_name.clone();
             return Ok(Json(json!({
                 "name": name,
                 "path": path,
                 "is_dir": false,
-                "read_only": share.read_only,
-                "zip_allowed": zip_allowed,
+                "remote": true,
+                "read_only": effective_read_only,
+                "zip_allowed": remote_zip_allowed,
                 "size": value.get("size").cloned().unwrap_or(json!(0)),
                 "modified": value.get("modified").cloned().unwrap_or(json!(0)),
                 "mime_type": mime_guess::from_path(&name).first_or_octet_stream().to_string(),
@@ -1173,11 +1202,12 @@ pub async fn public_meta(
         )
         .await?;
         return Ok(Json(json!({
-            "name": share_name(&share),
+            "name": display_name.clone(),
             "path": path,
             "is_dir": true,
-            "read_only": share.read_only,
-            "zip_allowed": zip_allowed,
+            "remote": true,
+            "read_only": effective_read_only,
+            "zip_allowed": remote_zip_allowed,
             "entries": value.get("entries").cloned().unwrap_or_else(|| json!([])),
             "next_cursor": value.get("next_cursor").cloned().unwrap_or(Value::Null),
         })));
@@ -1234,7 +1264,7 @@ pub async fn public_meta(
             .map_err(|err| {
                 AppError::internal(anyhow::anyhow!("share metadata task failed: {err}"))
             })??;
-        let name = share_name(&share);
+        let name = display_name.clone();
         return Ok(Json(json!({
             "name": name,
             "path": "",
@@ -1432,6 +1462,20 @@ pub async fn download(
     ensure_public_path(&share, &path)?;
     if let Some((root, base)) = remote_share_source(&state, &share).await? {
         let remote_path = share_remote_path(&base, &path)?;
+        if !query.inline.unwrap_or(false) && !headers.contains_key("range") {
+            let name = if path.is_empty() {
+                share_display_name(&state, &share).await?
+            } else {
+                path.rsplit('/').next().unwrap_or(&path).to_owned()
+            };
+            let activity = json!({ "id": share.id, "name": name, "path": path });
+            state
+                .events
+                .publish("share.downloaded", Some(share.creator_id), activity.clone());
+            state
+                .events
+                .publish_share("share.downloaded", share.id, activity);
+        }
         return crate::federation::proxy::download(
             &state,
             share.creator_id,
@@ -2068,6 +2112,32 @@ pub async fn zip_preflight(
     }
     require_ticket(&state, &share, &headers, request.ticket.as_deref())?;
     check_public_rate(&state, &share, &headers)?;
+    if let Some((root, base)) = remote_share_source(&state, &share).await? {
+        let mount = state
+            .db
+            .federation_mount_by_root(root.id, share.creator_id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::GrantRevoked)?;
+        let candidates: Vec<String> = request
+            .paths
+            .as_ref()
+            .filter(|paths| !paths.is_empty())
+            .cloned()
+            .unwrap_or_else(|| vec![request.path.clone().unwrap_or_default()]);
+        for candidate in &candidates {
+            let _ = share_remote_path(&base, candidate)?;
+        }
+        let allowed = zip_stream_supported(&mount);
+        return Ok(Json(json!({
+            "allowed": allowed,
+            "files": 0,
+            "bytes": 0,
+            "max_bytes": state.settings().settings.downloads.zip_max_bytes,
+            "max_files": state.settings().settings.downloads.zip_max_files,
+            "message": if allowed { "" } else { "上游版本不支持流式 ZIP" },
+        })));
+    }
     let (selected, _filename) = resolve_zip_selection(
         &state,
         &share,
@@ -2232,6 +2302,42 @@ fn require_ticket(
     }
 }
 
+async fn share_view(
+    state: &Arc<AppState>,
+    share: &Share,
+) -> Result<(String, bool, bool), AppError> {
+    if let Some((root, base)) = remote_share_source(state, share).await? {
+        let name = if base.is_empty() {
+            root.alias
+        } else {
+            Path::new(&base)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or(root.alias)
+        };
+        let upstream_writable = state
+            .db
+            .federation_mount_by_root(root.id, share.creator_id)
+            .await
+            .map_err(AppError::internal)?
+            .is_some_and(|mount| mount.mode == "rw" && !root.read_only);
+        return Ok((name, true, upstream_writable));
+    }
+    Ok((share_name(share), false, true))
+}
+
+async fn share_display_name(state: &Arc<AppState>, share: &Share) -> Result<String, AppError> {
+    Ok(share_view(state, share).await?.0)
+}
+
+fn zip_stream_supported(mount: &crate::federation::db::FederationMount) -> bool {
+    serde_json::from_str::<Vec<String>>(&mount.capabilities)
+        .unwrap_or_default()
+        .iter()
+        .any(|value| value == "zip-stream")
+}
+
 fn share_name(share: &Share) -> String {
     Path::new(&share.real_path)
         .file_name()
@@ -2277,9 +2383,12 @@ async fn resolve_share_path(
     pathresolver::resolve(root, path, false).await
 }
 
-fn share_json(share: &Share) -> Value {
+fn share_json(share: &Share, name: &str, remote: bool, upstream_writable: bool) -> Value {
     json!({
         "id": share.id,
+        "name": name,
+        "remote": remote,
+        "upstream_writable": upstream_writable,
         "real_path": share.real_path,
         "is_dir": share.is_dir,
         "has_password": share.password_hash.is_some(),

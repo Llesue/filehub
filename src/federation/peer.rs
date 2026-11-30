@@ -780,31 +780,44 @@ pub async fn grants(
         .list_roots(auth.token.user_id)
         .await
         .map_err(AppError::internal)?;
-    let items: Vec<Value> = auth
-        .grants
-        .iter()
-        .filter(|grant| {
-            roots
-                .iter()
-                .find(|root| root.id == grant.root_id)
-                .is_some_and(|root| {
-                    root.is_remote() || std::path::Path::new(&grant.real_path).is_dir()
-                })
-        })
-        .map(|grant| {
-            json!({
-                "id": grant.id,
-                "label": grant.label,
-                "mode": grant.mode,
-                "owner_name": owner.as_ref().map(|user| user.username.clone()).unwrap_or_default(),
-                "avatar_version": preferences.avatar_version,
-                "allow_chain_share": grant.allow_chain_share,
-                "chain_depth": grant.chain_depth,
-                "chain_path": serde_json::from_str::<Vec<String>>(&grant.chain_path)
-                    .unwrap_or_default(),
+    let mut items = Vec::new();
+    for grant in auth.grants.iter().filter(|grant| {
+        roots
+            .iter()
+            .find(|root| root.id == grant.root_id)
+            .is_some_and(|root| {
+                root.is_remote() || std::path::Path::new(&grant.real_path).is_dir()
             })
-        })
-        .collect();
+    }) {
+        let root = roots.iter().find(|root| root.id == grant.root_id);
+        let mut capabilities: Vec<String> =
+            CAPABILITIES.iter().map(|value| (*value).to_owned()).collect();
+        if let Some(root) = root
+            && root.is_remote()
+            && let Ok(Some(mount)) = state
+                .db
+                .federation_mount_by_root(root.id, auth.token.user_id)
+                .await
+        {
+            let upstream: Vec<String> =
+                serde_json::from_str(&mount.capabilities).unwrap_or_default();
+            if !upstream.is_empty() {
+                capabilities.retain(|value| upstream.contains(value));
+            }
+        }
+        items.push(json!({
+            "id": grant.id,
+            "label": grant.label,
+            "mode": grant.mode,
+            "owner_name": owner.as_ref().map(|user| user.username.clone()).unwrap_or_default(),
+            "avatar_version": preferences.avatar_version,
+            "allow_chain_share": grant.allow_chain_share,
+            "chain_depth": grant.chain_depth,
+            "chain_path": serde_json::from_str::<Vec<String>>(&grant.chain_path)
+                .unwrap_or_default(),
+            "capabilities": capabilities,
+        }));
+    }
     Ok(Json(json!({
         "token_name": auth.token.name,
         "token_prefix": auth.token.prefix,
@@ -881,7 +894,9 @@ pub async fn list(
             .filter(|entry| !entry.name.starts_with('.'))
             .collect()
     };
-    entries.retain(|entry| !entry.is_symlink);
+    entries.retain(|entry| {
+        !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok")
+    });
     let video_enabled = {
         let settings = state.settings();
         settings.settings.thumbnails.enabled
@@ -898,6 +913,8 @@ pub async fn list(
                 "name": entry.name,
                 "is_dir": entry.is_dir,
                 "is_symlink": entry.is_symlink,
+                "symlink_state": entry.symlink_state,
+                "symlink_target": entry.symlink_target,
                 "size": entry.size,
                 "modified": entry.modified,
                 "mime_type": entry.mime_type,
@@ -915,6 +932,7 @@ pub async fn list(
         "read_only": grant.mode != "rw",
         "entries": page,
         "next_cursor": next_cursor,
+        "total": total,
     })))
 }
 
@@ -965,6 +983,7 @@ pub async fn search(
             text,
             limit,
             &remote.base,
+            query.cursor.as_deref(),
         )
         .await?;
         let results = value
@@ -1117,8 +1136,17 @@ pub async fn stat(
             .get("read_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let upstream_writable = value
+            .get("writable")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         value["path"] = json!(path);
         value["read_only"] = json!(grant.mode != "rw" || upstream_read_only);
+        let writable = grant.mode == "rw" && upstream_writable;
+        value["writable"] = json!(writable);
+        if !writable {
+            value["can_delete"] = json!(false);
+        }
         return Ok(Json(value));
     }
     let resolved = resolve_grant(&state, grant, &path, false).await?;
@@ -1133,19 +1161,33 @@ pub async fn stat(
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or_default();
+        let (readable, writable) = tokio::task::spawn_blocking({
+            let path = resolved.absolute.clone();
+            move || fsops::entry_access(&path, true)
+        })
+        .await
+        .map_err(|error| AppError::internal(anyhow::Error::from(error)))?;
         return Ok(Json(json!({
             "path": path,
             "is_dir": true,
             "size": 0,
             "modified": modified,
             "etag": "",
-            "read_only": grant.mode != "rw",
+            "readable": readable,
+            "writable": writable && grant.mode == "rw",
+            "read_only": grant.mode != "rw" || !writable,
         })));
     }
     let absolute = resolved.absolute.clone();
     let info = tokio::task::spawn_blocking(move || fsops::file_info(&absolute))
         .await
         .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
+    let (readable, writable) = tokio::task::spawn_blocking({
+        let path = resolved.absolute.clone();
+        move || fsops::entry_access(&path, false)
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::Error::from(error)))?;
     Ok(Json(json!({
         "path": path,
         "is_dir": is_dir,
@@ -1155,7 +1197,9 @@ pub async fn stat(
         "mime_type": mime_guess::from_path(&resolved.absolute)
             .first_or_octet_stream()
             .to_string(),
-        "read_only": grant.mode != "rw",
+        "readable": readable,
+        "writable": writable && grant.mode == "rw",
+        "read_only": grant.mode != "rw" || !writable,
     })))
 }
 
@@ -1862,7 +1906,19 @@ pub async fn zip(
     let max_bytes = settings.settings.downloads.zip_max_bytes;
     let max_files = settings.settings.downloads.zip_max_files;
     let entries = tokio::task::spawn_blocking(move || {
-        fsops::collect_zip(&selected, max_bytes, max_files)
+        let mut entries = Vec::new();
+        let mut total_bytes = 0_u64;
+        for resolved in &selected {
+            fsops::collect_zip_path(
+                resolved,
+                &mut entries,
+                &mut total_bytes,
+                max_bytes,
+                max_files,
+                false,
+            )?;
+        }
+        Ok::<_, AppError>(entries)
     })
     .await
     .map_err(|error| AppError::internal(anyhow::anyhow!("zip preparation failed: {error}")))??;
@@ -2018,10 +2074,13 @@ pub async fn unzip(
             .as_deref()
             .map(|target| remote_path(&remote, target))
             .transpose()?;
-        let value = client
+        let mut value = client
             .unzip(mount.grant_id, &path, target.as_deref())
             .await
             .map_err(|error| error.into_app())?;
+        if let Some(target) = value.get("target").and_then(Value::as_str) {
+            value["target"] = json!(strip_base(&remote.base, target));
+        }
         return Ok(Json(value));
     }
     let archive = resolve_grant(&state, grant, &request.path, false).await?;
@@ -2160,17 +2219,12 @@ async fn peer_upload(
         format!("{}/{}", upload.dir_path, upload.filename)
     };
     let absolute = std::path::Path::new(&root.real_path).join(&relative);
-    let allowed = if root.is_remote() {
-        auth.grants.iter().any(|grant| {
-            grant.root_id == upload.root_id && grant.mode == "rw"
-        })
-    } else {
-        auth.grants.iter().any(|grant| {
+    let allowed = !root.read_only
+        && auth.grants.iter().any(|grant| {
             grant.root_id == upload.root_id
                 && grant.mode == "rw"
                 && crate::platform::path_within(&absolute, std::path::Path::new(&grant.real_path))
-        })
-    };
+        });
     if !allowed {
         return Err(AppError::NotFound);
     }
@@ -2579,7 +2633,17 @@ async fn transfer(
             )
             .await?
         };
-        return Ok(value.into_response());
+        let Json(mut value) = value;
+        for key in ["done", "failed"] {
+            if let Some(items) = value.get_mut(key).and_then(Value::as_array_mut) {
+                for item in items {
+                    if let Some(path) = item.get("path").and_then(Value::as_str) {
+                        item["path"] = json!(strip_base(&remote.base, path));
+                    }
+                }
+            }
+        }
+        return Ok(Json(value).into_response());
     }
     let dest = resolve_grant(state, grant, &request.dest, true).await?;
     if !dest.absolute.is_dir() {

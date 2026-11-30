@@ -151,6 +151,12 @@
     if (mount.chain_depth > 0) {
       parts.push(`${t($language, '链式')} ${mount.chain_depth}`);
     }
+    parts.push(
+      mount.allow_chain_share
+        ? t($language, '允许链式分享')
+        : t($language, '未允许链式分享'),
+    );
+    if (mount.chain_path.length > 0) parts.push(mount.chain_path.join(' ← '));
     if (mount.state === 'online') {
       const ping = remoteLatency.get(group.key);
       parts.push(ping && ping > 0 ? `${ping}ms` : t($language, '在线'));
@@ -578,6 +584,9 @@
                 <div class="row-actions">
                   {#if mount.chain_depth > 0}
                     <span class="badge chain-badge">{t($language, '链式')} {mount.chain_depth}</span>
+                  {/if}
+                  {#if mount.allow_chain_share}
+                    <span class="badge chain-allow">{t($language, '允许链式')}</span>
                   {/if}
                   <button
                     type="button"

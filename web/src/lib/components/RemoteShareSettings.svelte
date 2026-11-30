@@ -191,6 +191,22 @@
     }
   }
 
+  async function toggleGrantMode(grant: RemoteGrantInfo): Promise<void> {
+    busy = true;
+    error = '';
+    try {
+      const mode = grant.mode === 'rw' ? 'ro' : 'rw';
+      await api.remoteUpdateGrantMode(grant.id, mode, csrf);
+      grants = grants.map((item) =>
+        item.id === grant.id ? { ...item, mode } : item,
+      );
+    } catch (value) {
+      error = message(value);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function toggleGrantChain(grant: RemoteGrantInfo): Promise<void> {
     busy = true;
     error = '';
@@ -484,6 +500,11 @@
                 </button>
               {/if}
               <span class="path">{displayPath(grant)}</span>
+              {#if grant.chain_depth > 0}
+                <span class="chain-depth" title={grant.chain_path.join(' ← ')}
+                  >{t($language, '链式 {depth} 级', { depth: grant.chain_depth })}</span
+                >
+              {/if}
               <button
                 type="button"
                 class="chain-link"
@@ -496,6 +517,15 @@
                   : t($language, '允许链式')}
               </button>
             </div>
+            <button
+              type="button"
+              class="mode-toggle"
+              disabled={busy}
+              title={t($language, '切换只读/读写')}
+              onclick={() => void toggleGrantMode(grant)}
+            >
+              {grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
+            </button>
             <span class="count">{grant.token_count} {t($language, '个令牌')}</span>
             <button type="button" class="danger" disabled={busy} onclick={() => void revokeGrant(grant.id)}>
               {t($language, '撤销')}
@@ -827,7 +857,7 @@
   .section-head h3 { margin: 0; font-size: var(--fs-16); }
   .add-button { height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   .list { display: grid; gap: 8px; }
-  .grant-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 10px 12px; }
+  .grant-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: 10px; padding: 10px 12px; }
   .grant-row .meta { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
   .meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
   .inline-name { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 4px; min-width: 0; max-width: 100%; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer; }
@@ -840,6 +870,8 @@
   .grant-row .path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chain-link { border: none; background: transparent; color: var(--text-2); cursor: pointer; font-size: var(--fs-12); padding: 0; }
   .chain-link.on { color: var(--accent-text); }
+  .chain-depth { color: var(--text-2); font-size: var(--fs-11); }
+  .mode-toggle { border: 0; background: transparent; color: var(--success); cursor: pointer; font-size: var(--fs-12); padding: 0; }
   .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: var(--fs-12); }
   .token-card { padding: 10px 12px; display: grid; gap: 8px; }
   .token-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }

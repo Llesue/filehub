@@ -272,6 +272,7 @@
   let terminalOpen = $state(false);
   let terminalMinimized = $state(false);
   let rootsRefreshTimer: number | null = null;
+  let activeListRefreshTimer: number | null = null;
   let dirVersionTimer: ReturnType<typeof setInterval> | null = null;
   let lastDirVersion = '';
   let jobProgressRestored = $state(false);
@@ -806,6 +807,7 @@
       if (event.type === 'roots.changed') {
         const rootId = Number(event.data.root_id ?? 0);
         const online = event.data.online;
+        if (rootId && rootId === activeRootId) scheduleActiveListRefresh();
         if (rootId && typeof online === 'boolean') {
           const root = roots.find((item) => item.id === rootId);
           const previous = rootOnlineSeen[rootId];
@@ -950,6 +952,7 @@
       if (bootSlowTimer) clearTimeout(bootSlowTimer);
       if (filesSlowTimer) clearTimeout(filesSlowTimer);
       if (rootsRefreshTimer !== null) clearTimeout(rootsRefreshTimer);
+      if (activeListRefreshTimer !== null) clearTimeout(activeListRefreshTimer);
     };
   });
 
@@ -1557,6 +1560,15 @@
       rootStatusTimer = null;
       void refreshRootState();
     }, 150);
+  }
+
+  function scheduleActiveListRefresh(): void {
+    if (activeListRefreshTimer !== null) window.clearTimeout(activeListRefreshTimer);
+    activeListRefreshTimer = window.setTimeout(() => {
+      activeListRefreshTimer = null;
+      if (appView !== 'files' || activeRootId === null) return;
+      void loadList(activeRootId, currentPath);
+    }, 250);
   }
 
   function scheduleRootsRefresh(): void {
@@ -2550,7 +2562,7 @@
               controller.signal,
               searchFilterParams(),
             )
-          : await api.search(scope, query, 100, controller.signal);
+          : await api.search(scope, query, 100, controller.signal, searchFilterParams());
       if (
         token !== searchToken ||
         controller.signal.aborted ||
@@ -2595,7 +2607,7 @@
               controller.signal,
               searchFilterParams(),
             )
-          : await api.search(scope, query, 100, controller.signal);
+          : await api.search(scope, query, 100, controller.signal, searchFilterParams(), cursor);
       if (token !== searchToken || searchQuery.trim() !== query) return;
       const seen = new SvelteSet(searchResults.map(searchEntryKey));
       const appended = mapSearchEntries(result.entries).filter((entry) => {
@@ -2823,6 +2835,14 @@
 
   function rootLabel(alias: string): string {
     return rootAlias($language, alias);
+  }
+
+  function rootIsRemote(rootId: number): boolean {
+    return roots.find((root) => root.id === rootId)?.kind === 'remote';
+  }
+
+  function remoteShareReadOnly(rootId: number): boolean {
+    return rootIsRemote(rootId) && remoteMounts[rootId]?.mode !== 'rw';
   }
 
   function symlinkBlocked(entry: Entry): boolean {
@@ -6561,6 +6581,8 @@
       paths={[searchShareTarget.path]}
       name={searchShareTarget.name}
       isDir={searchShareTarget.is_dir}
+      remote={rootIsRemote(searchShareTarget.rootId)}
+      forcedReadOnly={remoteShareReadOnly(searchShareTarget.rootId)}
       {csrf}
       onClose={() => (searchShareTarget = null)}
     />
@@ -6572,6 +6594,8 @@
       paths={[shareCurrent.path]}
       name={shareCurrent.name}
       isDir={true}
+      remote={rootIsRemote(shareCurrent.root)}
+      forcedReadOnly={remoteShareReadOnly(shareCurrent.root)}
       {csrf}
       onClose={() => (shareCurrent = null)}
     />
@@ -6585,6 +6609,8 @@
         ? (shareTargets[0]?.name ?? '')
         : t($language, '分享 {count} 个文件', { count: shareTargets.length })}
       isDir={shareTargets.length === 1 ? (shareTargets[0]?.is_dir ?? false) : false}
+      remote={activeRoot?.kind === 'remote'}
+      forcedReadOnly={activeRoot?.kind === 'remote' && (currentReadOnly || activeRemoteMount?.mode !== 'rw')}
       {csrf}
       onClose={() => (shareTargets = null)}
     />
@@ -6596,6 +6622,8 @@
       paths={searchShare.paths}
       name={searchShare.name}
       isDir={searchShare.isDir}
+      remote={rootIsRemote(searchShare.rootId)}
+      forcedReadOnly={remoteShareReadOnly(searchShare.rootId)}
       {csrf}
       onClose={() => (searchShare = null)}
     />

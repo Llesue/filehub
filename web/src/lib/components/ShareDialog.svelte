@@ -12,6 +12,8 @@
     paths,
     name,
     isDir,
+    remote = false,
+    forcedReadOnly = false,
     csrf,
     onClose,
   }: {
@@ -19,6 +21,8 @@
     paths: string[];
     name: string;
     isDir: boolean;
+    remote?: boolean;
+    forcedReadOnly?: boolean;
     csrf: string;
     onClose: () => void;
   } = $props();
@@ -26,7 +30,9 @@
   let password = $state('');
   let expiresDays = $state('0');
   let readOnlyOverride = $state<boolean | null>(null);
-  const readOnly = $derived(readOnlyOverride ?? (isDir || paths.length > 1));
+  const readOnly = $derived(
+    forcedReadOnly ? true : (readOnlyOverride ?? (isDir || paths.length > 1)),
+  );
   let error = $state('');
   let busy = $state(false);
   let created = $state<{ url: string; token: string; expiresAt: number | null } | null>(null);
@@ -51,7 +57,23 @@
       );
       created = { url: result.url, token: result.token, expiresAt: expires_at };
     } catch (err) {
-      error = err instanceof ApiError ? err.message : t($language, '创建分享失败');
+      if (err instanceof ApiError) {
+        switch (err.code) {
+          case 'CHAIN_SHARING_DISABLED':
+            error = t($language, '上游未允许链式分享，无法创建分享');
+            break;
+          case 'REMOTE_OFFLINE':
+            error = t($language, '上游离线，暂时无法创建分享');
+            break;
+          case 'REMOTE_ROOT_UNSUPPORTED':
+            error = t($language, '上游不支持这个操作');
+            break;
+          default:
+            error = err.message;
+        }
+      } else {
+        error = t($language, '创建分享失败');
+      }
     } finally {
       busy = false;
     }
@@ -119,10 +141,16 @@
             <input
               type="checkbox"
               checked={readOnly}
+              disabled={forcedReadOnly}
               onchange={(event) => (readOnlyOverride = event.currentTarget.checked)}
             />
             {t($language, '只读分享')}
           </label>
+        {/if}
+        {#if remote}
+          <p class="hint">
+            {t($language, '此目录来自远程挂载，访问会经由本机代理；上游撤销后自动失效。')}
+          </p>
         {/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         <div class="actions">
@@ -266,6 +294,12 @@
     background: var(--surface-2);
     color: var(--text);
     font-family: var(--font-mono);
+    font-size: var(--fs-12);
+  }
+
+  .hint {
+    margin: 0;
+    color: var(--text-2);
     font-size: var(--fs-12);
   }
 

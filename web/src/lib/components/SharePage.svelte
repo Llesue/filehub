@@ -67,15 +67,36 @@
     void load();
   });
 
+  let remotePoll: ReturnType<typeof setInterval> | null = null;
+  $effect(() => {
+    if (remotePoll) {
+      clearInterval(remotePoll);
+      remotePoll = null;
+    }
+    if (!data?.remote) return;
+    remotePoll = setInterval(() => {
+      if (document.visibilityState === 'visible' && !uploadBusy) {
+        void load(undefined, true);
+      }
+    }, 10_000);
+    return () => {
+      if (remotePoll) {
+        clearInterval(remotePoll);
+        remotePoll = null;
+      }
+    };
+  });
+
   onDestroy(() => {
     closeShareEvents();
+    if (remotePoll) clearInterval(remotePoll);
     for (const timer of Object.values(clickTimers)) clearTimeout(timer);
     if (activityTimer) clearTimeout(activityTimer);
   });
 
-  async function load(cursor?: string): Promise<void> {
+  async function load(cursor?: string, silent = false): Promise<void> {
     if (cursor) loadingMore = true;
-    else loading = true;
+    else if (!silent) loading = true;
     error = '';
     try {
       const result = await api.publicShare(token, path, ticket, cursor);
@@ -86,7 +107,7 @@
         };
       } else {
         data = result;
-        selected = [];
+        if (!silent) selected = [];
         void refreshZipInfo();
       }
       needsPassword = false;
@@ -249,6 +270,10 @@
   }
 
   function connectShareEvents(): void {
+    if (data?.remote) {
+      closeShareEvents();
+      return;
+    }
     if (typeof EventSource === 'undefined') return;
     const nextTicket = ticket;
     if (shareEventSource && shareEventsTicket === nextTicket) return;
@@ -642,6 +667,11 @@
             {/each}
           </nav>
           <div class="toolbar-actions">
+            {#if data.remote}
+              <button type="button" class="ghost" onclick={() => void load(undefined, true)}
+                >{t($language, '刷新')}</button
+              >
+            {/if}
             <div class="segmented" role="group" aria-label={t($language, '视图')}>
               <button
                 type="button"
@@ -690,7 +720,9 @@
               <button type="button" class="ghost" onclick={() => submitZip([])}
                 >{t($language, '打包下载全部')}</button
               >
-              <span>{t($language, '约 {size}', { size: formatSize(zipInfo.bytes) })}</span>
+              {#if zipInfo.files > 0 || zipInfo.bytes > 0}
+                <span>{t($language, '约 {size}', { size: formatSize(zipInfo.bytes) })}</span>
+              {/if}
             {:else if zipInfo.message}
               <span class="muted">{t($language, '目录过大，未提供打包下载')}</span>
             {/if}

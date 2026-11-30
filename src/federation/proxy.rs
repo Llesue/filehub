@@ -129,11 +129,17 @@ async fn sync_mode(
         .federation_apply_upstream_mode(mount.id, mount.user_id, mode)
         .await
     {
-        crate::federation::mounts::notify_grant_downgrades(
+        crate::federation::mounts::notify_mode_downgrades(
             state,
             mount.user_id,
-            &change.downgraded_grants,
+            &change,
         );
+        if change.mode_changed
+            || !change.downgraded_grants.is_empty()
+            || !change.downgraded_shares.is_empty()
+        {
+            invalidate_root(state, mount.root_id);
+        }
     }
 }
 
@@ -202,17 +208,25 @@ fn render_list(
 ) -> Json<Value> {
     let mut entries = value.get("entries").cloned().unwrap_or(json!([]));
     if let Some(array) = entries.as_array_mut() {
-        array.retain(|entry| entry.get("is_symlink").and_then(Value::as_bool) != Some(true));
+        array.retain(|entry| {
+            entry.get("is_symlink").and_then(Value::as_bool) != Some(true)
+                || entry.get("symlink_state").and_then(Value::as_str) == Some("ok")
+        });
         for entry in array {
             if let Some(object) = entry.as_object_mut() {
                 object.entry("is_symlink").or_insert(json!(false));
                 object.entry("created_at").or_insert(json!(0));
-                object.entry("symlink_state").or_insert(Value::Null);
-                object.entry("symlink_target").or_insert(Value::Null);
+                if object.get("is_symlink").and_then(Value::as_bool) != Some(true) {
+                    object.entry("symlink_state").or_insert(Value::Null);
+                    object.entry("symlink_target").or_insert(Value::Null);
+                }
             }
         }
     }
-    let total = entries.as_array().map(Vec::len).unwrap_or(0);
+    let total = value
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| entries.as_array().map(|items| items.len() as u64).unwrap_or(0));
     let read_only = mount.mode != "rw"
         || root.read_only
         || value
@@ -267,6 +281,8 @@ pub async fn stat(
         .map_err(|error| error.into_app())?;
     if mount.mode != "rw" || root.read_only {
         value["read_only"] = json!(true);
+        value["writable"] = json!(false);
+        value["can_delete"] = json!(false);
     }
     Ok(Json(value))
 }
@@ -934,6 +950,7 @@ pub async fn search(
     query: &str,
     limit: usize,
     base: &str,
+    cursor: Option<&str>,
 ) -> Result<Json<Value>, AppError> {
     let (client, mount) = client_for_root(state, user_id, root.id).await?;
     let value = client
@@ -942,6 +959,7 @@ pub async fn search(
             query,
             limit,
             state.settings().settings.federation.search_timeout_seconds,
+            cursor,
         )
         .await
         .map_err(|error| error.into_app())?;
@@ -981,7 +999,7 @@ pub async fn search(
     Ok(Json(json!({
         "entries": entries,
         "indexed": value.get("indexed").cloned().unwrap_or(json!(true)),
-        "next_cursor": Value::Null,
+        "next_cursor": value.get("next_cursor").cloned().unwrap_or(Value::Null),
     })))
 }
 

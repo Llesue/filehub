@@ -240,6 +240,9 @@ export interface ShareInfo {
   id: number;
   kind?: 'single' | 'collection';
   item_count?: number;
+  name?: string;
+  remote?: boolean;
+  upstream_writable?: boolean;
   real_path: string;
   is_dir: boolean;
   has_password: boolean;
@@ -368,6 +371,7 @@ export interface ShareEntry {
 
 export interface ShareMeta {
   collection?: boolean;
+  remote?: boolean;
   name: string;
   path: string;
   is_dir: boolean;
@@ -607,6 +611,18 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ root, path, label, mode, allow_chain_share: allowChainShare }),
       },
+      csrf,
+    );
+  },
+
+  remoteUpdateGrantMode(
+    id: number,
+    mode: 'ro' | 'rw',
+    csrf: string,
+  ): Promise<{ id: number; mode: string }> {
+    return request(
+      `/remote/grants/${id}`,
+      { method: 'PUT', body: JSON.stringify({ mode }) },
       csrf,
     );
   },
@@ -1830,12 +1846,14 @@ export const api = {
       modifiedBefore?: number;
       isDir?: boolean;
     } = {},
-  ): Promise<{ entries: SearchEntry[] }> {
+    cursor?: string,
+  ): Promise<{ entries: SearchEntry[]; next_cursor?: string | null }> {
     const parameters = new URLSearchParams({
       root: String(root),
       q: query,
       limit: String(limit),
     });
+    if (cursor) parameters.set('cursor', cursor);
     if (filters.kind) parameters.set('kind', filters.kind);
     if (filters.minSize !== undefined) parameters.set('min_size', String(filters.minSize));
     if (filters.maxSize !== undefined) parameters.set('max_size', String(filters.maxSize));

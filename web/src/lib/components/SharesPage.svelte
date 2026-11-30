@@ -36,9 +36,10 @@
   }
 
   function shareLabel(share: ShareInfo): string {
-    return share.kind === 'collection'
-      ? t($language, '{count} 个文件', { count: share.item_count ?? 0 })
-      : fileName(share.real_path);
+    if (share.kind === 'collection') {
+      return t($language, '{count} 个文件', { count: share.item_count ?? 0 });
+    }
+    return share.name || fileName(share.real_path);
   }
 
   async function load(cursor?: string): Promise<void> {
@@ -220,8 +221,9 @@
       {#each shares as share (share.id)}
         <article class="share-card ui-card" class:revoked={isStopped(share)}>
           <div class="share-head">
-            <FileTypeIcon name={fileName(share.real_path)} isDir={share.is_dir} size={24} />
+            <FileTypeIcon name={shareLabel(share)} isDir={share.is_dir} size={24} />
             <strong>{shareLabel(share)}</strong>
+            {#if share.remote}<span class="remote-badge">{t($language, '远程')}</span>{/if}
             <div class="share-actions">
               {#if !isStopped(share)}
                 {#if passwordEditId === share.id}
@@ -258,7 +260,9 @@
                     onchange={(event) =>
                       void update(share, { read_only: event.currentTarget.value === 'read' })}
                   >
-                    <option value="write">{t($language, '读写')}</option>
+                    <option value="write" disabled={share.remote && share.upstream_writable === false}
+                      >{t($language, '读写')}</option
+                    >
                     <option value="read">{t($language, '只读')}</option>
                   </select>
                 {/if}
@@ -351,7 +355,7 @@
     open
     title={t($language, '删除分享记录')}
     message={t($language, '永久删除「{name}」的分享记录？', {
-      name: fileName(deleteTarget.real_path),
+      name: shareLabel(deleteTarget),
     })}
     confirmLabel={t($language, '删除')}
     danger
@@ -418,6 +422,7 @@
     align-items: center;
     gap: 8px;
   }
+  .remote-badge { padding: 2px 7px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: var(--fs-11); }
   .share-head strong {
     overflow: hidden;
     min-width: 0;

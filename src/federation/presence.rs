@@ -476,11 +476,20 @@ async fn run_once(
                                         )
                                         .await
                                 {
-                                    crate::federation::mounts::notify_grant_downgrades(
+                                    crate::federation::mounts::notify_mode_downgrades(
                                         state,
                                         mount.user_id,
-                                        &change.downgraded_grants,
+                                        &change,
                                     );
+                                    if change.mode_changed
+                                        || !change.downgraded_grants.is_empty()
+                                        || !change.downgraded_shares.is_empty()
+                                    {
+                                        crate::federation::proxy::invalidate_root(
+                                            state,
+                                            mount.root_id,
+                                        );
+                                    }
                                 }
                                 if let Some(allow) =
                                     value.get("allow_chain_share").and_then(Value::as_bool)
@@ -500,6 +509,32 @@ async fn run_once(
                                     serde_json::json!({
                                         "user_id": mount.user_id,
                                         "root_id": mount.root_id,
+                                    }),
+                                );
+                            }
+                            "upstream.state" => {
+                                let online = value
+                                    .get("online")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                let code = value.get("code").and_then(Value::as_str);
+                                let message = value.get("message").and_then(Value::as_str);
+                                let _ = state
+                                    .db
+                                    .federation_update_mount_state(
+                                        mount.id,
+                                        online,
+                                        if online { None } else { message },
+                                        if online { None } else { code },
+                                    )
+                                    .await;
+                                state.events.publish(
+                                    "roots.changed",
+                                    Some(mount.user_id),
+                                    serde_json::json!({
+                                        "user_id": mount.user_id,
+                                        "root_id": mount.root_id,
+                                        "online": online,
                                     }),
                                 );
                             }

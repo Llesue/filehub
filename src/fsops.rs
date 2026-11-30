@@ -777,6 +777,19 @@ fn entry_access(_path: &Path, _is_dir: bool) -> (bool, bool) {
 }
 
 #[cfg(unix)]
+pub(crate) fn hardlink_count(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.nlink())
+        .unwrap_or(1)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn hardlink_count(_path: &Path) -> u64 {
+    1
+}
+
+#[cfg(unix)]
 fn mount_read_only(path: &Path) -> bool {
     use rustix::fs::{StatVfsMountFlags, statvfs};
     statvfs(path)

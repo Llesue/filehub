@@ -289,18 +289,23 @@ impl PeerClient {
         query: &str,
         limit: usize,
         timeout_secs: u64,
+        cursor: Option<&str>,
     ) -> Result<Value, PeerError> {
+        let mut parameters = vec![
+            ("grant".to_owned(), grant.to_string()),
+            ("q".to_owned(), query.to_owned()),
+            ("limit".to_owned(), limit.to_string()),
+        ];
+        if let Some(cursor) = cursor.filter(|value| !value.is_empty()) {
+            parameters.push(("cursor".to_owned(), cursor.to_owned()));
+        }
         self.json(
             self.auth(
                 self.http
                     .get(self.endpoint("/search"))
                     .timeout(Duration::from_secs(timeout_secs.max(1))),
             )
-            .query(&[
-                ("grant", grant.to_string()),
-                ("q", query.to_owned()),
-                ("limit", limit.to_string()),
-            ]),
+            .query(&parameters),
         )
         .await
     }

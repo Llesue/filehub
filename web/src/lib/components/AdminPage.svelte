@@ -900,6 +900,7 @@
     'federation.max_mounts_per_user',
     'federation.max_grants_per_user',
     'federation.stream_concurrency',
+    'federation.max_chain_depth',
   ];
   const DOWNLOAD_KEYS = [
     'downloads.zip_max_bytes',
@@ -1585,6 +1586,20 @@
               checked={Boolean(setting('federation.allow_loopback'))}
               onchange={(event) =>
                 queueSetting('federation.allow_loopback', event.currentTarget.checked)}
+            /></label
+          >
+          <label class="setting-row"
+            ><span
+              >{t($language, '最大链式深度（0 不限，1-32）')}{@render saveState(
+                'federation.max_chain_depth',
+              )}</span
+            ><input
+              type="number"
+              min="0"
+              max="32"
+              value={Number(setting('federation.max_chain_depth') ?? 0)}
+              onchange={(event) =>
+                queueSetting('federation.max_chain_depth', Number(event.currentTarget.value))}
             /></label
           >
         </div>

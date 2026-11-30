@@ -180,6 +180,7 @@ fn map_indexed_entry(
     readable: bool,
     writable: bool,
     can_delete: bool,
+    hardlink_count: u64,
 ) -> fsops::Entry {
     // Recompute preview support from the current settings so a stale indexed
     // flag cannot keep requesting thumbnails that are now disabled.
@@ -199,7 +200,7 @@ fn map_indexed_entry(
         readable,
         writable,
         can_delete,
-        hardlink_count: 1,
+        hardlink_count,
     }
 }
 
@@ -220,18 +221,31 @@ async fn map_indexed_entries(
         probes
             .into_iter()
             .map(|(name, is_dir)| {
-                let (readable, writable) = fsops::entry_access(&base.join(name), is_dir);
-                (readable, writable, can_delete)
+                let path = base.join(name);
+                let (readable, writable) = fsops::entry_access(&path, is_dir);
+                let hardlink_count = if is_dir {
+                    1
+                } else {
+                    fsops::hardlink_count(&path)
+                };
+                (readable, writable, can_delete, hardlink_count)
             })
-            .collect::<Vec<(bool, bool, bool)>>()
+            .collect::<Vec<(bool, bool, bool, u64)>>()
     })
     .await
-    .unwrap_or_else(|_| vec![(true, false, false); count]);
+    .unwrap_or_else(|_| vec![(true, false, false, 1); count]);
     entries
         .into_iter()
         .zip(permissions)
-        .map(|(entry, (readable, writable, can_delete))| {
-            map_indexed_entry(entry, video_enabled, readable, writable, can_delete)
+        .map(|(entry, (readable, writable, can_delete, hardlink_count))| {
+            map_indexed_entry(
+                entry,
+                video_enabled,
+                readable,
+                writable,
+                can_delete,
+                hardlink_count,
+            )
         })
         .collect()
 }
@@ -2801,10 +2815,21 @@ pub async fn dir_size(
     if root.is_remote() {
         let (client, mount) =
             crate::federation::mounts::client_for_root(&state, current.user.id, root.id).await?;
-        let value = client
-            .dir_size(mount.grant_id, &query.path)
-            .await
-            .map_err(|error| error.into_app())?;
+        let value = match client.dir_size(mount.grant_id, &query.path).await {
+            Ok(value) => value,
+            Err(error) if error.code == "REMOTE_ROOT_UNSUPPORTED" => {
+                return Ok(Json(json!({
+                    "status": "error",
+                    "size": null,
+                    "indexed": false,
+                    "partial": false,
+                    "stale": false,
+                    "refreshing": false,
+                    "error": "链式远程目录暂不支持统计大小",
+                })));
+            }
+            Err(error) => return Err(error.into_app()),
+        };
         let bytes = value.get("bytes").and_then(Value::as_u64).unwrap_or(0);
         let truncated = value
             .get("truncated")
@@ -3547,23 +3572,49 @@ async fn execute_remote_transfer(
     let (client, mount) =
         crate::federation::mounts::client_for_write(&state, user_id, payload.source_root).await?;
     let dest = payload.dest_path.clone().unwrap_or_default();
-    let body = json!({
-        "grant": mount.grant_id,
-        "paths": payload.paths,
-        "dest": dest,
-        "overwrite": false,
-    });
-    let value = client
-        .write(
-            "POST",
-            if payload.move_items { "/move" } else { "/copy" },
-            &body,
-        )
-        .await
-        .map_err(|error| error.into_app())?;
-    ctx.report(1, 1, 0, 0);
+    let total = payload.paths.len();
+    let mut done = Vec::new();
+    let mut failed = Vec::new();
+    for (index, path) in payload.paths.iter().enumerate() {
+        ctx.check_cancelled()?;
+        let body = json!({
+            "grant": mount.grant_id,
+            "paths": [path],
+            "dest": &dest,
+            "overwrite": false,
+        });
+        let cancel = ctx.token();
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            result = client.write(
+                "POST",
+                if payload.move_items { "/move" } else { "/copy" },
+                &body,
+            ) => result,
+        };
+        match result {
+            Ok(value) => {
+                if let Some(items) = value.get("done").and_then(Value::as_array) {
+                    done.extend(items.iter().cloned());
+                }
+                if let Some(items) = value.get("failed").and_then(Value::as_array) {
+                    failed.extend(items.iter().cloned());
+                }
+            }
+            Err(error) => failed.push(json!({
+                "path": path,
+                "code": error.code,
+                "message": error.message,
+            })),
+        }
+        ctx.report(index + 1, total, 0, 0);
+    }
     crate::federation::proxy::invalidate_root(&state, payload.source_root);
-    Ok(JobOutcome::done(value, 1, 1))
+    Ok(JobOutcome::done(
+        json!({ "done": done, "failed": failed }),
+        total,
+        total,
+    ))
 }
 
 async fn execute_transfer_job(

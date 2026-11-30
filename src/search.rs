@@ -165,6 +165,7 @@ pub struct SearchQuery {
     q: String,
     root: i64,
     limit: Option<i64>,
+    cursor: Option<String>,
     min_size: Option<u64>,
     max_size: Option<u64>,
     modified_after: Option<i64>,
@@ -258,6 +259,7 @@ pub async fn search(
             query_text,
             query.limit.unwrap_or(100).clamp(1, 200) as usize,
             "",
+            query.cursor.as_deref(),
         )
         .await;
     }

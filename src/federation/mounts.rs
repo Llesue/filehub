@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -124,7 +124,13 @@ pub(crate) async fn refresh_mount_grant(
         .await
         .map_err(AppError::internal)?
     {
-        notify_grant_downgrades(state, mount.user_id, &change.downgraded_grants);
+        notify_mode_downgrades(state, mount.user_id, &change);
+        if change.mode_changed
+            || !change.downgraded_grants.is_empty()
+            || !change.downgraded_shares.is_empty()
+        {
+            crate::federation::proxy::invalidate_root(state, mount.root_id);
+        }
     }
     state
         .db
@@ -138,6 +144,54 @@ pub(crate) async fn refresh_mount_grant(
         .await
         .map_err(AppError::internal)?;
     Ok(())
+}
+
+/// Publish a read-only downgrade to local grant peers and public share viewers.
+pub(crate) fn notify_mode_downgrades(
+    state: &Arc<AppState>,
+    user_id: i64,
+    change: &crate::federation::db::MountModeChange,
+) {
+    notify_grant_downgrades(state, user_id, &change.downgraded_grants);
+    for share_id in &change.downgraded_shares {
+        state.events.publish(
+            "share.updated",
+            Some(user_id),
+            json!({ "id": share_id }),
+        );
+        state
+            .events
+            .publish_share("share.updated", *share_id, json!({ "id": share_id }));
+    }
+}
+
+/// Tell downstream peers whether the upstream behind this root is reachable.
+async fn notify_downstream_root_state(
+    state: &Arc<AppState>,
+    mount: &FederationMount,
+    online: bool,
+    code: Option<&str>,
+    message: Option<&str>,
+) {
+    let Ok(grants) = state.db.federation_list_grants(mount.user_id).await else {
+        return;
+    };
+    for grant in grants
+        .iter()
+        .filter(|grant| grant.root_id == mount.root_id && !grant.revoked)
+    {
+        crate::federation::presence::notify_grant(
+            state,
+            mount.user_id,
+            grant.id,
+            "upstream.state",
+            json!({
+                "online": online,
+                "code": code,
+                "message": message,
+            }),
+        );
+    }
 }
 
 /// Tell peers that mounted one of our grants that it became read-only.
@@ -570,6 +624,12 @@ async fn mount_inner(
             .unwrap_or(&json!([peer_instance_id.clone()])),
     )
     .unwrap_or_else(|_| "[]".to_owned());
+    let capabilities = grant
+        .get("capabilities")
+        .cloned()
+        .unwrap_or_else(|| info.get("capabilities").cloned().unwrap_or(json!([])));
+    let capabilities_json =
+        serde_json::to_string(&capabilities).unwrap_or_else(|_| "[]".to_owned());
     let key = crypto::mount_key(&state.db)
         .await
         .map_err(AppError::internal)?;
@@ -605,6 +665,10 @@ async fn mount_inner(
         let _ = state
             .db
             .federation_update_mount_token(existing.id, user.id, &ciphertext)
+            .await;
+        let _ = state
+            .db
+            .federation_update_mount_capabilities(existing.id, user.id, &capabilities_json)
             .await;
         let _ = state
             .db
@@ -682,8 +746,7 @@ async fn mount_inner(
                 info.get("server_version")
                     .and_then(Value::as_str)
                     .unwrap_or(""),
-                &serde_json::to_string(info.get("capabilities").unwrap_or(&json!([])))
-                    .unwrap_or_else(|_| "[]".to_owned()),
+                &capabilities_json,
                 &ciphertext,
                 &owner_name,
                 avatar_version,
@@ -1160,6 +1223,9 @@ async fn refresh_mount_health(
             .await
             .map_err(AppError::internal)?;
         let recovered = mount.last_error_code.is_some();
+        if recovered {
+            notify_downstream_root_state(state, mount, true, None, None).await;
+        }
         if active_changed || owner_changed || recovered {
             state.events.publish(
                 "roots.changed",
@@ -1212,6 +1278,14 @@ async fn refresh_mount_health(
             latency_ms: first.map(|check| check.latency_ms).unwrap_or_default(),
         });
     }
+    notify_downstream_root_state(
+        state,
+        mount,
+        false,
+        code.as_deref(),
+        message.as_deref(),
+    )
+    .await;
     state
         .db
         .federation_update_mount_state(mount.id, false, message.as_deref(), code.as_deref())
@@ -1304,10 +1378,29 @@ pub(crate) fn refresh_capabilities_now(state: &Arc<AppState>, mount: &Federation
         let Ok(info) = client.info().await else {
             return;
         };
-        let capabilities = info
-            .get("capabilities")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
+        let capabilities = client
+            .grants()
+            .await
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("grants")
+                    .and_then(Value::as_array)
+                    .and_then(|grants| {
+                        grants
+                            .iter()
+                            .find(|grant| {
+                                grant.get("id").and_then(Value::as_i64)
+                                    == Some(mount.grant_id)
+                            })
+                    })
+                    .and_then(|grant| grant.get("capabilities").cloned())
+            })
+            .unwrap_or_else(|| {
+                info.get("capabilities")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]))
+            });
         let encoded = serde_json::to_string(&capabilities).unwrap_or_else(|_| "[]".to_owned());
         let _ = state
             .db
@@ -1385,18 +1478,22 @@ pub async fn list(
         .await
         .map_err(AppError::internal)?;
     if query.refresh.unwrap_or(false) {
-        let online: Vec<FederationMount> = mounts
-            .iter()
-            .filter(|mount| mount.last_error_code.is_none())
-            .cloned()
-            .collect();
-        let results = futures_util::future::join_all(
-            online.iter().map(|mount| refresh_mount_grant(&state, mount)),
-        )
+        let targets: Vec<FederationMount> = mounts.to_vec();
+        let results = futures_util::future::join_all(targets.iter().map(|mount| async {
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                refresh_mount_grant(&state, mount),
+            )
+            .await
+        }))
         .await;
-        for (mount, result) in online.iter().zip(results) {
-            if let Err(error) = result {
-                tracing::debug!(mount = mount.id, %error, "failed to refresh grant metadata");
+        for (mount, result) in targets.iter().zip(results) {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(mount = mount.id, %error, "failed to refresh grant metadata")
+                }
+                Err(_) => tracing::debug!(mount = mount.id, "refreshing grant metadata timed out"),
             }
         }
         mounts = state
@@ -1516,6 +1613,20 @@ pub(crate) async fn remove_mount(
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
+    if let Ok(grants) = state.db.federation_list_grants(user_id).await {
+        for grant in grants
+            .iter()
+            .filter(|grant| grant.root_id == mount.root_id && !grant.revoked)
+        {
+            crate::federation::presence::notify_grant(
+                state,
+                user_id,
+                grant.id,
+                "grant.revoked",
+                json!({ "grant": grant.id }),
+            );
+        }
+    }
     crate::federation::presence::stop(state, mount.id);
     let revoked_shares = state
         .db
@@ -1576,6 +1687,7 @@ pub(crate) async fn remove_mount(
             Some(user_id),
             json!({
                 "user_id": user_id,
+                "root_id": mount.root_id,
                 "mount_id": mount.id,
                 "alias": mount.grant_label,
                 "reason": reason,
@@ -1825,16 +1937,65 @@ pub async fn test(
             )
             .await;
     }
+    let mut ok = outcome.online;
+    let mut latency_ms = if outcome.online { outcome.latency_ms } else { 0 };
+    let mut code = outcome.code.clone();
+    let mut message = outcome.message.clone();
     if outcome.online {
         let _ = refresh_mount_grant(&state, &mount).await;
         crate::federation::presence::ensure(&state, id);
+        let refreshed = state
+            .db
+            .federation_mount(id, current.user.id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| mount.clone());
+        if refreshed.chain_depth > 0 {
+            let started = Instant::now();
+            let probe = match client_for_mount(&state, &refreshed).await {
+                Ok(client) => Some(client.stat(refreshed.grant_id, "").await),
+                Err(_) => None,
+            };
+            match probe {
+                Some(Ok(_)) => latency_ms = started.elapsed().as_millis() as i64,
+                Some(Err(error)) => {
+                    ok = false;
+                    code = Some(error.code.clone());
+                    message = Some(error.message.clone());
+                    let _ = state
+                        .db
+                        .federation_update_mount_state(
+                            id,
+                            false,
+                            Some(&error.message),
+                            Some(&error.code),
+                        )
+                        .await;
+                    state.events.publish(
+                        "roots.changed",
+                        Some(current.user.id),
+                        json!({
+                            "user_id": current.user.id,
+                            "root_id": refreshed.root_id,
+                            "online": false,
+                        }),
+                    );
+                }
+                None => {
+                    ok = false;
+                    code = Some("OFFLINE".to_owned());
+                    message = Some("peer client unavailable".to_owned());
+                }
+            }
+        }
     }
     Ok(Json(json!({
-        "ok": outcome.online,
+        "ok": ok,
         "removed": outcome.removed,
-        "latency_ms": if outcome.online { outcome.latency_ms } else { 0 },
-        "code": outcome.code,
-        "message": outcome.message,
+        "latency_ms": latency_ms,
+        "code": code,
+        "message": message,
         "active_url": outcome.active_url,
         "server_version": server_version,
     })))
@@ -2036,17 +2197,18 @@ pub async fn update_mode(
         return Err(AppError::NotFound);
     }
     if request.mode == "ro" {
-        let downgraded = state
+        let change = state
             .db
             .federation_downgrade_root(current.user.id, mount.root_id)
             .await
             .map_err(AppError::internal)?;
-        notify_grant_downgrades(&state, current.user.id, &downgraded);
+        notify_mode_downgrades(&state, current.user.id, &change);
+        crate::federation::proxy::invalidate_root(&state, mount.root_id);
     }
     state.events.publish(
         "roots.changed",
         Some(current.user.id),
-        json!({ "user_id": current.user.id }),
+        json!({ "user_id": current.user.id, "root_id": mount.root_id }),
     );
     Ok(Json(json!({ "id": id, "mode": request.mode })))
 }

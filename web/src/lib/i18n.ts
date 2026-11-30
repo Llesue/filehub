@@ -334,6 +334,8 @@ const en: Record<string, string> = {
   显示名: 'Display name',
   只读: 'Read-only',
   '允许链式分享': 'Allow chained sharing',
+  '链式 {depth} 级': 'Chained depth {depth}',
+  '切换只读/读写': 'Toggle read-only / read-write',
   '允许对方把这个目录挂载后再分享给其他 FileHub。默认关闭。':
     'Let the other side mount this directory and share it again. Off by default.',
   '链式已开': 'Chaining on',
@@ -495,6 +497,10 @@ const en: Record<string, string> = {
   '30 天': '30 days',
   '90 天': '90 days',
   只读分享: 'Read-only share',
+  '上游不支持这个操作': 'The upstream peer does not support this action',
+  '此目录来自远程挂载，访问会经由本机代理；上游撤销后自动失效。':
+    'This folder comes from a remote mount. Access goes through this server and stops when the upstream grant is revoked.',
+  '上游离线，暂时无法创建分享': 'The upstream peer is offline, so the share cannot be created right now',
   分享当前目录: 'Share current folder',
   远程目录一次只能分享一项: 'Remote directories can only be shared one item at a time',
   '上游未允许链式分享，无法创建分享':
@@ -505,6 +511,7 @@ const en: Record<string, string> = {
 
   // Share page
   根目录: 'Root',
+  刷新: 'Refresh',
   上传失败: 'Upload failed',
 
   // Shares page

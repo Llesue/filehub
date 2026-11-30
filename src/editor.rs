@@ -667,14 +667,26 @@ pub async fn read(
             return Err(AppError::UnsupportedMedia("file is not text".to_owned()));
         }
         let line_ending = detect_line_ending(&decoded.text);
+        let upstream_writable = stat
+            .get("writable")
+            .and_then(Value::as_bool)
+            .unwrap_or(mount.mode == "rw");
+        let writable = mount.mode == "rw" && upstream_writable;
+        let read_only_reason = if writable {
+            Value::Null
+        } else if mount.mode != "rw" {
+            json!("directory")
+        } else {
+            json!("file")
+        };
         return Ok(Json(json!({
             "content": decoded.text,
             "etag": etag,
             "size": size,
             "modified": stat.get("modified").cloned().unwrap_or(Value::Null),
             "line_ending": line_ending,
-            "writable": mount.mode == "rw",
-            "read_only_reason": if mount.mode == "rw" { Value::Null } else { json!("directory") },
+            "writable": writable,
+            "read_only_reason": read_only_reason,
             "encoding": decoded.encoding_label(),
             "bom": decoded.bom,
             "lossy": decoded.lossy,
@@ -788,6 +800,9 @@ pub async fn save(
             .stat(mount.grant_id, &query.path)
             .await
             .map_err(|error| error.into_app())?;
+        if stat.get("writable").and_then(Value::as_bool) == Some(false) {
+            return Err(AppError::PermissionDenied);
+        }
         let expected = if request.force {
             None
         } else {

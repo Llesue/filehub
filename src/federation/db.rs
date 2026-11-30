@@ -653,6 +653,7 @@ pub struct FederationMount {
 pub struct MountModeChange {
     pub mode_changed: bool,
     pub downgraded_grants: Vec<i64>,
+    pub downgraded_shares: Vec<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1454,11 +1455,19 @@ fn downgrade_root_downstream(
     transaction: &rusqlite::Transaction<'_>,
     user_id: i64,
     root_id: i64,
-) -> rusqlite::Result<Vec<i64>> {
-    let ids = {
+) -> rusqlite::Result<(Vec<i64>, Vec<i64>)> {
+    let grant_ids = {
         let mut statement = transaction.prepare(
             "SELECT id FROM federation_grants \
              WHERE user_id = ?1 AND root_id = ?2 AND revoked = 0 AND mode = 'rw'",
+        )?;
+        let rows = statement.query_map(params![user_id, root_id], |row| row.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    let share_ids = {
+        let mut statement = transaction.prepare(
+            "SELECT id FROM shares \
+             WHERE creator_id = ?1 AND root_id = ?2 AND revoked = 0 AND read_only = 0",
         )?;
         let rows = statement.query_map(params![user_id, root_id], |row| row.get::<_, i64>(0))?;
         rows.collect::<rusqlite::Result<Vec<i64>>>()?
@@ -1473,7 +1482,7 @@ fn downgrade_root_downstream(
          WHERE creator_id = ?1 AND root_id = ?2 AND revoked = 0 AND read_only = 0",
         params![user_id, root_id],
     )?;
-    Ok(ids)
+    Ok((grant_ids, share_ids))
 }
 
 #[cfg(test)]
@@ -1651,15 +1660,16 @@ impl Db {
                 "UPDATE user_roots SET read_only = ?1 WHERE id = ?2 AND user_id = ?3",
                 params![desired_read_only, root_id, user_id],
             )?;
-            let downgraded_grants = if effective == "ro" {
+            let (downgraded_grants, downgraded_shares) = if effective == "ro" {
                 downgrade_root_downstream(&transaction, user_id, root_id)?
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             transaction.commit()?;
             Ok(Some(MountModeChange {
                 mode_changed: effective != mode,
                 downgraded_grants,
+                downgraded_shares,
             }))
         })
         .await
@@ -1671,12 +1681,17 @@ impl Db {
         &self,
         user_id: i64,
         root_id: i64,
-    ) -> anyhow::Result<Vec<i64>> {
+    ) -> anyhow::Result<MountModeChange> {
         self.call(move |connection| {
             let transaction = connection.transaction()?;
-            let grants = downgrade_root_downstream(&transaction, user_id, root_id)?;
+            let (downgraded_grants, downgraded_shares) =
+                downgrade_root_downstream(&transaction, user_id, root_id)?;
             transaction.commit()?;
-            Ok(grants)
+            Ok(MountModeChange {
+                mode_changed: true,
+                downgraded_grants,
+                downgraded_shares,
+            })
         })
         .await
     }
