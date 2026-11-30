@@ -37,7 +37,7 @@ impl PeerError {
                 409 => AppError::Conflict(self.message),
                 412 => AppError::PreconditionFailed,
                 429 => AppError::TooManyRequests,
-                502..=504 => AppError::RemoteOffline,
+                500..=504 => AppError::RemoteOffline,
                 _ => AppError::internal(anyhow::anyhow!(self.message)),
             },
         }
