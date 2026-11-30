@@ -33,5 +33,5 @@ export function resolveMarkdownImage(
   if (resolved.length === 0) return null;
 
   const path = resolved.map((part) => encodeURIComponent(part)).join('/');
-  return `/api/v1/download?root=${rootId}&path=${path}&inline=1`;
+  return `/api/v1/download?root=${rootId}&path=${path}&inline=true`;
 }
