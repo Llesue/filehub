@@ -6963,6 +6963,7 @@
   .nav-shared {
     display: inline-flex;
     flex: 0 0 auto;
+    margin-right: -6px;
     color: var(--text-2);
   }
 
@@ -6974,7 +6975,7 @@
 
   .shared-mark {
     display: inline-flex;
-    margin-right: 4px;
+    margin-right: 2px;
     color: var(--text-2);
     vertical-align: middle;
   }
