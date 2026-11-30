@@ -420,7 +420,7 @@ const en: Record<string, string> = {
   // Transfer dialog
   目录加载失败: 'Failed to load folders',
   '共 {count} 项，点击选择目标目录。': '{count} items; click to choose the destination folder.',
-  上一级: 'Up',
+  上一级: 'Parent folder',
   '当前目录没有子目录，可直接选择这里。':
     'This folder has no subfolders; you can choose it directly.',
   '目标目录：': 'Destination:',

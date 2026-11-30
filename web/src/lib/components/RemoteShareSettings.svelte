@@ -119,8 +119,12 @@
       ]);
       grants = grantResult.grants.filter((grant) => !grant.revoked);
       tokens = tokenResult.tokens.filter((token) => !token.revoked);
-      roots = rootResult.roots;
-      if (grantRoot === null && roots[0]) grantRoot = roots[0].id;
+      roots = rootResult.roots.filter(
+        (root) => root.kind !== 'remote' || root.online !== false,
+      );
+      if (grantRoot === null || !roots.some((root) => root.id === grantRoot)) {
+        grantRoot = roots[0]?.id ?? null;
+      }
     } catch (value) {
       error = message(value);
     } finally {
