@@ -23,8 +23,10 @@ pub async fn list(
     limit: Option<usize>,
     sort: Option<&str>,
     order: Option<&str>,
+    force_fresh: bool,
 ) -> Result<Json<Value>, AppError> {
     let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let bypass_cache = force_fresh || mount.chain_depth > 0;
     let path_text = path.unwrap_or("");
     let sort_text = sort.unwrap_or("name");
     let order_text = order.unwrap_or("asc");
@@ -45,7 +47,7 @@ pub async fn list(
         .revalidate_seconds
         .max(1);
     let now = crate::db::unix_now();
-    let cached = if cursor.is_none() {
+    let cached = if !bypass_cache && cursor.is_none() {
         let cached = state.federation_cache.lock().get(&key).cloned();
         // An empty cached page is worse than no cache: it flashes an empty
         // folder until the background revalidation finishes.
@@ -107,7 +109,7 @@ pub async fn list(
         }
     };
     sync_mode(state, &mount, &value).await;
-    if cursor.is_none() {
+    if cursor.is_none() && !bypass_cache {
         store_cache(state, key, value.clone());
     }
     Ok(render_list(root, &mount, &value, path_text))

@@ -1,0 +1,2 @@
+ALTER TABLE shares ADD COLUMN root_id INTEGER REFERENCES user_roots(id);
+ALTER TABLE shares ADD COLUMN relative_path TEXT NOT NULL DEFAULT '';

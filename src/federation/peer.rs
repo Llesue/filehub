@@ -843,6 +843,7 @@ pub async fn list(
             query.limit,
             query.sort.as_deref(),
             query.order.as_deref(),
+            true,
         )
         .await;
     }

@@ -97,6 +97,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
         46,
         include_str!("../migrations/0046_chain_sharing.sql"),
     ),
+    (
+        47,
+        include_str!("../migrations/0047_remote_shares.sql"),
+    ),
+    (
+        48,
+        include_str!("../migrations/0048_share_remote_upload.sql"),
+    ),
 ];
 
 pub fn unix_now() -> i64 {
@@ -248,6 +256,7 @@ pub struct ShareUploadSession {
     pub created_at: i64,
     pub updated_at: i64,
     pub mtime: Option<i64>,
+    pub remote_upload_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1695,8 +1704,9 @@ impl Db {
             connection.execute(
                 "INSERT INTO share_upload_sessions \
                  (id, share_id, dir_path, filename, total_size, chunk_size, received, \
-                  chunk_bitmap, temp_path, expires_at, created_at, updated_at, mtime) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  chunk_bitmap, temp_path, expires_at, created_at, updated_at, mtime, \
+                  remote_upload_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     upload.id,
                     upload.share_id,
@@ -1710,7 +1720,8 @@ impl Db {
                     upload.expires_at,
                     upload.created_at,
                     upload.updated_at,
-                    upload.mtime
+                    upload.mtime,
+                    upload.remote_upload_id
                 ],
             )?;
             Ok(())
@@ -1728,7 +1739,8 @@ impl Db {
             connection
                 .query_row(
                     "SELECT id, share_id, dir_path, filename, total_size, chunk_size, received, \
-                     chunk_bitmap, temp_path, expires_at, created_at, updated_at, mtime \
+                     chunk_bitmap, temp_path, expires_at, created_at, updated_at, mtime, \
+                     remote_upload_id \
                      FROM share_upload_sessions WHERE id = ?1 AND share_id = ?2",
                     params![id, share_id],
                     |row| {
@@ -1746,6 +1758,7 @@ impl Db {
                             created_at: row.get(10)?,
                             updated_at: row.get(11)?,
                             mtime: row.get(12)?,
+                            remote_upload_id: row.get(13)?,
                         })
                     },
                 )
@@ -4365,6 +4378,37 @@ impl Db {
                 params![id, creator_id],
             )?;
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn share_remote_source(&self, id: i64) -> anyhow::Result<Option<(i64, String)>> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT root_id, relative_path FROM shares \
+                     WHERE id = ?1 AND root_id IS NOT NULL",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+        })
+        .await
+    }
+
+    pub async fn set_share_remote_source(
+        &self,
+        id: i64,
+        root_id: i64,
+        relative_path: &str,
+    ) -> anyhow::Result<()> {
+        let relative_path = relative_path.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE shares SET root_id = ?1, relative_path = ?2 WHERE id = ?3",
+                params![root_id, relative_path, id],
+            )?;
+            Ok(())
         })
         .await
     }

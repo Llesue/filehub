@@ -2050,6 +2050,103 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
     assert!(delete.status().is_success(), "A delete failed: {}", delete.status());
     assert!(!c._dir.path().join("users/admin/shared/nested.txt").exists());
 
+    let public_share = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/shares",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"root": root_b, "path": "", "read_only": true}),
+    )
+    .await;
+    assert_eq!(public_share.status(), StatusCode::OK, "B public share failed");
+    let public_token = json_body(public_share).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let meta = send(
+        &b.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{public_token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(meta.status(), StatusCode::OK, "public meta failed");
+    let meta = json_body(meta).await;
+    assert!(
+        meta["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "hello2.txt"),
+        "public share should list C's file: {meta:?}"
+    );
+    let public_download = send(
+        &b.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{public_token}/download?path=hello2.txt"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(public_download.status(), StatusCode::OK, "public download failed");
+    let bytes = to_bytes(public_download.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.as_ref(), b"hello");
+
+    let upload_share = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/shares",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"root": root_b, "path": "", "read_only": false}),
+    )
+    .await;
+    assert_eq!(upload_share.status(), StatusCode::OK, "B upload share failed");
+    let upload_token = json_body(upload_share).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created = send_json(
+        &b.router,
+        Method::POST,
+        &format!("/api/v1/public/shares/{upload_token}/uploads"),
+        None,
+        None,
+        json!({"path": "", "filename": "public.txt", "total_size": 5}),
+    )
+    .await;
+    let status = created.status();
+    let body = to_bytes(created.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "public upload create failed: {}", String::from_utf8_lossy(&body));
+    let created = serde_json::from_slice::<Value>(&body).unwrap();
+    let upload_id = created["upload_id"].as_str().unwrap();
+    let chunk = send_bytes(
+        &b.router,
+        Method::PUT,
+        &format!("/api/v1/public/shares/{upload_token}/uploads/{upload_id}/chunks/0"),
+        None,
+        None,
+        b"hello".to_vec(),
+    )
+    .await;
+    assert_eq!(chunk.status(), StatusCode::OK, "public upload chunk failed");
+    let completed = send_json(
+        &b.router,
+        Method::POST,
+        &format!("/api/v1/public/shares/{upload_token}/uploads/{upload_id}/complete"),
+        None,
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(completed.status(), StatusCode::OK, "public upload complete failed");
+    assert_eq!(
+        std::fs::read(c._dir.path().join("users/admin/shared/public.txt")).unwrap(),
+        b"hello"
+    );
+
     c.state.db.federation_revoke_grant(grant_id, 1).await.unwrap();
     let list = send(
         &a.router,

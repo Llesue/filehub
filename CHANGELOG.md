@@ -5,6 +5,7 @@
 ### Added
 
 - Chained sharing: a mounted remote directory can be shared again when the upstream grant enables "Allow chained sharing"; loops, depth, and permissions are enforced hop by hop.
+- Remote directories can be exposed as public share links; the sharing instance proxies listing, downloads, thumbnails, ZIP and uploads to the origin instance.
 
 ## v0.2.11 - 2026-11-30
 
