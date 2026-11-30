@@ -10,6 +10,7 @@
 ### Changed
 
 - Markdown preview resolves relative images (`pic/screen.png`, `../assets/shot.png`) against the Markdown file's directory; absolute URLs and data URIs are left unchanged.
+- File lists expose filesystem read-only/no-access state, hide broken symlinks, label hardlinks, and use a server icon for remote roots and an External badge for external paths.
 
 ## v0.2.11 - 2026-11-30
 

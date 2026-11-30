@@ -4677,6 +4677,11 @@
               ondragend={onRootDragEnd}
             >
               <Icon name="folder" size={18} />
+              {#if root.external}
+                <span class="nav-external" title={t($language, '外部路径')}
+                  >{t($language, '外部')}</span
+                >
+              {/if}
               {#if root.shared}
                 <span class="nav-shared" title={t($language, '已共享给远程实例')}>
                   <Icon name="share" size={14} />
@@ -4731,7 +4736,7 @@
                     style={`background:${avatarColor(remote.owner_name ?? '')}`}
                   >{avatarInitial(remote.owner_name ?? '')}</span>
                 {:else}
-                  <Icon name="link" size={18} />
+                  <Icon name="server" size={18} />
                 {/if}
                 <span class="nav-label">{rootLabel(root.alias)}</span>
                 {#if remoteStateBadge(root)}
@@ -4800,7 +4805,7 @@
                       style={`background:${avatarColor(remote.owner_name ?? '')}`}
                     >{avatarInitial(remote.owner_name ?? '')}</span>
                   {:else}
-                    <Icon name="link" size={18} />
+                    <Icon name="server" size={18} />
                   {/if}
                   <span class="nav-label">{rootLabel(root.alias)}</span>
                   <span
@@ -5847,6 +5852,18 @@
                                   size={14}
                                 />
                               </span>
+                            {:else if !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
+                              <span
+                                class="symlink-mark"
+                                title={`${t($language, '硬链接')} · ${entry.hardlink_count} ${t($language, '个链接')}`}
+                              >
+                                <Icon name="link" size={14} />
+                              </span>
+                            {/if}
+                            {#if entry.readable === false}
+                              <span class="perm-badge">{t($language, '无权限')}</span>
+                            {:else if entry.writable === false}
+                              <span class="perm-badge">{t($language, '只读')}</span>
                             {/if}
                             {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
                             <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
@@ -5962,6 +5979,18 @@
                                     size={14}
                                   />
                                 </span>
+                              {:else if !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
+                                <span
+                                  class="symlink-mark"
+                                  title={`${t($language, '硬链接')} · ${entry.hardlink_count} ${t($language, '个链接')}`}
+                                >
+                                  <Icon name="link" size={14} />
+                                </span>
+                              {/if}
+                              {#if entry.readable === false}
+                                <span class="perm-badge">{t($language, '无权限')}</span>
+                              {:else if entry.writable === false}
+                                <span class="perm-badge">{t($language, '只读')}</span>
                               {/if}
                               {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
                               <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
@@ -6898,6 +6927,14 @@
     color: var(--text-2);
     font-size: var(--fs-11);
     font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .nav-external {
+    flex: 0 0 auto;
+    color: var(--text-2);
+    font-size: var(--fs-11);
     line-height: 1.4;
     white-space: nowrap;
   }

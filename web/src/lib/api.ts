@@ -149,6 +149,7 @@ export interface Root {
   kind?: 'local' | 'remote';
   mount_id?: number | null;
   shared?: boolean;
+  external?: boolean;
   /** Remote roots only: result of the server's last liveness probe. */
   online?: boolean;
 }

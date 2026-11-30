@@ -35,6 +35,7 @@
     | 'trash'
     | 'download'
     | 'link'
+    | 'server'
     | 'plus'
     | 'unlink'
     | 'volume'
@@ -170,6 +171,10 @@
       <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
       <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
     </g>
+  {:else if name === 'server'}
+    <rect x="3.5" y="4" width="17" height="6" rx="1.5" />
+    <rect x="3.5" y="14" width="17" height="6" rx="1.5" />
+    <path d="M7 7h.01M7 17h.01" />
   {:else if name === 'plus'}
     <path d="M12 5v14M5 12h14" />
   {:else if name === 'unlink'}

@@ -73,6 +73,13 @@ pub async fn roots(
             {
                 value["shared"] = json!(true);
             }
+            if !root.is_remote() {
+                let users_root = &state.settings().settings.users_root;
+                value["external"] = json!(!crate::platform::path_within(
+                    std::path::Path::new(&root.real_path),
+                    users_root,
+                ));
+            }
             value
         })
         .collect();
