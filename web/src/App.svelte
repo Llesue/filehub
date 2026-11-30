@@ -24,6 +24,7 @@
   import PreferencesPage from './lib/components/PreferencesPage.svelte';
   import RemoteMountDialog from './lib/components/RemoteMountDialog.svelte';
   import { remoteLatency } from './lib/remoteLatency.svelte';
+  import { resolveMarkdownImage } from './lib/markdown';
   import ShareDialog from './lib/components/ShareDialog.svelte';
   import TerminalPanel from './lib/components/TerminalPanel.svelte';
   import CodeEditor from './lib/components/CodeEditor.svelte';
@@ -319,8 +320,21 @@
       editorPresenceKey !== '' &&
       Object.keys(remoteEditors[editorPresenceKey] ?? {}).length > 0,
   );
+  function markdownPreviewHtml(source: string): string {
+    const html = String(marked.parse(source));
+    if (activeRootId === null || !isMarkdown(editorName)) return html;
+    const document = new DOMParser().parseFromString(html, 'text/html');
+    for (const image of document.querySelectorAll('img')) {
+      const src = image.getAttribute('src');
+      if (!src) continue;
+      const resolved = resolveMarkdownImage(src, activeRootId, editorPath);
+      if (resolved) image.setAttribute('src', resolved);
+    }
+    return document.body.innerHTML;
+  }
+
   let previewHtml = $derived(
-    editorPreview ? DOMPurify.sanitize(String(marked.parse(editorPreviewSource))) : '',
+    editorPreview ? DOMPurify.sanitize(markdownPreviewHtml(editorPreviewSource)) : '',
   );
 
   $effect(() => {
