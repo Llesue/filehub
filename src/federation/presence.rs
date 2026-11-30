@@ -582,6 +582,14 @@ async fn mark(
     {
         return false;
     }
+    crate::federation::mounts::notify_downstream_root_state(
+        state,
+        mount,
+        online,
+        code,
+        error,
+    )
+    .await;
     state.events.publish(
         "roots.changed",
         Some(mount.user_id),

@@ -214,7 +214,7 @@ pub(crate) fn notify_mode_downgrades(
 }
 
 /// Tell downstream peers whether the upstream behind this root is reachable.
-async fn notify_downstream_root_state(
+pub(crate) async fn notify_downstream_root_state(
     state: &Arc<AppState>,
     mount: &FederationMount,
     online: bool,
@@ -1020,6 +1020,14 @@ pub(crate) async fn health_loop(state: Arc<AppState>) {
                             )
                             .await;
                         if let Some(mount) = previous {
+                            notify_downstream_root_state(
+                                &state,
+                                &mount,
+                                false,
+                                Some("TIMEOUT"),
+                                Some("health check timed out"),
+                            )
+                            .await;
                             state.events.publish(
                                 "roots.changed",
                                 Some(mount.user_id),
