@@ -2392,6 +2392,18 @@ async fn chained_grant_allows_a_to_read_c_through_b() {
         !list.status().is_success(),
         "A should lose access after C revokes the grant"
     );
+
+    c._server.abort();
+    let offline = send(
+        &a.router,
+        Method::GET,
+        &format!("/api/v1/list?root={root_a}&path="),
+        Some(&a.cookie),
+        None,
+    )
+    .await;
+    assert_eq!(offline.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_body(offline).await["error"]["code"], "REMOTE_OFFLINE");
 }
 
 #[tokio::test]

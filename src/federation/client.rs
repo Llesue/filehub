@@ -28,12 +28,8 @@ impl PeerError {
             "TOKEN_REVOKED" | "TOKEN_EXPIRED" => AppError::RemoteTokenInvalid,
             "GRANT_REVOKED" => AppError::RemoteGrantRevoked,
             "REMOTE_ROOT_UNSUPPORTED" => AppError::RemoteUnsupported,
+            "REMOTE_OFFLINE" => AppError::RemoteOffline,
             _ => match self.status {
-                // Every request that never produced an HTTP response is
-                // mapped to status 0 by the client below: connect/DNS
-                // failures, timeouts, broken connections and reqwest/hyper
-                // transport errors. Those describe an unreachable peer, not
-                // an internal FileHub failure.
                 0 => AppError::RemoteOffline,
                 401 => AppError::RemoteTokenInvalid,
                 403 => AppError::Forbidden,
@@ -41,6 +37,7 @@ impl PeerError {
                 409 => AppError::Conflict(self.message),
                 412 => AppError::PreconditionFailed,
                 429 => AppError::TooManyRequests,
+                502..=504 => AppError::RemoteOffline,
                 _ => AppError::internal(anyhow::anyhow!(self.message)),
             },
         }
