@@ -465,8 +465,16 @@
   );
   let menuMedia = $derived(
     menuTargets.filter(
-      (entry) => !entry.is_dir && (isImageName(entry.name) || isVideoName(entry.name)),
+      (entry) =>
+        entry.readable !== false &&
+        !entry.is_dir &&
+        (isImageName(entry.name) || isVideoName(entry.name)),
     ),
+  );
+  let menuReadable = $derived(menuTargets.every((entry) => entry.readable !== false));
+  let menuDeletable = $derived(menuTargets.every((entry) => entry.can_delete !== false));
+  let menuWritable = $derived(
+    menuTargets.length === 1 && menuTargets[0]?.writable !== false,
   );
 
   let selectionSummary = $derived.by(() => {
@@ -5059,7 +5067,7 @@
                     <Icon name="download" size={16} />
                   </button>
                 {/if}
-                {#if remoteCan('copy')}
+                {#if menuReadable && remoteCan('copy')}
                   <button
                     type="button"
                     class="icon-button"
@@ -5074,7 +5082,7 @@
                     <Icon name="copy" size={16} />
                   </button>
                 {/if}
-                {#if !currentReadOnly && remoteCan('move')}
+                {#if !currentReadOnly && menuDeletable && remoteCan('move')}
                   <button
                     type="button"
                     class="icon-button"
@@ -5089,7 +5097,7 @@
                     <Icon name="move" size={16} />
                   </button>
                 {/if}
-                {#if !currentReadOnly && remoteCan('delete')}
+                {#if !currentReadOnly && menuDeletable && remoteCan('delete')}
                   <button
                     type="button"
                     class="icon-button danger"
@@ -6119,12 +6127,12 @@
             : t($language, '预览')}</button
         >
       {/if}
-      {#if menuTargets.length === 1 && isSvgName(contextMenu.entry.name)}
+      {#if menuTargets.length === 1 && menuWritable && isSvgName(contextMenu.entry.name)}
         <button type="button" role="menuitem" onclick={() => runContextAction('edit-source')}
           >{t($language, '编辑源码')}</button
         >
       {/if}
-      {#if menuTargets.length === 1 && !contextMenu.entry.is_dir && isAudioName(contextMenu.entry.name)}
+      {#if menuTargets.length === 1 && menuWritable && !contextMenu.entry.is_dir && isAudioName(contextMenu.entry.name)}
         <button type="button" role="menuitem" onclick={() => runContextAction('play')}
           >{t($language, '播放')}</button
         >
@@ -6134,14 +6142,15 @@
           >{t($language, '详情')}</button
         >
       {/if}
-      {#if menuTargets.length === 1 || capabilities.zip}
+      {#if menuReadable && (menuTargets.length === 1 || capabilities.zip)}
         <button type="button" role="menuitem" onclick={() => runContextAction('download')}
           >{menuTargets.length > 1
             ? t($language, '下载（ZIP）')
             : t($language, '下载')}</button
         >
       {/if}
-      {#if capabilities.zip &&
+      {#if menuReadable &&
+      capabilities.zip &&
       (menuTargets.length > 1 || menuTargets.some((entry) => entry.is_dir)) &&
       (activeRoot?.kind !== 'remote' || (!currentReadOnly && activeRemoteCaps?.includes('archive-zip')))}
         <button type="button" role="menuitem" onclick={() => runContextAction('archive-zip')}
@@ -6161,7 +6170,8 @@
           onclick={(event) => event.preventDefault()}>{t($language, '打包为ZIP')}</button
         >
       {/if}
-      {#if capabilities.unzip &&
+      {#if menuReadable &&
+      capabilities.unzip &&
       remoteCan('unzip') &&
       menuTargets.length === 1 &&
       !contextMenu.entry.is_dir &&
@@ -6175,7 +6185,7 @@
           >{t($language, '分享')}</button
         >
       {/if}
-      {#if !currentReadOnly && remoteCan('rename') && menuTargets.length === 1}
+      {#if !currentReadOnly && menuDeletable && remoteCan('rename') && menuTargets.length === 1}
         <button type="button" role="menuitem" onclick={() => runContextAction('rename')}
           >{t($language, '重命名')}</button
         >

@@ -45,7 +45,10 @@
     try {
       const result = await api.list(activeRoot, activePath, 'name', 'asc', false);
       directories = result.entries.filter(
-        (entry) => entry.is_dir && (!excludeSymlinks || !entry.is_symlink),
+        (entry) =>
+          entry.is_dir &&
+          (!excludeSymlinks || !entry.is_symlink) &&
+          !(entry.is_symlink && entry.symlink_state !== undefined && entry.symlink_state !== 'ok'),
       );
       onReadOnly?.(result.read_only);
     } catch (value) {
