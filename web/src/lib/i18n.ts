@@ -333,6 +333,12 @@ const en: Record<string, string> = {
   绝对路径: 'Absolute path',
   显示名: 'Display name',
   只读: 'Read-only',
+  '允许链式分享': 'Allow chained sharing',
+  '允许对方把这个目录挂载后再分享给其他 FileHub。默认关闭。':
+    'Let the other side mount this directory and share it again. Off by default.',
+  '链式已开': 'Chaining on',
+  '允许链式': 'Allow chaining',
+  链式: 'Chained',
   读写: 'Read/write',
   添加: 'Add',
   开关: 'Toggles',

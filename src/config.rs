@@ -333,6 +333,8 @@ pub struct FederationSettings {
     pub allow_loopback: bool,
     pub max_mounts_per_user: u32,
     pub max_grants_per_user: u32,
+    /// Maximum chained-sharing depth. 0 means unlimited, capped at 32 in code.
+    pub max_chain_depth: u32,
     /// Concurrent streams per mount.
     pub stream_concurrency: usize,
     /// Debounce for background directory revalidation.
@@ -357,6 +359,7 @@ impl Default for FederationSettings {
             allow_loopback: false,
             max_mounts_per_user: 10,
             max_grants_per_user: 10,
+            max_chain_depth: 0,
             stream_concurrency: 3,
             revalidate_seconds: 15,
             cache_entries: 20_000,
@@ -484,6 +487,9 @@ impl Settings {
         }
         if !(1..=500).contains(&self.federation.warm_batch) {
             bail!("federation.warm_batch must be between 1 and 500");
+        }
+        if self.federation.max_chain_depth > 32 {
+            bail!("federation.max_chain_depth must be between 0 and 32");
         }
         if self.federation.request_timeout_seconds == 0
             || self.federation.thumb_timeout_seconds == 0

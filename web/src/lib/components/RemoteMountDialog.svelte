@@ -148,6 +148,9 @@
     const version = mount.peer_version || group.version;
     if (version) parts.push(`v${version.replace(/^v/, '')}`);
     parts.push(mount.mode === 'rw' ? t($language, '读写') : t($language, '只读'));
+    if (mount.chain_depth > 0) {
+      parts.push(`${t($language, '链式')} ${mount.chain_depth}`);
+    }
     if (mount.state === 'online') {
       const ping = remoteLatency.get(group.key);
       parts.push(ping && ping > 0 ? `${ping}ms` : t($language, '在线'));
@@ -573,6 +576,9 @@
                   {/if}
                 </span>
                 <div class="row-actions">
+                  {#if mount.chain_depth > 0}
+                    <span class="badge chain-badge">{t($language, '链式')} {mount.chain_depth}</span>
+                  {/if}
                   <button
                     type="button"
                     class="badge mode-toggle"

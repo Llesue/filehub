@@ -47,6 +47,9 @@ export interface RemoteGrantInfo {
   mode: 'ro' | 'rw';
   revoked: boolean;
   available?: boolean;
+  allow_chain_share: boolean;
+  chain_depth: number;
+  chain_path: string[];
   token_count: number;
   created_at: number;
 }
@@ -93,6 +96,9 @@ export interface RemoteMount {
   last_ok_at: number | null;
   last_error: string | null;
   last_error_code?: string | null;
+  allow_chain_share: boolean;
+  chain_depth: number;
+  chain_path: string[];
   created_at: number;
 }
 
@@ -587,11 +593,27 @@ export const api = {
     path: string,
     label: string,
     mode: 'ro' | 'rw',
+    allowChainShare: boolean,
     csrf: string,
   ): Promise<{ id: number }> {
     return request(
       '/remote/grants',
-      { method: 'POST', body: JSON.stringify({ root, path, label, mode }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({ root, path, label, mode, allow_chain_share: allowChainShare }),
+      },
+      csrf,
+    );
+  },
+
+  remoteUpdateGrantChain(
+    id: number,
+    allowChainShare: boolean,
+    csrf: string,
+  ): Promise<{ id: number; allow_chain_share: boolean }> {
+    return request(
+      `/remote/grants/${id}`,
+      { method: 'PUT', body: JSON.stringify({ allow_chain_share: allowChainShare }) },
       csrf,
     );
   },

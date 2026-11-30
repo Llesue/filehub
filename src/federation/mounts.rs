@@ -453,6 +453,21 @@ async fn mount_inner(
         .get("avatar_version")
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let allow_chain_share = grant
+        .get("allow_chain_share")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chain_depth = grant
+        .get("chain_depth")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let chain_path = serde_json::to_string(
+        grant
+            .get("chain_path")
+            .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+            .unwrap_or(&json!([peer_instance_id.clone()])),
+    )
+    .unwrap_or_else(|_| "[]".to_owned());
     let key = crypto::mount_key(&state.db)
         .await
         .map_err(AppError::internal)?;
@@ -488,6 +503,16 @@ async fn mount_inner(
         let _ = state
             .db
             .federation_update_mount_token(existing.id, user.id, &ciphertext)
+            .await;
+        let _ = state
+            .db
+            .federation_update_mount_chain(
+                existing.id,
+                user.id,
+                allow_chain_share,
+                chain_depth,
+                &chain_path,
+            )
             .await;
         let active = if working.contains_key(&existing.base_url) {
             existing.base_url.clone()
@@ -545,7 +570,7 @@ async fn mount_inner(
     let created = async {
         let mount_id = state
             .db
-            .federation_create_mount(
+            .federation_create_chained_mount(
                 user.id,
                 root_id,
                 &primary_url,
@@ -561,6 +586,9 @@ async fn mount_inner(
                 &owner_name,
                 avatar_version,
                 &peer_instance_id,
+                allow_chain_share,
+                chain_depth,
+                &chain_path,
             )
             .await
             .map_err(AppError::internal)?;
@@ -617,12 +645,22 @@ pub async fn create(
         Some(current.user.id),
         json!({ "user_id": current.user.id }),
     );
+    let mount = state
+        .db
+        .federation_mount(mount_id, current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
     Ok(Json(json!({
         "id": mount_id,
         "root_id": root_id,
         "alias": alias,
         "mode": mode,
         "grant_id": request.grant_id,
+        "allow_chain_share": mount.allow_chain_share,
+        "chain_depth": mount.chain_depth,
+        "chain_path": serde_json::from_str::<Value>(&mount.chain_path)
+            .unwrap_or_else(|_| json!([])),
     })))
 }
 
@@ -1303,6 +1341,10 @@ pub async fn list(
             "last_ok_at": mount.last_ok_at,
             "last_error": mount.last_error,
             "last_error_code": mount.last_error_code,
+            "allow_chain_share": mount.allow_chain_share,
+            "chain_depth": mount.chain_depth,
+            "chain_path": serde_json::from_str::<Value>(&mount.chain_path)
+                .unwrap_or_else(|_| json!([])),
             "created_at": mount.created_at,
         }));
     }

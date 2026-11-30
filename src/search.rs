@@ -257,6 +257,7 @@ pub async fn search(
             &root,
             query_text,
             query.limit.unwrap_or(100).clamp(1, 200) as usize,
+            "",
         )
         .await;
     }

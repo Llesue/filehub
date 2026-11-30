@@ -38,6 +38,7 @@
   let grantPath = $state('');
   let grantLabel = $state('');
   let grantMode = $state<'ro' | 'rw'>('ro');
+  let grantChain = $state(false);
   let grantPickerOpen = $state(false);
 
   let tokenOpen = $state(false);
@@ -73,6 +74,7 @@
       rotated = false;
       copied = false;
       grantOpen = false;
+      grantChain = false;
       tokenOpen = false;
       addDirToken = null;
       detailsToken = null;
@@ -170,6 +172,21 @@
     }
   }
 
+  async function toggleGrantChain(grant: RemoteGrantInfo): Promise<void> {
+    busy = true;
+    error = '';
+    try {
+      await api.remoteUpdateGrantChain(grant.id, !grant.allow_chain_share, csrf);
+      grants = grants.map((item) =>
+        item.id === grant.id ? { ...item, allow_chain_share: !grant.allow_chain_share } : item,
+      );
+    } catch (value) {
+      error = message(value);
+    } finally {
+      busy = false;
+    }
+  }
+
   function grantLabelOf(id: number): string {
     return grants.find((grant) => grant.id === id)?.label ?? `#${id}`;
   }
@@ -189,11 +206,19 @@
     busy = true;
     error = '';
     try {
-      await api.remoteCreateGrant(grantRoot, grantPath.trim(), grantLabel.trim(), grantMode, csrf);
+      await api.remoteCreateGrant(
+        grantRoot,
+        grantPath.trim(),
+        grantLabel.trim(),
+        grantMode,
+        grantChain,
+        csrf,
+      );
       grantOpen = false;
       grantPath = '';
       grantLabel = '';
       grantMode = 'ro';
+      grantChain = false;
       await load();
     } catch (value) {
       error = message(value);
@@ -440,6 +465,17 @@
                 </button>
               {/if}
               <span class="path">{displayPath(grant)}</span>
+              <button
+                type="button"
+                class="chain-link"
+                class:on={grant.allow_chain_share}
+                disabled={busy}
+                onclick={() => void toggleGrantChain(grant)}
+              >
+                {grant.allow_chain_share
+                  ? t($language, '链式已开')
+                  : t($language, '允许链式')}
+              </button>
             </div>
             <span class="count">{grant.token_count} {t($language, '个令牌')}</span>
             <button type="button" class="danger" disabled={busy} onclick={() => void revokeGrant(grant.id)}>
@@ -609,6 +645,13 @@
             <option value="rw">{t($language, '读写')}</option>
           </select>
         </label>
+        <label class="check-row">
+          <input type="checkbox" bind:checked={grantChain} />
+          <span>{t($language, '允许链式分享')}</span>
+        </label>
+        <p class="hint">
+          {t($language, '允许对方把这个目录挂载后再分享给其他 FileHub。默认关闭。')}
+        </p>
         <footer>
           <button type="button" onclick={() => { grantOpen = false; grantPickerOpen = false; }}>{t($language, '取消')}</button>
           <button type="button" class="primary" disabled={busy || !grantLabel.trim()} onclick={() => void createGrant()}>
@@ -765,6 +808,8 @@
   .path, .count { color: var(--text-2); font-size: var(--fs-12); overflow-wrap: anywhere; }
   .path { display: block; }
   .grant-row .path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chain-link { border: none; background: transparent; color: var(--text-2); cursor: pointer; font-size: var(--fs-12); padding: 0; }
+  .chain-link.on { color: var(--accent-text); }
   .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: var(--fs-12); }
   .token-card { padding: 10px 12px; display: grid; gap: 8px; }
   .token-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }

@@ -13,6 +13,7 @@ use crate::auth;
 use crate::authz;
 use crate::db::unix_now;
 use crate::error::AppError;
+use crate::federation::mounts::client_for_root;
 use crate::state::AppState;
 
 fn require_share(state: &Arc<AppState>, user: &crate::db::User) -> Result<(), AppError> {
@@ -36,6 +37,23 @@ pub struct CreateGrantRequest {
     path: Option<String>,
     label: String,
     mode: Option<String>,
+    allow_chain_share: Option<bool>,
+}
+
+fn join_virtual(base: &str, path: &str) -> String {
+    let base = base.trim_end_matches(['/', '\\']);
+    let path = path.trim_matches(['/', '\\']);
+    if path.is_empty() {
+        base.to_owned()
+    } else if base.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{base}/{path}")
+    }
+}
+
+fn chain_ids(value: &str) -> Vec<String> {
+    serde_json::from_str(value).unwrap_or_default()
 }
 
 pub async fn create_grant(
@@ -62,22 +80,84 @@ pub async fn create_grant(
         return Err(AppError::TooManyRequests);
     }
     let path = request.path.unwrap_or_default();
-    let resolved = authz::resolve(&state, current.user.id, request.root, &path, false).await?;
-    if !resolved.absolute.is_dir() {
-        return Err(AppError::bad_request("grant must be a directory"));
-    }
-    if mode == "rw" && resolved.access_read_only {
-        return Err(AppError::bad_request("directory is read-only"));
-    }
-    let real_path = resolved.absolute.to_string_lossy().into_owned();
+    let allow_chain_share = request.allow_chain_share.unwrap_or(false);
+    let root = state
+        .db
+        .find_root(request.root, current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    let instance_id = state
+        .db
+        .federation_instance_id()
+        .await
+        .map_err(AppError::internal)?;
+
+    let (real_path, chain_depth, chain_path) = if root.is_remote() {
+        let mount = state
+            .db
+            .federation_mount_by_root(root.id, current.user.id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::GrantRevoked)?;
+        if !mount.allow_chain_share {
+            return Err(AppError::ChainSharingDisabled);
+        }
+        if mode == "rw" && (mount.mode != "rw" || root.read_only) {
+            return Err(AppError::Forbidden);
+        }
+        let (client, _) = client_for_root(&state, current.user.id, root.id).await?;
+        let stat = client
+            .stat(mount.grant_id, &path)
+            .await
+            .map_err(|error| error.into_app())?;
+        if stat.get("is_dir").and_then(Value::as_bool) != Some(true) {
+            return Err(AppError::bad_request("grant must be a directory"));
+        }
+        let mut chain = chain_ids(&mount.chain_path);
+        if chain.is_empty() && !mount.peer_instance_id.is_empty() {
+            chain.push(mount.peer_instance_id.clone());
+        }
+        if chain.iter().any(|id| id == &instance_id) {
+            return Err(AppError::ChainLoop);
+        }
+        chain.push(instance_id.clone());
+        let depth = mount.chain_depth.saturating_add(1);
+        let max = state.settings().settings.federation.max_chain_depth as i64;
+        if depth > 32 || (max > 0 && depth > max) {
+            return Err(AppError::ChainDepthExceeded);
+        }
+        (
+            join_virtual(&root.real_path, &path),
+            depth,
+            chain,
+        )
+    } else {
+        let resolved = authz::resolve(&state, current.user.id, root.id, &path, false).await?;
+        if !resolved.absolute.is_dir() {
+            return Err(AppError::bad_request("grant must be a directory"));
+        }
+        if mode == "rw" && resolved.access_read_only {
+            return Err(AppError::bad_request("directory is read-only"));
+        }
+        (
+            resolved.absolute.to_string_lossy().into_owned(),
+            0,
+            vec![instance_id],
+        )
+    };
+    let chain_path = serde_json::to_string(&chain_path).map_err(AppError::internal)?;
     let id = state
         .db
-        .federation_create_grant(
+        .federation_create_chained_grant(
             current.user.id,
-            request.root,
+            root.id,
             &real_path,
             request.label.trim(),
             mode,
+            allow_chain_share,
+            chain_depth,
+            &chain_path,
         )
         .await
         .map_err(AppError::internal)?;
@@ -90,6 +170,8 @@ pub async fn create_grant(
         "id": id,
         "label": request.label.trim(),
         "mode": mode,
+        "allow_chain_share": allow_chain_share,
+        "chain_depth": chain_depth,
         "created_at": unix_now(),
     })))
 }
@@ -133,6 +215,9 @@ pub async fn list_grants(
                 }
             })
             .unwrap_or_else(|| grant.real_path.clone());
+        let available = roots.iter().find(|root| root.id == grant.root_id).is_some_and(
+            |root| root.is_remote() || std::path::Path::new(&grant.real_path).is_dir(),
+        );
         items.push(json!({
             "id": grant.id,
             "label": grant.label,
@@ -140,7 +225,10 @@ pub async fn list_grants(
             "display_path": display_path,
             "mode": grant.mode,
             "revoked": grant.revoked,
-            "available": std::path::Path::new(&grant.real_path).is_dir(),
+            "available": available,
+            "allow_chain_share": grant.allow_chain_share,
+            "chain_depth": grant.chain_depth,
+            "chain_path": chain_ids(&grant.chain_path),
             "token_count": tokens,
             "created_at": grant.created_at,
         }));
@@ -152,6 +240,7 @@ pub async fn list_grants(
 pub struct UpdateGrantRequest {
     label: Option<String>,
     mode: Option<String>,
+    allow_chain_share: Option<bool>,
 }
 
 pub async fn update_grant(
@@ -176,8 +265,36 @@ pub async fn update_grant(
     if let Some(label) = label {
         validate_label(label)?;
     }
-    if label.is_none() && mode.is_none() {
+    if label.is_none() && mode.is_none() && request.allow_chain_share.is_none() {
         return Err(AppError::bad_request("nothing to update"));
+    }
+    if mode == Some("rw") {
+        let grant = state
+            .db
+            .federation_grant(id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::NotFound)?;
+        if grant.user_id != current.user.id {
+            return Err(AppError::NotFound);
+        }
+        let root = state
+            .db
+            .find_root(grant.root_id, current.user.id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::GrantRevoked)?;
+        if root.is_remote() {
+            let mount = state
+                .db
+                .federation_mount_by_root(root.id, current.user.id)
+                .await
+                .map_err(AppError::internal)?
+                .ok_or(AppError::GrantRevoked)?;
+            if mount.mode != "rw" || root.read_only {
+                return Err(AppError::Forbidden);
+            }
+        }
     }
     let changed = state
         .db
@@ -187,14 +304,34 @@ pub async fn update_grant(
     if !changed {
         return Err(AppError::NotFound);
     }
+    if let Some(allow) = request.allow_chain_share {
+        let changed = state
+            .db
+            .federation_update_grant_chain(id, current.user.id, allow)
+            .await
+            .map_err(AppError::internal)?;
+        if !changed {
+            return Err(AppError::NotFound);
+        }
+    }
     crate::federation::presence::notify_grant(
         &state,
         current.user.id,
         id,
         "grant.updated",
-        json!({ "grant": id, "label": label, "mode": mode }),
+        json!({
+            "grant": id,
+            "label": label,
+            "mode": mode,
+            "allow_chain_share": request.allow_chain_share,
+        }),
     );
-    Ok(Json(json!({ "id": id, "label": label, "mode": mode })))
+    Ok(Json(json!({
+        "id": id,
+        "label": label,
+        "mode": mode,
+        "allow_chain_share": request.allow_chain_share,
+    })))
 }
 
 pub async fn revoke_grant(

@@ -574,6 +574,9 @@
     const version = mountVersion(mount);
     if (version) parts.push(`v${version.replace(/^v/, '')}`);
     parts.push(mount.mode === 'rw' ? t($language, '读写') : t($language, '只读'));
+    if (mount.chain_depth > 0) {
+      parts.push(`${t($language, '链式')} ${mount.chain_depth}`);
+    }
     if (mount.state === 'online') {
       const ping = remoteLatency.get(mountKey(mount));
       parts.push(ping && ping > 0 ? `${ping}ms` : t($language, '在线'));

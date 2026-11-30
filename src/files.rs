@@ -1004,7 +1004,14 @@ async fn zip_for_paths(
     }
     let root = load_root(state, user.id, root_id).await?;
     if root.is_remote() {
-        return crate::federation::proxy::zip_files(state, user.id, &root, paths).await;
+        return match crate::federation::proxy::zip_stream(state, user.id, &root, &paths, None).await
+        {
+            Ok(response) => Ok(response),
+            Err(AppError::RemoteUnsupported) => {
+                crate::federation::proxy::zip_files(state, user.id, &root, paths).await
+            }
+            Err(error) => Err(error),
+        };
     }
 
     let selected = authz::resolve_many(state, user.id, root.id, paths, false).await?;
@@ -1693,6 +1700,7 @@ pub async fn create_upload(
             &state,
             current.user.id,
             &root,
+            &path,
             &path,
             &filename,
             size,

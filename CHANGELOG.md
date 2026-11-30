@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.12 - 2026-11-30
+
+### Added
+
+- Chained sharing: a mounted remote directory can be shared again when the upstream grant enables "Allow chained sharing"; loops, depth, and permissions are enforced hop by hop.
+
 ## v0.2.11 - 2026-11-30
 
 ### Added

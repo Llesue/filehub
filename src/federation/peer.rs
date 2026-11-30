@@ -38,6 +38,8 @@ pub const CAPABILITIES: &[&str] = &[
     "unzip",
     "archive-zip",
     "audio-info",
+    "chained-sharing",
+    "zip-stream",
 ];
 
 struct PeerAuth {
@@ -460,6 +462,79 @@ async fn resolve_grant(
     pathresolver::resolve(synthetic, path, require_write).await
 }
 
+struct RemoteGrant {
+    root: Root,
+    /// Grant path relative to the remote root.
+    base: String,
+}
+
+fn grant_base(grant_path: &str, root_path: &str) -> Option<String> {
+    let root = root_path.trim_end_matches(['/', '\\']);
+    let grant = grant_path.trim_end_matches(['/', '\\']);
+    if grant == root {
+        return Some(String::new());
+    }
+    grant
+        .strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')))
+        .map(str::to_owned)
+}
+
+fn normalize_relative(path: &str) -> Result<String, AppError> {
+    if path.len() > 4096 || path.contains('\0') || path.contains('\\') || path.starts_with('/') {
+        return Err(AppError::invalid_path("invalid path"));
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err(AppError::invalid_path("path traversal is not allowed")),
+            _ => parts.push(part),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn remote_path(remote: &RemoteGrant, path: &str) -> Result<String, AppError> {
+    let path = normalize_relative(path)?;
+    Ok(match (remote.base.is_empty(), path.is_empty()) {
+        (true, _) => path,
+        (false, true) => remote.base.clone(),
+        (false, false) => format!("{}/{}", remote.base, path),
+    })
+}
+
+fn strip_base(base: &str, path: &str) -> String {
+    if base.is_empty() {
+        return path.to_owned();
+    }
+    path.strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(path)
+        .to_owned()
+}
+
+async fn remote_grant(
+    state: &Arc<AppState>,
+    grant: &FederationGrant,
+    require_write: bool,
+) -> Result<Option<RemoteGrant>, AppError> {
+    let root = state
+        .db
+        .find_root(grant.root_id, grant.user_id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::GrantRevoked)?;
+    if !root.is_remote() {
+        return Ok(None);
+    }
+    if require_write && (root.read_only || grant.mode != "rw") {
+        return Err(AppError::Forbidden);
+    }
+    let base = grant_base(&grant.real_path, &root.real_path).ok_or(AppError::GrantRevoked)?;
+    Ok(Some(RemoteGrant { root, base }))
+}
+
 pub async fn info(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -553,6 +628,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/delete", post(delete))
         .route("/unzip", post(unzip))
         .route("/archive-zip", post(archive_zip))
+        .route("/zip", post(zip))
         .route("/audio-info", get(audio_info))
         .route("/thumb-warm", post(thumb_warm))
         .layer(axum::middleware::map_response(
@@ -611,13 +687,26 @@ pub async fn thumb(
     let grant = auth.grant(&state, query.grant).await?;
     log_read(&state, auth.token.user_id, auth.token.id, grant.id, "thumb");
     let path = query.path.unwrap_or_default();
-    let resolved = resolve_grant(&state, grant, &path, false).await?;
     let fit = crate::thumbs::Fit::from_query(query.fit.as_deref());
     let preview_edge = state.settings().settings.thumbnails.preview_edge;
     let edge = query
         .edge
         .unwrap_or_else(|| query.w.unwrap_or(256))
         .clamp(16, preview_edge);
+    if let Some(remote) = remote_grant(&state, grant, false).await? {
+        let remote_path = remote_path(&remote, &path)?;
+        return crate::federation::proxy::thumb(
+            &state,
+            grant.user_id,
+            &remote.root,
+            &remote_path,
+            edge,
+            edge,
+            fit.as_str(),
+        )
+        .await;
+    }
+    let resolved = resolve_grant(&state, grant, &path, false).await?;
     crate::thumbs::thumbnail_response(
         &state,
         resolved.absolute.clone(),
@@ -686,10 +775,22 @@ pub async fn grants(
         .get_user_preferences(auth.token.user_id)
         .await
         .map_err(AppError::internal)?;
+    let roots = state
+        .db
+        .list_roots(auth.token.user_id)
+        .await
+        .map_err(AppError::internal)?;
     let items: Vec<Value> = auth
         .grants
         .iter()
-        .filter(|grant| std::path::Path::new(&grant.real_path).is_dir())
+        .filter(|grant| {
+            roots
+                .iter()
+                .find(|root| root.id == grant.root_id)
+                .is_some_and(|root| {
+                    root.is_remote() || std::path::Path::new(&grant.real_path).is_dir()
+                })
+        })
         .map(|grant| {
             json!({
                 "id": grant.id,
@@ -697,6 +798,10 @@ pub async fn grants(
                 "mode": grant.mode,
                 "owner_name": owner.as_ref().map(|user| user.username.clone()).unwrap_or_default(),
                 "avatar_version": preferences.avatar_version,
+                "allow_chain_share": grant.allow_chain_share,
+                "chain_depth": grant.chain_depth,
+                "chain_path": serde_json::from_str::<Vec<String>>(&grant.chain_path)
+                    .unwrap_or_default(),
             })
         })
         .collect();
@@ -727,6 +832,20 @@ pub async fn list(
     let grant = auth.grant(&state, query.grant).await?;
     log_read(&state, auth.token.user_id, auth.token.id, grant.id, "list");
     let path = query.path.unwrap_or_default();
+    if let Some(remote) = remote_grant(&state, grant, false).await? {
+        let remote_path = remote_path(&remote, &path)?;
+        return crate::federation::proxy::list(
+            &state,
+            grant.user_id,
+            &remote.root,
+            Some(remote_path.as_str()),
+            query.cursor.as_deref(),
+            query.limit,
+            query.sort.as_deref(),
+            query.order.as_deref(),
+        )
+        .await;
+    }
     let resolved = resolve_grant(&state, grant, &path, false).await?;
     let sort = query.sort.unwrap_or_else(|| "name".to_owned());
     let order = query.order.unwrap_or_else(|| "asc".to_owned());
@@ -831,6 +950,26 @@ pub async fn search(
         return Err(AppError::bad_request("search query is too short"));
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    if let Some(remote) = remote_grant(&state, grant, false).await? {
+        let Json(value) = crate::federation::proxy::search(
+            &state,
+            grant.user_id,
+            &remote.root,
+            text,
+            limit,
+            &remote.base,
+        )
+        .await?;
+        let results = value
+            .get("entries")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        return Ok(Json(json!({
+            "indexed": value.get("indexed").cloned().unwrap_or(json!(true)),
+            "results": results,
+            "next_cursor": Value::Null,
+        })));
+    }
     let offset = query
         .cursor
         .as_deref()
@@ -932,6 +1071,9 @@ pub async fn dir_size(
         "dir-size",
     );
     let path = query.path.unwrap_or_default();
+    if remote_grant(&state, grant, false).await?.is_some() {
+        return Err(AppError::RemoteUnsupported);
+    }
     let resolved = resolve_grant(&state, grant, &path, false).await?;
     let absolute = resolved.absolute.clone();
     let (bytes, files) = tokio::task::spawn_blocking(move || fsops::path_usage(&absolute))
@@ -959,6 +1101,19 @@ pub async fn stat(
     let grant = auth.grant(&state, query.grant).await?;
     log_read(&state, auth.token.user_id, auth.token.id, grant.id, "stat");
     let path = query.path.unwrap_or_default();
+    if let Some(remote) = remote_grant(&state, grant, false).await? {
+        let remote_path = remote_path(&remote, &path)?;
+        let Json(mut value) =
+            crate::federation::proxy::stat(&state, grant.user_id, &remote.root, &remote_path)
+                .await?;
+        let upstream_read_only = value
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        value["path"] = json!(path);
+        value["read_only"] = json!(grant.mode != "rw" || upstream_read_only);
+        return Ok(Json(value));
+    }
     let resolved = resolve_grant(&state, grant, &path, false).await?;
     let is_dir = resolved.absolute.is_dir();
     if is_dir {
@@ -1012,11 +1167,23 @@ pub async fn download(
     let auth = authenticate(&state, &headers).await?;
     let grant = auth.grant(&state, query.grant).await?;
     let path = query.path.unwrap_or_default();
-    let resolved = resolve_grant(&state, grant, &path, false).await?;
     let inline = query
         .inline
         .as_deref()
         .is_some_and(|value| matches!(value, "1" | "true" | "yes" | "on"));
+    if let Some(remote) = remote_grant(&state, grant, false).await? {
+        let remote_path = remote_path(&remote, &path)?;
+        return crate::federation::proxy::download(
+            &state,
+            grant.user_id,
+            &remote.root,
+            &remote_path,
+            inline,
+            &headers,
+        )
+        .await;
+    }
+    let resolved = resolve_grant(&state, grant, &path, false).await?;
     let size = tokio::fs::metadata(&resolved.absolute)
         .await
         .map(|metadata| metadata.len() as i64)
@@ -1064,6 +1231,36 @@ pub async fn mkdir(
         Some(&idempotency_path),
         &request_hash(&request)?,
         || async {
+            if let Some(remote) = remote_grant(&state, &grant, true).await? {
+                let full = remote_path(&remote, &request.path)?;
+                let (parent, name) = full.rsplit_once('/').unwrap_or(("", full.as_str()));
+                let started = Instant::now();
+                let result = crate::federation::proxy::mkdir(
+                    &state,
+                    grant.user_id,
+                    &remote.root,
+                    parent,
+                    name,
+                )
+                .await;
+                log_op(
+                    &state,
+                    user_id,
+                    token_id,
+                    grant.id,
+                    "mkdir",
+                    Some(&request.path),
+                    result.is_ok(),
+                    started,
+                )
+                .await;
+                let _ = result?;
+                return Ok((
+                    StatusCode::CREATED,
+                    Json(json!({ "path": request.path })),
+                )
+                    .into_response());
+            }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
             let absolute = resolved.absolute.clone();
             let relative = request.path.clone();
@@ -1116,6 +1313,36 @@ pub async fn touch(
         Some(&idempotency_path),
         &request_hash(&request)?,
         || async {
+            if let Some(remote) = remote_grant(&state, &grant, true).await? {
+                let full = remote_path(&remote, &request.path)?;
+                let (parent, name) = full.rsplit_once('/').unwrap_or(("", full.as_str()));
+                let started = Instant::now();
+                let result = crate::federation::proxy::touch(
+                    &state,
+                    grant.user_id,
+                    &remote.root,
+                    parent,
+                    name,
+                )
+                .await;
+                log_op(
+                    &state,
+                    user_id,
+                    token_id,
+                    grant.id,
+                    "touch",
+                    Some(&request.path),
+                    result.is_ok(),
+                    started,
+                )
+                .await;
+                let _ = result?;
+                return Ok((
+                    StatusCode::CREATED,
+                    Json(json!({ "path": request.path })),
+                )
+                    .into_response());
+            }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
             let absolute = resolved.absolute.clone();
             if absolute.exists() {
@@ -1170,6 +1397,37 @@ pub async fn rename(
         Some(&idempotency_path),
         &request_hash(&request)?,
         || async {
+            if let Some(remote) = remote_grant(&state, &grant, true).await? {
+                let full = remote_path(&remote, &request.path)?;
+                let started = Instant::now();
+                let result = crate::federation::proxy::rename(
+                    &state,
+                    grant.user_id,
+                    &remote.root,
+                    &full,
+                    &request.name,
+                )
+                .await;
+                log_op(
+                    &state,
+                    user_id,
+                    token_id,
+                    grant.id,
+                    "rename",
+                    Some(&request.path),
+                    result.is_ok(),
+                    started,
+                )
+                .await;
+                let _ = result?;
+                let parent = request.path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+                let new_path = if parent.is_empty() {
+                    request.name.clone()
+                } else {
+                    format!("{parent}/{}", request.name)
+                };
+                return Ok(Json(json!({ "path": new_path })).into_response());
+            }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
             let target = resolved
                 .absolute
@@ -1235,6 +1493,43 @@ pub async fn delete(
         None,
         &request_hash(&request)?,
         || async {
+            if let Some(remote) = remote_grant(&state, &grant, true).await? {
+                let mut translated = Vec::with_capacity(request.paths.len());
+                for path in &request.paths {
+                    translated.push(remote_path(&remote, path)?);
+                }
+                let started = Instant::now();
+                let result = crate::federation::proxy::delete_many(
+                    &state,
+                    grant.user_id,
+                    &remote.root,
+                    &translated,
+                )
+                .await;
+                log_op(
+                    &state,
+                    user_id,
+                    token_id,
+                    grant.id,
+                    "delete",
+                    None,
+                    result.is_ok(),
+                    started,
+                )
+                .await;
+                let mut value = result?;
+                for key in ["done", "failed"] {
+                    if let Some(items) = value.get_mut(key).and_then(Value::as_array_mut) {
+                        for item in items {
+                            if let Some(path) = item.get("path").and_then(Value::as_str) {
+                                let mapped = strip_base(&remote.base, path);
+                                item["path"] = json!(mapped);
+                            }
+                        }
+                    }
+                }
+                return Ok(Json(value).into_response());
+            }
             let mut done = Vec::new();
             let mut failed = Vec::new();
             for path in request.paths.clone() {
@@ -1353,6 +1648,20 @@ pub async fn thumb_warm(
     let width = request.width.unwrap_or(256).clamp(16, 1024);
     let edge = width;
     let fit = crate::thumbs::Fit::from_query(None);
+    if let Some(remote) = remote_grant(&state, grant, false).await? {
+        let mut mapped = Vec::with_capacity(request.paths.len());
+        for path in &request.paths {
+            mapped.push(remote_path(&remote, path)?);
+        }
+        return crate::federation::proxy::thumb_warm(
+            &state,
+            grant.user_id,
+            &remote.root,
+            &mapped,
+            width,
+        )
+        .await;
+    }
     let cache_dir = settings.settings.cache_dir.join("thumbs");
     let video_enabled = settings.settings.thumbnails.video && state.ffmpeg.is_some();
     let started = Instant::now();
@@ -1463,6 +1772,16 @@ pub async fn audio_info(
     }
     let grant = auth.grant(&state, query.grant).await?;
     let path = query.path.unwrap_or_default();
+    if let Some(remote) = remote_grant(&state, grant, false).await? {
+        let remote_path = remote_path(&remote, &path)?;
+        return crate::federation::proxy::audio_info(
+            &state,
+            grant.user_id,
+            &remote.root,
+            &remote_path,
+        )
+        .await;
+    }
     let resolved = resolve_grant(&state, grant, &path, false).await?;
     if !resolved.absolute.is_file() {
         return Err(AppError::NotFound);
@@ -1492,6 +1811,62 @@ pub async fn audio_info(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ZipRequest {
+    grant: i64,
+    paths: Vec<String>,
+    name: Option<String>,
+}
+
+pub async fn zip(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ZipRequest>,
+) -> Result<Response, AppError> {
+    if request.paths.is_empty() || request.paths.len() > 1000 {
+        return Err(AppError::bad_request("select between 1 and 1000 paths"));
+    }
+    let auth = authenticate(&state, &headers).await?;
+    if !state
+        .public_rate
+        .allow(&format!("federation:zip:{}", auth.token.id), 5, 60)
+    {
+        return Err(AppError::TooManyRequests);
+    }
+    let grant = auth.grant(&state, request.grant).await?;
+    if let Some(remote) = remote_grant(&state, grant, false).await? {
+        let mut mapped = Vec::with_capacity(request.paths.len());
+        for path in &request.paths {
+            mapped.push(remote_path(&remote, path)?);
+        }
+        return crate::federation::proxy::zip_stream(
+            &state,
+            grant.user_id,
+            &remote.root,
+            &mapped,
+            request.name.as_deref(),
+        )
+        .await;
+    }
+    let mut selected = Vec::with_capacity(request.paths.len());
+    for path in &request.paths {
+        selected.push(resolve_grant(&state, grant, path, false).await?);
+    }
+    let settings = state.settings();
+    let max_bytes = settings.settings.downloads.zip_max_bytes;
+    let max_files = settings.settings.downloads.zip_max_files;
+    let entries = tokio::task::spawn_blocking(move || {
+        fsops::collect_zip(&selected, max_bytes, max_files)
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("zip preparation failed: {error}")))??;
+    crate::files::zip_response(
+        &state,
+        entries,
+        request.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("filehub.zip"),
+    )
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ArchiveZipRequest {
     grant: i64,
     #[serde(default)]
@@ -1515,6 +1890,17 @@ pub async fn archive_zip(
     let grant = auth.grant(&state, request.grant).await?;
     if grant.mode != "rw" {
         return Err(AppError::Forbidden);
+    }
+    if let Some(remote) = remote_grant(&state, grant, true).await? {
+        let (client, mount) =
+            crate::federation::mounts::client_for_root(&state, grant.user_id, remote.root.id)
+                .await?;
+        let dir = remote_path(&remote, &request.dir)?;
+        let value = client
+            .archive_zip(mount.grant_id, &dir, &request.paths, &request.name)
+            .await
+            .map_err(|error| error.into_app())?;
+        return Ok(Json(value));
     }
     let user = state
         .db
@@ -1615,6 +2001,22 @@ pub async fn unzip(
         return Err(AppError::TooManyRequests);
     }
     let grant = auth.grant(&state, request.grant).await?;
+    if let Some(remote) = remote_grant(&state, grant, false).await? {
+        let (client, mount) =
+            crate::federation::mounts::client_for_root(&state, grant.user_id, remote.root.id)
+                .await?;
+        let path = remote_path(&remote, &request.path)?;
+        let target = request
+            .target
+            .as_deref()
+            .map(|target| remote_path(&remote, target))
+            .transpose()?;
+        let value = client
+            .unzip(mount.grant_id, &path, target.as_deref())
+            .await
+            .map_err(|error| error.into_app())?;
+        return Ok(Json(value));
+    }
     let archive = resolve_grant(&state, grant, &request.path, false).await?;
     if !archive.absolute.is_file() {
         return Err(AppError::NotFound);
@@ -1751,11 +2153,17 @@ async fn peer_upload(
         format!("{}/{}", upload.dir_path, upload.filename)
     };
     let absolute = std::path::Path::new(&root.real_path).join(&relative);
-    let allowed = auth.grants.iter().any(|grant| {
-        grant.root_id == upload.root_id
-            && grant.mode == "rw"
-            && crate::platform::path_within(&absolute, std::path::Path::new(&grant.real_path))
-    });
+    let allowed = if root.is_remote() {
+        auth.grants.iter().any(|grant| {
+            grant.root_id == upload.root_id && grant.mode == "rw"
+        })
+    } else {
+        auth.grants.iter().any(|grant| {
+            grant.root_id == upload.root_id
+                && grant.mode == "rw"
+                && crate::platform::path_within(&absolute, std::path::Path::new(&grant.real_path))
+        })
+    };
     if !allowed {
         return Err(AppError::NotFound);
     }
@@ -1793,6 +2201,29 @@ pub async fn create_upload(
                 return Err(AppError::bad_request("too many upload chunks"));
             }
             let dir = request.dir.clone().unwrap_or_default();
+            if let Some(remote) = remote_grant(&state, &grant, true).await? {
+                let remote_dir = remote_path(&remote, &dir)?;
+                let Json(value) = crate::federation::proxy::create_upload(
+                    &state,
+                    grant.user_id,
+                    &remote.root,
+                    &remote_dir,
+                    &dir,
+                    &request.filename,
+                    request.total_size,
+                    chunk_size,
+                    request.if_match.as_deref(),
+                    request.if_none_match.as_deref(),
+                    mtime,
+                )
+                .await?;
+                return Ok(Json(json!({
+                    "id": value.get("upload_id").cloned().unwrap_or(Value::Null),
+                    "chunk_size": value.get("chunk_size").cloned().unwrap_or(json!(chunk_size)),
+                    "total_size": request.total_size,
+                }))
+                .into_response());
+            }
             let resolved = resolve_grant(&state, &grant, &dir, true).await?;
             if !resolved.absolute.is_dir() {
                 return Err(AppError::bad_request("upload target is not a directory"));
@@ -1884,6 +2315,17 @@ pub async fn upload_chunk(
     {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
+    if upload.remote_upload_id.is_some() {
+        let _ = crate::federation::proxy::upload_chunk(
+            &state,
+            upload.user_id,
+            &upload,
+            index as u32,
+            &body,
+        )
+        .await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let temp = std::path::PathBuf::from(&upload.temp_path);
     let data = body.to_vec();
     let offset = (index * upload.chunk_size) as u64;
@@ -1932,6 +2374,17 @@ pub async fn complete_upload(
 ) -> Result<Json<Value>, AppError> {
     let auth = authenticate(&state, &headers).await?;
     let upload = peer_upload(&state, &auth, &id).await?;
+    if upload.remote_upload_id.is_some() {
+        let Json(mut value) =
+            crate::federation::proxy::complete_upload(&state, upload.user_id, &upload).await?;
+        let relative = if upload.dir_path.is_empty() {
+            upload.filename.clone()
+        } else {
+            format!("{}/{}", upload.dir_path, upload.filename)
+        };
+        value["path"] = json!(relative);
+        return Ok(Json(value));
+    }
     let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
     let received = (0..chunks)
         .filter(|chunk| {
@@ -2009,6 +2462,10 @@ pub async fn cancel_upload(
 ) -> Result<Response, AppError> {
     let auth = authenticate(&state, &headers).await?;
     let upload = peer_upload(&state, &auth, &id).await?;
+    if upload.remote_upload_id.is_some() {
+        crate::federation::proxy::cancel_upload(&state, upload.user_id, &upload).await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     fsops::delete_temp(std::path::Path::new(&upload.temp_path));
     state
         .db
@@ -2087,6 +2544,36 @@ async fn transfer(
     }
     let auth = authenticate(state, headers).await?;
     let grant = auth.grant(state, request.grant).await?;
+    if let Some(remote) = remote_grant(state, grant, true).await? {
+        let mut mapped = Vec::with_capacity(request.paths.len());
+        for path in &request.paths {
+            mapped.push(remote_path(&remote, path)?);
+        }
+        let dest = remote_path(&remote, &request.dest)?;
+        let overwrite = request.overwrite.unwrap_or(false);
+        let value = if move_items {
+            crate::federation::proxy::move_items(
+                state,
+                grant.user_id,
+                &remote.root,
+                &mapped,
+                &dest,
+                overwrite,
+            )
+            .await?
+        } else {
+            crate::federation::proxy::copy(
+                state,
+                grant.user_id,
+                &remote.root,
+                &mapped,
+                &dest,
+                overwrite,
+            )
+            .await?
+        };
+        return Ok(value.into_response());
+    }
     let dest = resolve_grant(state, grant, &request.dest, true).await?;
     if !dest.absolute.is_dir() {
         return Err(AppError::bad_request("destination is not a directory"));

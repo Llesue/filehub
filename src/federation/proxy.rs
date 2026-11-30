@@ -238,6 +238,66 @@ pub(crate) fn invalidate_root(state: &Arc<AppState>, root_id: i64) {
         .retain(|key, _| key.0 != root_id);
 }
 
+pub async fn stat(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root: &Root,
+    path: &str,
+) -> Result<Json<Value>, AppError> {
+    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let value = client
+        .stat(mount.grant_id, path)
+        .await
+        .map_err(|error| error.into_app())?;
+    Ok(Json(value))
+}
+
+pub async fn zip_stream(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root: &Root,
+    paths: &[String],
+    name: Option<&str>,
+) -> Result<Response, AppError> {
+    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let capabilities: Vec<String> = serde_json::from_str(&mount.capabilities).unwrap_or_default();
+    if !capabilities.iter().any(|value| value == "zip-stream") {
+        return Err(AppError::RemoteUnsupported);
+    }
+    let limit = state.settings().settings.federation.stream_concurrency;
+    let semaphore = state.federation_stream_semaphore(mount.id, limit);
+    let permit = semaphore
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests)?;
+    let response = match client.zip(mount.grant_id, paths, name).await {
+        Ok(response) => response,
+        Err(error) => {
+            mark_mount_error(state, &mount, &error).await;
+            return Err(error.into_app());
+        }
+    };
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder().status(status);
+    for header_name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_DISPOSITION,
+        header::CACHE_CONTROL,
+    ] {
+        if let Some(value) = response.headers().get(&header_name) {
+            builder = builder.header(header_name, value);
+        }
+    }
+    let stream = response.bytes_stream().map(move |item| {
+        let _permit = &permit;
+        item
+    });
+    builder
+        .body(Body::from_stream(stream))
+        .map_err(|error| AppError::internal(anyhow::anyhow!(error)))
+}
+
 pub async fn download(
     state: &Arc<AppState>,
     user_id: i64,
@@ -421,11 +481,68 @@ pub async fn delete_many(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn copy(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root: &Root,
+    paths: &[String],
+    dest: &str,
+    overwrite: bool,
+) -> Result<Json<Value>, AppError> {
+    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let value = client
+        .write(
+            "POST",
+            "/copy",
+            &json!({
+                "grant": mount.grant_id,
+                "paths": paths,
+                "dest": dest,
+                "overwrite": overwrite,
+            }),
+        )
+        .await
+        .map_err(|error| error.into_app())?;
+    invalidate_root(state, root.id);
+    audit_remote(state, user_id, "copy", Some(dest), None).await;
+    Ok(Json(value))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn move_items(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root: &Root,
+    paths: &[String],
+    dest: &str,
+    overwrite: bool,
+) -> Result<Json<Value>, AppError> {
+    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let value = client
+        .write(
+            "POST",
+            "/move",
+            &json!({
+                "grant": mount.grant_id,
+                "paths": paths,
+                "dest": dest,
+                "overwrite": overwrite,
+            }),
+        )
+        .await
+        .map_err(|error| error.into_app())?;
+    invalidate_root(state, root.id);
+    audit_remote(state, user_id, "move", Some(dest), None).await;
+    Ok(Json(value))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn create_upload(
     state: &Arc<AppState>,
     user_id: i64,
     root: &Root,
     dir: &str,
+    local_dir: &str,
     filename: &str,
     total_size: i64,
     chunk_size: i64,
@@ -464,7 +581,7 @@ pub async fn create_upload(
         id: local_id.clone(),
         user_id,
         root_id: root.id,
-        dir_path: dir.to_owned(),
+        dir_path: local_dir.to_owned(),
         filename: filename.to_owned(),
         total_size,
         chunk_size,
@@ -797,6 +914,7 @@ pub async fn search(
     root: &Root,
     query: &str,
     limit: usize,
+    base: &str,
 ) -> Result<Json<Value>, AppError> {
     let (client, mount) = client_for_root(state, user_id, root.id).await?;
     let value = client
@@ -808,6 +926,7 @@ pub async fn search(
         )
         .await
         .map_err(|error| error.into_app())?;
+    let base = base.trim_matches(['/', '\\']);
     let mut entries = Vec::new();
     for item in value
         .get("results")
@@ -815,9 +934,24 @@ pub async fn search(
         .into_iter()
         .flatten()
     {
+        let raw = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let path = if base.is_empty() {
+            raw.to_owned()
+        } else {
+            let Some(rest) = raw.strip_prefix(base) else {
+                continue;
+            };
+            let Some(rest) = rest.strip_prefix('/') else {
+                continue;
+            };
+            rest.to_owned()
+        };
+        if path.is_empty() {
+            continue;
+        }
         entries.push(json!({
             "name": item.get("name").cloned().unwrap_or(Value::Null),
-            "path": item.get("path").cloned().unwrap_or_else(|| json!("")),
+            "path": path,
             "is_dir": item.get("is_dir").cloned().unwrap_or(json!(false)),
             "size": item.get("size").cloned().unwrap_or(json!(0)),
             "modified": item.get("modified").cloned().unwrap_or(json!(0)),
@@ -827,6 +961,7 @@ pub async fn search(
     }
     Ok(Json(json!({
         "entries": entries,
+        "indexed": value.get("indexed").cloned().unwrap_or(json!(true)),
         "next_cursor": Value::Null,
     })))
 }

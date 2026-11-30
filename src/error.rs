@@ -59,6 +59,12 @@ pub enum AppError {
     GrantRevoked,
     #[error("operation is not supported for remote directories")]
     RemoteUnsupported,
+    #[error("the upstream grant does not allow chained sharing")]
+    ChainSharingDisabled,
+    #[error("chained sharing depth exceeded")]
+    ChainDepthExceeded,
+    #[error("chained sharing loop detected")]
+    ChainLoop,
     #[error("hash mismatch: {0}")]
     HashMismatch(String),
     #[error("hash too large: {0}")]
@@ -125,6 +131,9 @@ impl AppError {
             Self::TokenExpired => "TOKEN_EXPIRED",
             Self::GrantRevoked => "GRANT_REVOKED",
             Self::RemoteUnsupported => "REMOTE_ROOT_UNSUPPORTED",
+            Self::ChainSharingDisabled => "CHAIN_SHARING_DISABLED",
+            Self::ChainDepthExceeded => "CHAIN_DEPTH_EXCEEDED",
+            Self::ChainLoop => "CHAIN_LOOP",
             Self::HashMismatch(_) => "HASH_MISMATCH",
             Self::HashTooLarge(_) => "HASH_TOO_LARGE",
             Self::HashVerifyTooLarge => "HASH_VERIFY_TOO_LARGE",
@@ -242,6 +251,21 @@ impl IntoResponse for AppError {
                 StatusCode::FORBIDDEN,
                 "REMOTE_ROOT_UNSUPPORTED",
                 "This operation is not supported for remote directories".to_owned(),
+            ),
+            Self::ChainSharingDisabled => (
+                StatusCode::FORBIDDEN,
+                "CHAIN_SHARING_DISABLED",
+                "The upstream grant does not allow chained sharing".to_owned(),
+            ),
+            Self::ChainDepthExceeded => (
+                StatusCode::BAD_REQUEST,
+                "CHAIN_DEPTH_EXCEEDED",
+                "Chained sharing depth exceeded".to_owned(),
+            ),
+            Self::ChainLoop => (
+                StatusCode::BAD_REQUEST,
+                "CHAIN_LOOP",
+                "Chained sharing loop detected".to_owned(),
             ),
             Self::HashMismatch(message) => (
                 StatusCode::UNPROCESSABLE_ENTITY,

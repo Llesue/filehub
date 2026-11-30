@@ -12,6 +12,9 @@ pub struct FederationGrant {
     pub mode: String,
     pub revoked: bool,
     pub created_at: i64,
+    pub allow_chain_share: bool,
+    pub chain_depth: i64,
+    pub chain_path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +39,9 @@ fn grant_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FederationGrant> 
         mode: row.get(5)?,
         revoked: row.get::<_, i64>(6)? != 0,
         created_at: row.get(7)?,
+        allow_chain_share: row.get::<_, i64>(8)? != 0,
+        chain_depth: row.get(9)?,
+        chain_path: row.get(10)?,
     })
 }
 
@@ -114,6 +120,33 @@ impl Db {
         .await
     }
 
+    pub async fn federation_update_mount_chain(
+        &self,
+        id: i64,
+        user_id: i64,
+        allow_chain_share: bool,
+        chain_depth: i64,
+        chain_path: &str,
+    ) -> anyhow::Result<()> {
+        let chain_path = chain_path.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE federation_mounts \
+                 SET allow_chain_share = ?1, chain_depth = ?2, chain_path = ?3 \
+                 WHERE id = ?4 AND user_id = ?5",
+                params![
+                    allow_chain_share as i64,
+                    chain_depth,
+                    chain_path,
+                    id,
+                    user_id
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn federation_token_prefix(&self, id: i64) -> anyhow::Result<Option<String>> {
         self.call(move |connection| {
             connection
@@ -149,7 +182,8 @@ impl Db {
     ) -> anyhow::Result<Vec<FederationGrant>> {
         self.call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT g.id, g.user_id, g.root_id, g.real_path, g.label, g.mode, g.revoked, g.created_at \
+                "SELECT g.id, g.user_id, g.root_id, g.real_path, g.label, g.mode, g.revoked, g.created_at, \
+                        g.allow_chain_share, g.chain_depth, g.chain_path \
                  FROM federation_grants g \
                  JOIN federation_token_grants tg ON tg.grant_id = g.id \
                  WHERE tg.token_id = ?1 AND g.revoked = 0 ORDER BY g.id",
@@ -164,7 +198,8 @@ impl Db {
         self.call(move |connection| {
             connection
                 .query_row(
-                    "SELECT id, user_id, root_id, real_path, label, mode, revoked, created_at \
+                    "SELECT id, user_id, root_id, real_path, label, mode, revoked, created_at, \
+                        allow_chain_share, chain_depth, chain_path \
                      FROM federation_grants WHERE id = ?1",
                     params![id],
                     grant_from_row,
@@ -180,7 +215,8 @@ impl Db {
     ) -> anyhow::Result<Vec<FederationGrant>> {
         self.call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT id, user_id, root_id, real_path, label, mode, revoked, created_at \
+                "SELECT id, user_id, root_id, real_path, label, mode, revoked, created_at, \
+                        allow_chain_share, chain_depth, chain_path \
                  FROM federation_grants WHERE user_id = ?1 ORDER BY created_at DESC, id DESC",
             )?;
             let rows = statement.query_map(params![user_id], grant_from_row)?;
@@ -197,17 +233,64 @@ impl Db {
         label: &str,
         mode: &str,
     ) -> anyhow::Result<i64> {
+        self.federation_create_chained_grant(
+            user_id, root_id, real_path, label, mode, false, 0, "[]",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn federation_create_chained_grant(
+        &self,
+        user_id: i64,
+        root_id: i64,
+        real_path: &str,
+        label: &str,
+        mode: &str,
+        allow_chain_share: bool,
+        chain_depth: i64,
+        chain_path: &str,
+    ) -> anyhow::Result<i64> {
         let real_path = real_path.to_owned();
         let label = label.to_owned();
         let mode = mode.to_owned();
+        let chain_path = chain_path.to_owned();
         self.call(move |connection| {
             connection.execute(
                 "INSERT INTO federation_grants \
-                 (user_id, root_id, real_path, label, mode, revoked, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-                params![user_id, root_id, real_path, label, mode, unix_now()],
+                 (user_id, root_id, real_path, label, mode, revoked, created_at, \
+                  allow_chain_share, chain_depth, chain_path) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
+                params![
+                    user_id,
+                    root_id,
+                    real_path,
+                    label,
+                    mode,
+                    unix_now(),
+                    allow_chain_share as i64,
+                    chain_depth,
+                    chain_path
+                ],
             )?;
             Ok(connection.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub async fn federation_update_grant_chain(
+        &self,
+        id: i64,
+        user_id: i64,
+        allow_chain_share: bool,
+    ) -> anyhow::Result<bool> {
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE federation_grants SET allow_chain_share = ?1 \
+                 WHERE id = ?2 AND user_id = ?3 AND revoked = 0",
+                params![allow_chain_share as i64, id, user_id],
+            )?;
+            Ok(changed > 0)
         })
         .await
     }
@@ -544,6 +627,9 @@ pub struct FederationMount {
     pub last_error: Option<String>,
     pub last_error_code: Option<String>,
     pub peer_instance_id: String,
+    pub allow_chain_share: bool,
+    pub chain_depth: i64,
+    pub chain_path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +672,9 @@ fn mount_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FederationMount> 
         last_error: row.get(12)?,
         last_error_code: row.get(13)?,
         peer_instance_id: row.get(16)?,
+        allow_chain_share: row.get::<_, i64>(17)? != 0,
+        chain_depth: row.get(18)?,
+        chain_path: row.get(19)?,
     })
 }
 
@@ -782,6 +871,45 @@ impl Db {
         avatar_version: i64,
         peer_instance_id: &str,
     ) -> anyhow::Result<i64> {
+        self.federation_create_chained_mount(
+            user_id,
+            root_id,
+            base_url,
+            grant_id,
+            grant_label,
+            mode,
+            peer_version,
+            capabilities,
+            token_ciphertext,
+            owner_name,
+            avatar_version,
+            peer_instance_id,
+            false,
+            0,
+            "[]",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn federation_create_chained_mount(
+        &self,
+        user_id: i64,
+        root_id: i64,
+        base_url: &str,
+        grant_id: i64,
+        grant_label: &str,
+        mode: &str,
+        peer_version: &str,
+        capabilities: &str,
+        token_ciphertext: &str,
+        owner_name: &str,
+        avatar_version: i64,
+        peer_instance_id: &str,
+        allow_chain_share: bool,
+        chain_depth: i64,
+        chain_path: &str,
+    ) -> anyhow::Result<i64> {
         let base_url = base_url.to_owned();
         let grant_label = grant_label.to_owned();
         let mode = mode.to_owned();
@@ -790,13 +918,14 @@ impl Db {
         let token_ciphertext = token_ciphertext.to_owned();
         let owner_name = owner_name.to_owned();
         let peer_instance_id = peer_instance_id.to_owned();
+        let chain_path = chain_path.to_owned();
         self.call(move |connection| {
             connection.execute(
                 "INSERT INTO federation_mounts \
                  (user_id, root_id, base_url, grant_id, grant_label, mode, peer_version, \
                   capabilities, token_ciphertext, created_at, owner_name, avatar_version, \
-                  peer_instance_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  peer_instance_id, allow_chain_share, chain_depth, chain_path) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     user_id,
                     root_id,
@@ -810,7 +939,10 @@ impl Db {
                     unix_now(),
                     owner_name,
                     avatar_version,
-                    peer_instance_id
+                    peer_instance_id,
+                    allow_chain_share as i64,
+                    chain_depth,
+                    chain_path
                 ],
             )?;
             Ok(connection.last_insert_rowid())
@@ -990,7 +1122,7 @@ impl Db {
                     "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                             peer_version, capabilities, token_ciphertext, created_at, \
                             last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                            peer_instance_id \
+                            peer_instance_id, allow_chain_share, chain_depth, chain_path \
                      FROM federation_mounts \
                      WHERE user_id = ?1 AND peer_instance_id = ?2 AND grant_id = ?3 \
                      ORDER BY id LIMIT 1",
@@ -1011,7 +1143,8 @@ impl Db {
                 "SELECT m.id, m.user_id, m.root_id, m.base_url, m.grant_id, m.grant_label, m.mode, \
                         m.peer_version, m.capabilities, m.token_ciphertext, m.created_at, \
                         m.last_ok_at, m.last_error, m.last_error_code, \
-                        m.owner_name, m.avatar_version, m.peer_instance_id \
+                        m.owner_name, m.avatar_version, m.peer_instance_id, \
+                        m.allow_chain_share, m.chain_depth, m.chain_path \
                  FROM federation_mounts m JOIN user_roots r ON r.id = m.root_id \
                  WHERE m.user_id = ?1 AND r.kind = 'remote' ORDER BY r.sort_order, m.id",
             )?;
@@ -1027,7 +1160,7 @@ impl Db {
                 "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                         peer_version, capabilities, token_ciphertext, created_at, \
                         last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                        peer_instance_id \
+                        peer_instance_id, allow_chain_share, chain_depth, chain_path \
                  FROM federation_mounts ORDER BY id",
             )?;
             let rows = statement.query_map([], mount_from_row)?;
@@ -1047,7 +1180,7 @@ impl Db {
                     "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                             peer_version, capabilities, token_ciphertext, created_at, \
                             last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                            peer_instance_id \
+                            peer_instance_id, allow_chain_share, chain_depth, chain_path \
                      FROM federation_mounts WHERE root_id = ?1 AND user_id = ?2",
                     params![root_id, user_id],
                     mount_from_row,
@@ -1068,7 +1201,7 @@ impl Db {
                     "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                             peer_version, capabilities, token_ciphertext, created_at, \
                             last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                            peer_instance_id \
+                            peer_instance_id, allow_chain_share, chain_depth, chain_path \
                      FROM federation_mounts WHERE id = ?1 AND user_id = ?2",
                     params![id, user_id],
                     mount_from_row,
@@ -1085,7 +1218,7 @@ impl Db {
                     "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                             peer_version, capabilities, token_ciphertext, created_at, \
                             last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                            peer_instance_id \
+                            peer_instance_id, allow_chain_share, chain_depth, chain_path \
                      FROM federation_mounts WHERE id = ?1",
                     params![id],
                     mount_from_row,
