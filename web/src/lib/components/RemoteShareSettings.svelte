@@ -112,15 +112,23 @@
     loading = true;
     error = '';
     try {
-      const [grantResult, tokenResult, rootResult] = await Promise.all([
+      const [grantResult, tokenResult, rootResult, mountResult] = await Promise.all([
         api.remoteGrants(),
         api.remoteTokens(),
         api.roots(),
+        api.remoteMounts(),
       ]);
       grants = grantResult.grants.filter((grant) => !grant.revoked);
       tokens = tokenResult.tokens.filter((token) => !token.revoked);
+      const chainAllowed = new Set(
+        mountResult.mounts
+          .filter((mount) => mount.allow_chain_share)
+          .map((mount) => mount.root_id),
+      );
       roots = rootResult.roots.filter(
-        (root) => root.kind !== 'remote' || root.online !== false,
+        (root) =>
+          root.kind !== 'remote' ||
+          (root.online !== false && chainAllowed.has(root.id)),
       );
       if (grantRoot === null || !roots.some((root) => root.id === grantRoot)) {
         grantRoot = roots[0]?.id ?? null;
