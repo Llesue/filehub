@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -73,6 +73,69 @@ async fn client_for_mount(
     mount: &FederationMount,
 ) -> Result<PeerClient, AppError> {
     client_for_url(state, mount, &mount.base_url).await
+}
+
+/// Refresh the cached grant metadata (mode, label, chain flags) from the peer.
+/// Mounts are created with a snapshot of the grant; the source can change its
+/// `allow_chain_share` later without remounting.
+pub(crate) async fn refresh_mount_grant(
+    state: &Arc<AppState>,
+    mount: &FederationMount,
+) -> Result<(), AppError> {
+    let client = client_for_mount(state, mount).await?;
+    let value = client.grants().await.map_err(|error| error.into_app())?;
+    let Some(grant) = value
+        .get("grants")
+        .and_then(Value::as_array)
+        .and_then(|grants| {
+            grants
+                .iter()
+                .find(|grant| grant.get("id").and_then(Value::as_i64) == Some(mount.grant_id))
+        })
+    else {
+        return Err(AppError::NotFound);
+    };
+    let label = grant.get("label").and_then(Value::as_str);
+    let mode = grant.get("mode").and_then(Value::as_str).unwrap_or("ro");
+    let allow_chain_share = grant
+        .get("allow_chain_share")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chain_depth = grant
+        .get("chain_depth")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let chain_path = serde_json::to_string(
+        grant
+            .get("chain_path")
+            .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+            .unwrap_or(&json!([mount.peer_instance_id])),
+    )
+    .unwrap_or_else(|_| "[]".to_owned());
+    if label.is_some() || mode != mount.mode {
+        let _ = state
+            .db
+            .federation_update_mount_grant(mount.id, mount.user_id, label, Some(mode))
+            .await;
+    }
+    if mode != mount.mode {
+        let _ = state
+            .db
+            .federation_update_mount_mode(mount.id, mount.root_id, mode, mode != "rw")
+            .await;
+    }
+    state
+        .db
+        .federation_update_mount_chain(
+            mount.id,
+            mount.user_id,
+            allow_chain_share,
+            chain_depth,
+            &chain_path,
+        )
+        .await
+        .map_err(AppError::internal)?;
+    Ok(())
 }
 
 pub async fn client_for_root(
@@ -1266,16 +1329,43 @@ async fn mount_token_meta(
     Ok(meta)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MountListQuery {
+    refresh: Option<bool>,
+}
+
 pub async fn list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(query): Query<MountListQuery>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
-    let mounts = state
+    let mut mounts = state
         .db
         .federation_list_mounts(current.user.id)
         .await
         .map_err(AppError::internal)?;
+    if query.refresh.unwrap_or(false) {
+        let online: Vec<FederationMount> = mounts
+            .iter()
+            .filter(|mount| mount.last_error_code.is_none())
+            .cloned()
+            .collect();
+        let results = futures_util::future::join_all(
+            online.iter().map(|mount| refresh_mount_grant(&state, mount)),
+        )
+        .await;
+        for (mount, result) in online.iter().zip(results) {
+            if let Err(error) = result {
+                tracing::debug!(mount = mount.id, %error, "failed to refresh grant metadata");
+            }
+        }
+        mounts = state
+            .db
+            .federation_list_mounts(current.user.id)
+            .await
+            .map_err(AppError::internal)?;
+    }
     let mut items = Vec::new();
     for mount in mounts {
         schedule_capability_refresh(&state, &mount);
@@ -1687,6 +1777,7 @@ pub async fn test(
             .await;
     }
     if outcome.online {
+        let _ = refresh_mount_grant(&state, &mount).await;
         crate::federation::presence::ensure(&state, id);
     }
     Ok(Json(json!({

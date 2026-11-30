@@ -100,6 +100,13 @@ pub async fn create_grant(
             .await
             .map_err(AppError::internal)?
             .ok_or(AppError::GrantRevoked)?;
+        crate::federation::mounts::refresh_mount_grant(&state, &mount).await?;
+        let mount = state
+            .db
+            .federation_mount_by_root(root.id, current.user.id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::GrantRevoked)?;
         if !mount.allow_chain_share {
             return Err(AppError::ChainSharingDisabled);
         }

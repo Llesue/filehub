@@ -466,6 +466,29 @@ async fn run_once(
                                         mode,
                                     )
                                     .await;
+                                if let Some(mode) = mode {
+                                    let _ = state
+                                        .db
+                                        .federation_update_mount_mode(
+                                            mount.id,
+                                            mount.root_id,
+                                            mode,
+                                            mode != "rw",
+                                        )
+                                        .await;
+                                }
+                                if let Some(allow) =
+                                    value.get("allow_chain_share").and_then(Value::as_bool)
+                                {
+                                    let _ = state
+                                        .db
+                                        .federation_update_mount_allow_chain(
+                                            mount.id,
+                                            mount.user_id,
+                                            allow,
+                                        )
+                                        .await;
+                                }
                                 state.events.publish(
                                     "roots.changed",
                                     Some(mount.user_id),

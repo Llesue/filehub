@@ -123,7 +123,7 @@
         api.remoteGrants(),
         api.remoteTokens(),
         api.roots(),
-        api.remoteMounts(),
+        api.remoteMounts(true),
       ]);
       grants = grantResult.grants.filter((grant) => !grant.revoked);
       tokens = tokenResult.tokens.filter((token) => !token.revoked);

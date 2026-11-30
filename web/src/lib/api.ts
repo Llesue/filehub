@@ -779,8 +779,8 @@ export const api = {
     return `${BASE}/remote/mounts/${id}/avatar?v=${version}`;
   },
 
-  remoteMounts(): Promise<{ mounts: RemoteMount[] }> {
-    return request('/remote/mounts');
+  remoteMounts(refresh = false): Promise<{ mounts: RemoteMount[] }> {
+    return request(`/remote/mounts${refresh ? '?refresh=true' : ''}`);
   },
 
   remoteCreateMount(

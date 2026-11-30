@@ -120,6 +120,22 @@ impl Db {
         .await
     }
 
+    pub async fn federation_update_mount_allow_chain(
+        &self,
+        id: i64,
+        user_id: i64,
+        allow_chain_share: bool,
+    ) -> anyhow::Result<()> {
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE federation_mounts SET allow_chain_share = ?1                  WHERE id = ?2 AND user_id = ?3",
+                params![allow_chain_share as i64, id, user_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn federation_update_mount_chain(
         &self,
         id: i64,
