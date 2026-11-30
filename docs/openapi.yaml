@@ -1713,6 +1713,7 @@ paths:
                 path: { type: string }
                 label: { type: string }
                 mode: { type: string, enum: [ro, rw] }
+                allow_chain_share: { type: boolean }
       responses:
         '200': { description: OK }
   /api/v1/remote/grants/{id}:
@@ -1730,6 +1731,7 @@ paths:
               properties:
                 label: { type: string, maxLength: 64 }
                 mode: { type: string, enum: [ro, rw] }
+                allow_chain_share: { type: boolean }
       responses:
         '200': { description: OK }
     delete:
@@ -2007,6 +2009,11 @@ components:
         id: { type: integer, format: int64 }
         label: { type: string }
         mode: { type: string, enum: [ro, rw] }
+        allow_chain_share: { type: boolean }
+        chain_depth: { type: integer }
+        chain_path:
+          type: array
+          items: { type: string }
     RemoteMount:
       type: object
       properties:
@@ -2034,6 +2041,11 @@ components:
         state: { type: string, enum: [online, offline, token_invalid, grant_revoked, unsupported] }
         last_ok_at: { type: integer, format: int64, nullable: true }
         last_error: { type: string, nullable: true }
+        allow_chain_share: { type: boolean }
+        chain_depth: { type: integer }
+        chain_path:
+          type: array
+          items: { type: string }
         created_at: { type: integer, format: int64 }
     Error:
       type: object

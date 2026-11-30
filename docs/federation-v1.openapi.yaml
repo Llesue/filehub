@@ -80,6 +80,11 @@ components:
         id: { type: integer, format: int64 }
         label: { type: string }
         mode: { type: string, enum: [ro, rw] }
+        allow_chain_share: { type: boolean }
+        chain_depth: { type: integer }
+        chain_path:
+          type: array
+          items: { type: string }
 
     Entry:
       type: object
@@ -90,6 +95,10 @@ components:
         modified: { type: integer, format: int64 }
         mime_type: { type: string }
         has_preview: { type: boolean }
+        readable: { type: boolean }
+        writable: { type: boolean }
+        can_delete: { type: boolean }
+        hardlink_count: { type: integer, format: int64 }
 
     ListPage:
       type: object
@@ -529,6 +538,30 @@ paths:
                   cached: { type: integer }
                   skipped: { type: integer }
                   disabled: { type: boolean }
+
+  /zip:
+    post:
+      summary: 流式下载 ZIP
+      description: 由数据所在实例直接从本地文件生成 ZIP 流，链式分享只转发字节，不在中间实例落盘或重新压缩。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [grant, paths]
+              properties:
+                grant: { type: integer }
+                paths:
+                  type: array
+                  items: { type: string }
+                name: { type: string }
+      responses:
+        "200":
+          description: ZIP stream
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
 
   /unzip:
     post:
