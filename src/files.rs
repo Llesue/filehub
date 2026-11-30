@@ -174,7 +174,13 @@ async fn mark_shared_entries(
         .collect()
 }
 
-fn map_indexed_entry(entry: crate::db::IndexEntry, video_enabled: bool) -> fsops::Entry {
+fn map_indexed_entry(
+    entry: crate::db::IndexEntry,
+    video_enabled: bool,
+    readable: bool,
+    writable: bool,
+    can_delete: bool,
+) -> fsops::Entry {
     // Recompute preview support from the current settings so a stale indexed
     // flag cannot keep requesting thumbnails that are now disabled.
     let has_preview = !entry.is_dir && crate::thumbs::can_preview(&entry.name, video_enabled);
@@ -190,11 +196,44 @@ fn map_indexed_entry(entry: crate::db::IndexEntry, video_enabled: bool) -> fsops
         sha256: None,
         symlink_state: None,
         symlink_target: None,
-        readable: true,
-        writable: true,
-        can_delete: true,
+        readable,
+        writable,
+        can_delete,
         hardlink_count: 1,
     }
+}
+
+/// Index rows cache metadata, not permissions. Probing the returned page keeps
+/// read-only files and directories from advertising edit/delete actions.
+async fn map_indexed_entries(
+    base: std::path::PathBuf,
+    entries: Vec<crate::db::IndexEntry>,
+    video_enabled: bool,
+) -> Vec<fsops::Entry> {
+    let probes: Vec<(String, bool)> = entries
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.is_dir))
+        .collect();
+    let count = probes.len();
+    let permissions = tokio::task::spawn_blocking(move || {
+        let can_delete = fsops::directory_writable(&base) != Some(false);
+        probes
+            .into_iter()
+            .map(|(name, is_dir)| {
+                let (readable, writable) = fsops::entry_access(&base.join(name), is_dir);
+                (readable, writable, can_delete)
+            })
+            .collect::<Vec<(bool, bool, bool)>>()
+    })
+    .await
+    .unwrap_or_else(|_| vec![(true, false, false); count]);
+    entries
+        .into_iter()
+        .zip(permissions)
+        .map(|(entry, (readable, writable, can_delete))| {
+            map_indexed_entry(entry, video_enabled, readable, writable, can_delete)
+        })
+        .collect()
 }
 
 async fn attach_hashes(
@@ -349,10 +388,12 @@ pub async fn list(
                     .map_err(AppError::internal)?
                     && page_mtime == current_mtime
                 {
-                    let mut entries: Vec<fsops::Entry> = indexed_entries
-                        .into_iter()
-                        .map(|entry| map_indexed_entry(entry, video_enabled))
-                        .collect();
+                    let mut entries = map_indexed_entries(
+                        resolved.absolute.clone(),
+                        indexed_entries,
+                        video_enabled,
+                    )
+                    .await;
                     if query.sizes.unwrap_or(false) {
                         let (enriched, _) =
                             enrich_directory_sizes(&state, entries, &resolved.absolute).await?;
@@ -398,10 +439,12 @@ pub async fn list(
             .map_err(AppError::internal)?
         {
             if indexed_mtime == current_mtime {
-                let mut entries: Vec<fsops::Entry> = indexed_entries
-                    .into_iter()
-                    .map(|entry| map_indexed_entry(entry, video_enabled))
-                    .collect();
+                let mut entries = map_indexed_entries(
+                    resolved.absolute.clone(),
+                    indexed_entries,
+                    video_enabled,
+                )
+                .await;
                 if entries.is_empty() && offset == 0 {
                     let _ = state.db.mark_index_stale(&real_path).await;
                 } else {
@@ -3502,7 +3545,7 @@ async fn execute_remote_transfer(
     ctx: JobContext,
 ) -> Result<JobOutcome, AppError> {
     let (client, mount) =
-        crate::federation::mounts::client_for_root(&state, user_id, payload.source_root).await?;
+        crate::federation::mounts::client_for_write(&state, user_id, payload.source_root).await?;
     let dest = payload.dest_path.clone().unwrap_or_default();
     let body = json!({
         "grant": mount.grant_id,

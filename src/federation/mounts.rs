@@ -112,17 +112,19 @@ pub(crate) async fn refresh_mount_grant(
             .unwrap_or(&json!([mount.peer_instance_id])),
     )
     .unwrap_or_else(|_| "[]".to_owned());
-    if label.is_some() || mode != mount.mode {
+    if label.is_some() {
         let _ = state
             .db
-            .federation_update_mount_grant(mount.id, mount.user_id, label, Some(mode))
+            .federation_update_mount_grant(mount.id, mount.user_id, label, None)
             .await;
     }
-    if mode != mount.mode {
-        let _ = state
-            .db
-            .federation_update_mount_mode(mount.id, mount.root_id, mode, mode != "rw")
-            .await;
+    if let Some(change) = state
+        .db
+        .federation_apply_upstream_mode(mount.id, mount.user_id, mode)
+        .await
+        .map_err(AppError::internal)?
+    {
+        notify_grant_downgrades(state, mount.user_id, &change.downgraded_grants);
     }
     state
         .db
@@ -136,6 +138,23 @@ pub(crate) async fn refresh_mount_grant(
         .await
         .map_err(AppError::internal)?;
     Ok(())
+}
+
+/// Tell peers that mounted one of our grants that it became read-only.
+pub(crate) fn notify_grant_downgrades(
+    state: &Arc<AppState>,
+    user_id: i64,
+    grant_ids: &[i64],
+) {
+    for grant_id in grant_ids {
+        crate::federation::presence::notify_grant(
+            state,
+            user_id,
+            *grant_id,
+            "grant.updated",
+            json!({ "grant": grant_id, "mode": "ro" }),
+        );
+    }
 }
 
 pub async fn client_for_root(
@@ -157,6 +176,26 @@ pub async fn client_for_root(
         .federation_clients
         .lock()
         .insert(root_id, Arc::clone(&client));
+    Ok((client, mount))
+}
+
+/// Resolve a remote root for a write operation. A locally read-only mount is
+/// authoritative even when the upstream grant still allows writes.
+pub async fn client_for_write(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root_id: i64,
+) -> Result<(Arc<PeerClient>, FederationMount), AppError> {
+    let (client, mount) = client_for_root(state, user_id, root_id).await?;
+    let root = state
+        .db
+        .find_root(root_id, user_id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    if mount.mode != "rw" || root.read_only {
+        return Err(AppError::Forbidden);
+    }
     Ok((client, mount))
 }
 
@@ -1478,13 +1517,23 @@ pub(crate) async fn remove_mount(
         }
     }
     crate::federation::presence::stop(state, mount.id);
-    let deleted = state
+    let revoked_shares = state
         .db
         .federation_delete_mount(mount.id, user_id)
         .await
         .map_err(AppError::internal)?;
-    if deleted {
-        let _ = state.db.delete_root(mount.root_id, user_id).await;
+    let Some(revoked_shares) = revoked_shares else {
+        return Ok(false);
+    };
+    for share_id in revoked_shares {
+        state.events.publish(
+            "share.revoked",
+            Some(user_id),
+            json!({ "id": share_id }),
+        );
+        state
+            .events
+            .publish_share("share.revoked", share_id, json!({ "id": share_id }));
     }
     state.federation_clients.lock().remove(&mount.root_id);
     state.federation_streams.lock().remove(&mount.id);
@@ -1533,7 +1582,7 @@ pub(crate) async fn remove_mount(
             }),
         );
     }
-    Ok(deleted)
+    Ok(true)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1985,6 +2034,14 @@ pub async fn update_mode(
         .map_err(AppError::internal)?;
     if !changed {
         return Err(AppError::NotFound);
+    }
+    if request.mode == "ro" {
+        let downgraded = state
+            .db
+            .federation_downgrade_root(current.user.id, mount.root_id)
+            .await
+            .map_err(AppError::internal)?;
+        notify_grant_downgrades(&state, current.user.id, &downgraded);
     }
     state.events.publish(
         "roots.changed",

@@ -380,6 +380,29 @@ pub async fn update(
             "share would still be expired; set a new expiry or clear it",
         ));
     }
+    if request.read_only == Some(false)
+        && let Some((root_id, _)) = state
+            .db
+            .share_remote_source(share.id)
+            .await
+            .map_err(AppError::internal)?
+    {
+        let mount = state
+            .db
+            .federation_mount_by_root(root_id, current.user.id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::GrantRevoked)?;
+        let root = state
+            .db
+            .find_root(root_id, current.user.id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::GrantRevoked)?;
+        if mount.mode != "rw" || root.read_only {
+            return Err(AppError::Forbidden);
+        }
+    }
     let mut changed = false;
     if let Some(read_only) = request.read_only {
         changed |= state
@@ -665,7 +688,7 @@ pub async fn create_upload(
     }
     if let Some((root, base)) = remote_share_source(&state, &share).await? {
         let remote_dir = share_remote_path(&base, &path)?;
-        let (client, mount) = crate::federation::mounts::client_for_root(
+        let (client, mount) = crate::federation::mounts::client_for_write(
             &state,
             share.creator_id,
             root.id,
@@ -854,7 +877,7 @@ pub async fn upload_chunk(
             .await?
             .ok_or(AppError::NotFound)?;
         let (client, mount) =
-            crate::federation::mounts::client_for_root(&state, share.creator_id, root.id).await?;
+            crate::federation::mounts::client_for_write(&state, share.creator_id, root.id).await?;
         client
             .put_chunk(peer_id, index as u32, body.to_vec())
             .await
@@ -906,7 +929,7 @@ pub async fn complete_upload(
             .await?
             .ok_or(AppError::NotFound)?;
         let (client, _) =
-            crate::federation::mounts::client_for_root(&state, share.creator_id, root.id).await?;
+            crate::federation::mounts::client_for_write(&state, share.creator_id, root.id).await?;
         client
             .complete_upload(peer_id)
             .await

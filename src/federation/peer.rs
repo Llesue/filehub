@@ -834,7 +834,7 @@ pub async fn list(
     let path = query.path.unwrap_or_default();
     if let Some(remote) = remote_grant(&state, grant, false).await? {
         let remote_path = remote_path(&remote, &path)?;
-        return crate::federation::proxy::list(
+        let Json(mut value) = crate::federation::proxy::list(
             &state,
             grant.user_id,
             &remote.root,
@@ -845,7 +845,9 @@ pub async fn list(
             query.order.as_deref(),
             true,
         )
-        .await;
+        .await?;
+        value["path"] = json!(path);
+        return Ok(Json(value));
     }
     let resolved = resolve_grant(&state, grant, &path, false).await?;
     let sort = query.sort.unwrap_or_else(|| "name".to_owned());
@@ -1898,7 +1900,7 @@ pub async fn archive_zip(
     }
     if let Some(remote) = remote_grant(&state, grant, true).await? {
         let (client, mount) =
-            crate::federation::mounts::client_for_root(&state, grant.user_id, remote.root.id)
+            crate::federation::mounts::client_for_write(&state, grant.user_id, remote.root.id)
                 .await?;
         let dir = remote_path(&remote, &request.dir)?;
         let value = client
@@ -2006,9 +2008,9 @@ pub async fn unzip(
         return Err(AppError::TooManyRequests);
     }
     let grant = auth.grant(&state, request.grant).await?;
-    if let Some(remote) = remote_grant(&state, grant, false).await? {
+    if let Some(remote) = remote_grant(&state, grant, true).await? {
         let (client, mount) =
-            crate::federation::mounts::client_for_root(&state, grant.user_id, remote.root.id)
+            crate::federation::mounts::client_for_write(&state, grant.user_id, remote.root.id)
                 .await?;
         let path = remote_path(&remote, &request.path)?;
         let target = request

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::db::Root;
 use crate::error::AppError;
-use crate::federation::mounts::client_for_root;
+use crate::federation::mounts::{client_for_root, client_for_write};
 use crate::state::AppState;
 
 #[allow(clippy::too_many_arguments)]
@@ -124,13 +124,17 @@ async fn sync_mode(
         return;
     };
     let mode = if read_only { "ro" } else { "rw" };
-    if mode == mount.mode {
-        return;
-    }
-    let _ = state
+    if let Ok(Some(change)) = state
         .db
-        .federation_update_mount_mode(mount.id, mount.root_id, mode, read_only)
-        .await;
+        .federation_apply_upstream_mode(mount.id, mount.user_id, mode)
+        .await
+    {
+        crate::federation::mounts::notify_grant_downgrades(
+            state,
+            mount.user_id,
+            &change.downgraded_grants,
+        );
+    }
 }
 
 fn store_cache(state: &Arc<AppState>, key: crate::state::FederationCacheKey, value: Value) {
@@ -209,10 +213,20 @@ fn render_list(
         }
     }
     let total = entries.as_array().map(Vec::len).unwrap_or(0);
-    let read_only = value
-        .get("read_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(mount.mode != "rw");
+    let read_only = mount.mode != "rw"
+        || root.read_only
+        || value
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if read_only && let Some(array) = entries.as_array_mut() {
+        for entry in array {
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("writable".to_owned(), json!(false));
+                object.insert("can_delete".to_owned(), json!(false));
+            }
+        }
+    }
     Json(json!({
         "root": {
             "id": root.id,
@@ -221,7 +235,7 @@ fn render_list(
             "kind": root.kind,
             "mount_id": root.mount_id,
         },
-        "path": value.get("path").cloned().unwrap_or_else(|| json!(path)),
+        "path": path,
         "entries": entries,
         "next_cursor": value.get("next_cursor").cloned().unwrap_or(Value::Null),
         "stale": value.get("stale").and_then(Value::as_bool).unwrap_or(false),
@@ -247,10 +261,13 @@ pub async fn stat(
     path: &str,
 ) -> Result<Json<Value>, AppError> {
     let (client, mount) = client_for_root(state, user_id, root.id).await?;
-    let value = client
+    let mut value = client
         .stat(mount.grant_id, path)
         .await
         .map_err(|error| error.into_app())?;
+    if mount.mode != "rw" || root.read_only {
+        value["read_only"] = json!(true);
+    }
     Ok(Json(value))
 }
 
@@ -397,7 +414,7 @@ pub async fn mkdir(
     path: &str,
     name: &str,
 ) -> Result<Json<Value>, AppError> {
-    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let target = join_path(path, name);
     let value = client
         .write(
@@ -419,7 +436,7 @@ pub async fn touch(
     path: &str,
     name: &str,
 ) -> Result<Json<Value>, AppError> {
-    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let target = join_path(path, name);
     let value = client
         .write(
@@ -441,7 +458,7 @@ pub async fn rename(
     path: &str,
     name: &str,
 ) -> Result<Json<Value>, AppError> {
-    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let value = client
         .write(
             "POST",
@@ -461,7 +478,7 @@ pub async fn delete_many(
     root: &Root,
     paths: &[String],
 ) -> Result<Value, AppError> {
-    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let value = client
         .write(
             "POST",
@@ -491,7 +508,7 @@ pub async fn copy(
     dest: &str,
     overwrite: bool,
 ) -> Result<Json<Value>, AppError> {
-    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let value = client
         .write(
             "POST",
@@ -519,7 +536,7 @@ pub async fn move_items(
     dest: &str,
     overwrite: bool,
 ) -> Result<Json<Value>, AppError> {
-    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let value = client
         .write(
             "POST",
@@ -552,7 +569,7 @@ pub async fn create_upload(
     if_none_match: Option<&str>,
     mtime: Option<i64>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let value = client
         .create_upload(
             mount.grant_id,
@@ -628,7 +645,7 @@ pub async fn upload_chunk(
         .remote_upload_id
         .as_deref()
         .ok_or_else(|| AppError::internal(anyhow::anyhow!("missing remote upload id")))?;
-    let (client, _mount) = client_for_root(state, user_id, upload.root_id).await?;
+    let (client, _mount) = client_for_write(state, user_id, upload.root_id).await?;
     client
         .put_chunk(peer_id, index, body.to_vec())
         .await
@@ -654,7 +671,7 @@ pub async fn complete_upload(
         .remote_upload_id
         .as_deref()
         .ok_or_else(|| AppError::internal(anyhow::anyhow!("missing remote upload id")))?;
-    let (client, _mount) = client_for_root(state, user_id, upload.root_id).await?;
+    let (client, _mount) = client_for_write(state, user_id, upload.root_id).await?;
     let value = client
         .complete_upload(peer_id)
         .await
@@ -776,7 +793,7 @@ pub async fn archive_zip(
     paths: Vec<String>,
     name: String,
 ) -> Result<Value, AppError> {
-    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let value = match client
         .archive_zip(mount.grant_id, &dir, &paths, &name)
         .await
@@ -809,7 +826,7 @@ pub async fn unzip(
     path: &str,
     target: Option<&str>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let value = client
         .unzip(mount.grant_id, path, target)
         .await

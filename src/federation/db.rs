@@ -648,6 +648,13 @@ pub struct FederationMount {
     pub chain_path: String,
 }
 
+/// Result of intersecting a mount's local mode with the upstream grant.
+#[derive(Debug, Default)]
+pub struct MountModeChange {
+    pub mode_changed: bool,
+    pub downgraded_grants: Vec<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FederationMountToken {
     pub mount_id: i64,
@@ -1244,9 +1251,19 @@ impl Db {
         .await
     }
 
-    pub async fn federation_delete_mount(&self, id: i64, user_id: i64) -> anyhow::Result<bool> {
+    /// Remove a mount and its virtual root.
+    ///
+    /// Public shares keep a reference to the root without `ON DELETE CASCADE`,
+    /// so revoke and detach them first; otherwise the foreign key check aborts
+    /// the delete. Returns the revoked share ids so callers can notify viewers.
+    pub async fn federation_delete_mount(
+        &self,
+        id: i64,
+        user_id: i64,
+    ) -> anyhow::Result<Option<Vec<i64>>> {
         self.call(move |connection| {
-            let root_id: Option<i64> = connection
+            let transaction = connection.transaction()?;
+            let root_id: Option<i64> = transaction
                 .query_row(
                     "SELECT root_id FROM federation_mounts WHERE id = ?1 AND user_id = ?2",
                     params![id, user_id],
@@ -1254,13 +1271,27 @@ impl Db {
                 )
                 .optional()?;
             let Some(root_id) = root_id else {
-                return Ok(false);
+                return Ok(None);
             };
-            connection.execute(
+            let share_ids = {
+                let mut statement = transaction.prepare(
+                    "SELECT id FROM shares                      WHERE root_id = ?1 AND creator_id = ?2 AND revoked = 0",
+                )?;
+                let rows = statement
+                    .query_map(params![root_id, user_id], |row| row.get::<_, i64>(0))?;
+                rows.collect::<rusqlite::Result<Vec<i64>>>()?
+            };
+            transaction.execute(
+                "UPDATE shares SET revoked = 1, root_id = NULL \
+                 WHERE root_id = ?1 AND creator_id = ?2",
+                params![root_id, user_id],
+            )?;
+            transaction.execute(
                 "DELETE FROM user_roots WHERE id = ?1 AND user_id = ?2 AND kind = 'remote'",
                 params![root_id, user_id],
             )?;
-            Ok(true)
+            transaction.commit()?;
+            Ok(Some(share_ids))
         })
         .await
     }
@@ -1417,6 +1448,34 @@ impl Db {
     }
 }
 
+/// Downgrade grants and public shares derived from a remote root. Returns the
+/// grants that actually changed mode so their consumers can be notified.
+fn downgrade_root_downstream(
+    transaction: &rusqlite::Transaction<'_>,
+    user_id: i64,
+    root_id: i64,
+) -> rusqlite::Result<Vec<i64>> {
+    let ids = {
+        let mut statement = transaction.prepare(
+            "SELECT id FROM federation_grants \
+             WHERE user_id = ?1 AND root_id = ?2 AND revoked = 0 AND mode = 'rw'",
+        )?;
+        let rows = statement.query_map(params![user_id, root_id], |row| row.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    transaction.execute(
+        "UPDATE federation_grants SET mode = 'ro' \
+         WHERE user_id = ?1 AND root_id = ?2 AND revoked = 0 AND mode = 'rw'",
+        params![user_id, root_id],
+    )?;
+    transaction.execute(
+        "UPDATE shares SET read_only = 1 \
+         WHERE creator_id = ?1 AND root_id = ?2 AND revoked = 0 AND read_only = 0",
+        params![user_id, root_id],
+    )?;
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1547,26 +1606,77 @@ impl Db {
         .await
     }
 
-    pub async fn federation_update_mount_mode(
+    /// Apply the upstream grant mode without ever upgrading a locally
+    /// read-only mount. A write mode requires both sides to be writable.
+    ///
+    /// When the effective mode drops to read-only, every local grant and
+    /// public share derived from this root is downgraded in the same
+    /// transaction. The returned grant ids must be published to downstream
+    /// peers so their mounts follow.
+    pub async fn federation_apply_upstream_mode(
         &self,
         id: i64,
-        root_id: i64,
-        mode: &str,
-        read_only: bool,
-    ) -> anyhow::Result<()> {
-        let mode = mode.to_owned();
+        user_id: i64,
+        upstream_mode: &str,
+    ) -> anyhow::Result<Option<MountModeChange>> {
+        let upstream_mode = upstream_mode.to_owned();
         self.call(move |connection| {
             let transaction = connection.transaction()?;
+            let current: Option<(i64, String, i64)> = transaction
+                .query_row(
+                    "SELECT m.root_id, m.mode, r.read_only \
+                     FROM federation_mounts m JOIN user_roots r ON r.id = m.root_id \
+                     WHERE m.id = ?1 AND m.user_id = ?2",
+                    params![id, user_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((root_id, mode, read_only)) = current else {
+                return Ok(None);
+            };
+            let effective = if mode == "rw" && read_only == 0 && upstream_mode == "rw" {
+                "rw"
+            } else {
+                "ro"
+            };
+            let desired_read_only = (effective != "rw") as i64;
+            if effective == mode && desired_read_only == read_only {
+                return Ok(Some(MountModeChange::default()));
+            }
             transaction.execute(
-                "UPDATE federation_mounts SET mode = ?1 WHERE id = ?2",
-                params![mode, id],
+                "UPDATE federation_mounts SET mode = ?1 WHERE id = ?2 AND user_id = ?3",
+                params![effective, id, user_id],
             )?;
             transaction.execute(
-                "UPDATE user_roots SET read_only = ?1 WHERE id = ?2",
-                params![read_only as i64, root_id],
+                "UPDATE user_roots SET read_only = ?1 WHERE id = ?2 AND user_id = ?3",
+                params![desired_read_only, root_id, user_id],
             )?;
+            let downgraded_grants = if effective == "ro" {
+                downgrade_root_downstream(&transaction, user_id, root_id)?
+            } else {
+                Vec::new()
+            };
             transaction.commit()?;
-            Ok(())
+            Ok(Some(MountModeChange {
+                mode_changed: effective != mode,
+                downgraded_grants,
+            }))
+        })
+        .await
+    }
+
+    /// Downgrade every active grant and public share under a remote root.
+    /// Used when the local mount is switched to read-only by the user.
+    pub async fn federation_downgrade_root(
+        &self,
+        user_id: i64,
+        root_id: i64,
+    ) -> anyhow::Result<Vec<i64>> {
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let grants = downgrade_root_downstream(&transaction, user_id, root_id)?;
+            transaction.commit()?;
+            Ok(grants)
         })
         .await
     }

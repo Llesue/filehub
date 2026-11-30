@@ -312,13 +312,29 @@ pub async fn update_root(
         return Err(AppError::bad_request("alias is required"));
     }
 
+    let root = state
+        .db
+        .find_root(root_id, user_id)
+        .await
+        .map_err(AppError::internal)?;
+    let Some(root) = root else {
+        return Err(AppError::NotFound);
+    };
+    // A remote root's writability is derived from the mount mode, which is
+    // already intersected with the upstream grant. Do not let a generic root
+    // edit upgrade it behind the federation checks.
+    let read_only = if root.is_remote() {
+        root.read_only
+    } else {
+        request.read_only.unwrap_or(false)
+    };
     let updated = state
         .db
         .update_root(
             root_id,
             user_id,
             request.alias.trim(),
-            request.read_only.unwrap_or(false),
+            read_only,
             request.sort_order.unwrap_or(0),
         )
         .await

@@ -466,16 +466,21 @@ async fn run_once(
                                         mode,
                                     )
                                     .await;
-                                if let Some(mode) = mode {
-                                    let _ = state
+                                if let Some(mode) = mode
+                                    && let Ok(Some(change)) = state
                                         .db
-                                        .federation_update_mount_mode(
+                                        .federation_apply_upstream_mode(
                                             mount.id,
-                                            mount.root_id,
+                                            mount.user_id,
                                             mode,
-                                            mode != "rw",
                                         )
-                                        .await;
+                                        .await
+                                {
+                                    crate::federation::mounts::notify_grant_downgrades(
+                                        state,
+                                        mount.user_id,
+                                        &change.downgraded_grants,
+                                    );
                                 }
                                 if let Some(allow) =
                                     value.get("allow_chain_share").and_then(Value::as_bool)

@@ -760,7 +760,7 @@ pub(crate) fn io_error(error: std::io::Error) -> AppError {
 }
 
 #[cfg(unix)]
-fn entry_access(path: &Path, is_dir: bool) -> (bool, bool) {
+pub(crate) fn entry_access(path: &Path, is_dir: bool) -> (bool, bool) {
     use rustix::fs::{Access, access};
     let readable = if is_dir {
         access(path, Access::READ_OK | Access::EXEC_OK).is_ok()

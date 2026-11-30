@@ -10,7 +10,7 @@ use tokio_util::io::StreamReader;
 use crate::db::Root;
 use crate::error::AppError;
 use crate::federation::client::PeerClient;
-use crate::federation::mounts::client_for_root;
+use crate::federation::mounts::{client_for_root, client_for_write};
 use crate::files::TransferJobPayload;
 use crate::jobs::{JobContext, JobOutcome};
 use crate::state::AppState;
@@ -363,7 +363,7 @@ async fn copy_one(
     };
 
     let mut writer = if dest_root.is_remote() {
-        let (client, mount) = client_for_root(state, user_id, dest_root.id).await?;
+        let (client, mount) = client_for_write(state, user_id, dest_root.id).await?;
         let (parent, filename) = dest_relative
             .rsplit_once('/')
             .unwrap_or(("", dest_relative));
@@ -448,7 +448,7 @@ async fn ensure_destination_dir(
     relative: &str,
 ) -> Result<(), AppError> {
     if root.is_remote() {
-        let (client, mount) = client_for_root(state, user_id, root.id).await?;
+        let (client, mount) = client_for_write(state, user_id, root.id).await?;
         let result = client
             .write(
                 "POST",
@@ -476,7 +476,7 @@ async fn delete_sources(
     paths: &[String],
 ) -> Result<(), AppError> {
     if root.is_remote() {
-        let (client, mount) = client_for_root(state, user_id, root.id).await?;
+        let (client, mount) = client_for_write(state, user_id, root.id).await?;
         let value = client
             .write(
                 "POST",
