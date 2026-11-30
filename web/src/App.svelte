@@ -306,6 +306,7 @@
     error: string;
   } | null>(null);
   let shareTargets = $state<Entry[] | null>(null);
+  let shareCurrent = $state<{ root: number; path: string; name: string } | null>(null);
   let confirmState = $state<{
     title: string;
     message: string;
@@ -535,6 +536,15 @@
   const activeRemoteCaps = $derived(
     activeRoot?.kind === 'remote' ? (remoteCaps[activeRoot.id] ?? []) : null,
   );
+  const activeRemoteMount = $derived(
+    activeRootId === null ? null : (remoteMounts[activeRootId] ?? null),
+  );
+  const remoteShareAllowed = $derived(
+    activeRoot?.kind !== 'remote' ||
+      (activeRemoteMount !== null &&
+        activeRemoteMount.allow_chain_share &&
+        !remoteStateBadge(activeRoot)),
+  );
   function remoteCan(capability: string): boolean {
     return (
       activeRemoteCaps === null ||
@@ -560,6 +570,24 @@
     if (mount && mount.state !== 'online') return remoteStateLabel(mount.state);
     if (root.online === false) return t($language, '离线');
     return null;
+  }
+
+  function shareCurrentFolder(): void {
+    if (activeRootId === null || !activeRoot) return;
+    if (!remoteShareAllowed) {
+      showToast(
+        activeRoot.kind === 'remote'
+          ? t($language, '上游未允许链式分享，无法创建分享')
+          : t($language, '当前目录暂不可分享'),
+      );
+      return;
+    }
+    const path = currentPath;
+    const name = path
+      ? (path.split('/').filter(Boolean).pop() ?? rootLabel(activeRoot.alias))
+      : rootLabel(activeRoot.alias);
+    blankMenu = null;
+    shareCurrent = { root: activeRootId, path, name };
   }
 
   function openRemoteRoot(root: Root): void {
@@ -3175,6 +3203,16 @@
       void openEditor(entry);
     }
     if (action === 'share') {
+      if (activeRoot?.kind === 'remote') {
+        if (!remoteShareAllowed) {
+          showToast(t($language, '上游未允许链式分享，无法创建分享'));
+          return;
+        }
+        if (targets.length !== 1) {
+          showToast(t($language, '远程目录一次只能分享一项'));
+          return;
+        }
+      }
       if (targets.length > 1 && targets.some((item) => item.is_dir)) {
         showToast(t($language, '目录请单独分享'));
         return;
@@ -6175,7 +6213,7 @@
           >{t($language, '解压')}</button
         >
       {/if}
-      {#if activeRoot?.kind !== 'remote'}
+      {#if remoteShareAllowed}
         <button type="button" role="menuitem" onclick={() => runContextAction('share')}
           >{t($language, '分享')}</button
         >
@@ -6306,6 +6344,11 @@
             blankMenu = null;
             dirStatsOpen = true;
           }}>{t($language, '目录概览')}</button
+        >
+      {/if}
+      {#if remoteShareAllowed}
+        <button type="button" role="menuitem" onclick={shareCurrentFolder}
+          >{t($language, '分享当前目录')}</button
         >
       {/if}
       {#if terminalAvailable}
@@ -6520,6 +6563,17 @@
       isDir={searchShareTarget.is_dir}
       {csrf}
       onClose={() => (searchShareTarget = null)}
+    />
+  {/if}
+
+  {#if shareCurrent}
+    <ShareDialog
+      root={shareCurrent.root}
+      paths={[shareCurrent.path]}
+      name={shareCurrent.name}
+      isDir={true}
+      {csrf}
+      onClose={() => (shareCurrent = null)}
     />
   {/if}
 

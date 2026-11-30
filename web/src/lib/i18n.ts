@@ -495,6 +495,11 @@ const en: Record<string, string> = {
   '30 天': '30 days',
   '90 天': '90 days',
   只读分享: 'Read-only share',
+  分享当前目录: 'Share current folder',
+  远程目录一次只能分享一项: 'Remote directories can only be shared one item at a time',
+  '上游未允许链式分享，无法创建分享':
+    'The upstream grant does not allow chained sharing, so it cannot be shared',
+  当前目录暂不可分享: 'The current folder cannot be shared right now',
   创建分享: 'Create share',
   编辑分享: 'Edit share',
 
