@@ -4650,12 +4650,12 @@
               ondragend={onRootDragEnd}
             >
               <Icon name="folder" size={18} />
-              <span class="nav-label">{rootLabel(root.alias)}</span>
               {#if root.shared}
                 <span class="nav-shared" title={t($language, '已共享给远程实例')}>
-                  <Icon name="share" size={13} />
+                  <Icon name="share" size={14} />
                 </span>
               {/if}
+              <span class="nav-label">{rootLabel(root.alias)}</span>
               {#if root.read_only}
                 <span class="nav-readonly" title={t($language, '目录已设为只读')}
                   >{t($language, '只读')}</span
@@ -5645,9 +5645,10 @@
                                     />
                                   </span>
                                 {/if}
+                                {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
                                 <span class="name-stem">{nameParts.stem}</span><span
                                   class="name-ext">{nameParts.ext}</span
-                                >{#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={13} /></span>{/if}
+                                >
                               </span>
                             </td>
                             <td
@@ -5802,13 +5803,14 @@
                               >
                                 <Icon
                                   name={entry.symlink_state === 'ok' ? 'link' : 'unlink'}
-                                  size={13}
+                                  size={14}
                                 />
                               </span>
                             {/if}
+                            {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
                             <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
                               >{nameParts.ext}</span
-                            >{#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={13} /></span>{/if}
+                            >
                           </span>
                           <span class="card-meta">
                             <span title={absoluteDate(entry.modified)}
@@ -5916,13 +5918,14 @@
                                 >
                                   <Icon
                                     name={entry.symlink_state === 'ok' ? 'link' : 'unlink'}
-                                    size={13}
+                                    size={14}
                                   />
                                 </span>
                               {/if}
+                              {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
                               <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
                                 >{nameParts.ext}</span
-                              >{#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={13} /></span>{/if}
+                              >
                             </span>
                             <span class="tile-meta">
                               <span title={absoluteDate(entry.modified)}
@@ -6888,9 +6891,15 @@
     color: var(--text-2);
   }
 
+  .nav-shared :global(svg),
+  .shared-mark :global(svg) {
+    transform: scale(0.86);
+    transform-origin: center;
+  }
+
   .shared-mark {
     display: inline-flex;
-    margin-left: 4px;
+    margin-right: 4px;
     color: var(--text-2);
     vertical-align: middle;
   }
