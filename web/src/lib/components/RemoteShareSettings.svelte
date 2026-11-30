@@ -40,6 +40,13 @@
   let grantMode = $state<'ro' | 'rw'>('ro');
   let grantChain = $state(false);
   let grantPickerOpen = $state(false);
+  let grantRootReadOnly = $derived(
+    roots.find((root) => root.id === grantRoot)?.read_only === true,
+  );
+
+  $effect(() => {
+    if (grantRootReadOnly && grantMode === 'rw') grantMode = 'ro';
+  });
 
   let tokenOpen = $state(false);
   let tokenName = $state('');
@@ -614,7 +621,15 @@
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
         <header><h2>{t($language, '添加授权目录')}</h2></header>
         <label class="field"><span>{t($language, '根目录')}</span>
-          <select bind:value={grantRoot} onchange={() => { grantPath = ''; }}>
+          <select
+            value={grantRoot}
+            onchange={(event) => {
+              const value = Number(event.currentTarget.value);
+              grantRoot = value;
+              grantPath = '';
+              if (roots.find((root) => root.id === value)?.read_only) grantMode = 'ro';
+            }}
+          >
             {#each roots as root (root.id)}<option value={root.id}>{root.alias}</option>{/each}
           </select>
         </label>
@@ -652,11 +667,14 @@
           <input bind:value={grantLabel} />
         </label>
         <label class="field"><span>{t($language, '权限')}</span>
-          <select bind:value={grantMode}>
+          <select bind:value={grantMode} disabled={grantRootReadOnly || busy}>
             <option value="ro">{t($language, '只读')}</option>
-            <option value="rw">{t($language, '读写')}</option>
+            <option value="rw" disabled={grantRootReadOnly}>{t($language, '读写')}</option>
           </select>
         </label>
+        {#if grantRootReadOnly}
+          <p class="hint">{t($language, '上游目录只读，只能创建只读授权。')}</p>
+        {/if}
         <label class="check-row">
           <input type="checkbox" bind:checked={grantChain} />
           <span>{t($language, '允许链式分享')}</span>
