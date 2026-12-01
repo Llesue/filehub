@@ -11,6 +11,7 @@
 - Mount details show whether chained sharing is allowed and the source chain; administrators can set the maximum chained depth.
 - Linux: `filehub setup` creates the service user, directories and config, installs the binary and starts a generated systemd unit; `filehub service start|stop|restart|status` wrap `systemctl` and never daemonize on their own.
 - Linux upgrades back up the binary and database, validate the new build with `--check-config`, wait for `/healthz`, and roll back automatically when the new version cannot start.
+- Linux `setup`/`service install` only accept a successful `/healthz` payload from FileHub itself, so another process holding the port cannot mask a failed start.
 
 ### Fixed
 

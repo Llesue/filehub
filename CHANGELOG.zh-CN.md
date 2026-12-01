@@ -11,6 +11,7 @@
 - 挂载详情显示是否允许链式分享和来源链；管理员可以设置最大链式深度。
 - Linux：`filehub setup` 创建服务用户、目录和配置，安装二进制并启动生成的 systemd unit；`filehub service start|stop|restart|status` 是 `systemctl` 的薄封装，不会自己 daemon 化。
 - Linux 升级会备份旧二进制和数据库，用 `--check-config` 校验新版本，等待 `/healthz`，启动失败自动回滚。
+- Linux `setup`/`service install` 只认 FileHub 自己返回的 `/healthz` 内容，端口被其他进程占用时不会误判为启动成功。
 
 ### 修复
 

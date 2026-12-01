@@ -7,6 +7,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
@@ -288,7 +289,46 @@ fn wait_active() -> anyhow::Result<()> {
     bail!("服务没有在 {ACTIVE_BUDGET:?} 内进入 active，查看日志：journalctl -u {UNIT_NAME} -n 50")
 }
 
-/// TCP probe used after installing or upgrading.
+fn health_ok(target: std::net::SocketAddr) -> bool {
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&target, Duration::from_secs(2))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let host = match target.ip() {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    let request = format!(
+        "GET /healthz HTTP/1.0\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
+        target.port()
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    for _ in 0..8 {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                response.extend_from_slice(&buffer[..read]);
+                if response.len() >= 512 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&response);
+    let status_ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
+    // A TCP connect is not enough: another process may own the port. Require
+    // the FileHub health payload before declaring the service healthy.
+    status_ok && text.contains("\"service\":\"filehub\"")
+}
+
+/// HTTP probe used after installing or upgrading.
 pub fn wait_health(listen: std::net::SocketAddr) -> bool {
     let target = if listen.ip().is_unspecified() {
         std::net::SocketAddr::new(
@@ -304,7 +344,7 @@ pub fn wait_health(listen: std::net::SocketAddr) -> bool {
     };
     let deadline = Instant::now() + HEALTH_BUDGET;
     while Instant::now() < deadline {
-        if std::net::TcpStream::connect_timeout(&target, Duration::from_secs(1)).is_ok() {
+        if health_ok(target) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(300));
