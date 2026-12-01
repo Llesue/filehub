@@ -1436,7 +1436,7 @@
   let dragOverRootId = $state<number | null>(null);
   let reorderingRoots = $state(false);
   let rootDragSnapshot: Root[] | null = null;
-  let rootDropCommitted = false;
+  let rootDragOrder: number[] | null = null;
   let rootReorderReady = true;
   let rootReorderFrame: number | null = null;
   const rootFlip = { duration: 160, easing: cubicOut };
@@ -1454,7 +1454,7 @@
     draggingRootId = root.id;
     draggingGroup = group;
     rootDragSnapshot = [...roots];
-    rootDropCommitted = false;
+    rootDragOrder = rootsForGroup(group).map((item) => item.id);
     rootReorderReady = true;
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
@@ -1512,32 +1512,34 @@
 
   function onRootDragEnd(): void {
     const snapshot = rootDragSnapshot;
-    const committed = rootDropCommitted;
+    const group = draggingGroup;
+    const before = rootDragOrder;
+    const after = group ? rootsForGroup(group).map((item) => item.id) : null;
     draggingRootId = null;
     dragOverRootId = null;
     draggingGroup = null;
     rootDragSnapshot = null;
-    rootDropCommitted = false;
+    rootDragOrder = null;
     if (rootReorderFrame !== null) {
       cancelAnimationFrame(rootReorderFrame);
       rootReorderFrame = null;
     }
     rootReorderReady = true;
-    if (!committed && snapshot) roots = snapshot;
+    if (!snapshot || !group || !before || !after) {
+      if (snapshot) roots = snapshot;
+      return;
+    }
+    // Persist whenever the visible group order changed. Waiting for a drop on
+    // a *different* row skipped the save when the list had already moved the
+    // dragged row under the pointer, so a refresh restored the old order.
+    if (after.length === before.length && after.every((id, index) => id === before[index])) {
+      return;
+    }
+    void persistRootOrder(after, snapshot);
   }
 
-  function onRootDrop(event: DragEvent, target: Root, group: RootGroup): void {
+  function onRootDrop(event: DragEvent): void {
     event.preventDefault();
-    const moved = draggingRootId !== null && draggingRootId !== target.id;
-    const order = rootsForGroup(group).map((root) => root.id);
-    const snapshot = rootDragSnapshot;
-    rootDropCommitted = true;
-    draggingRootId = null;
-    dragOverRootId = null;
-    draggingGroup = null;
-    rootDragSnapshot = null;
-    if (!moved) return;
-    void persistRootOrder(order, snapshot);
   }
 
   async function persistRootOrder(ids: number[], snapshot: Root[] | null): Promise<void> {
@@ -2241,6 +2243,10 @@
     if (error instanceof ApiError && error.code === 'REMOTE_OFFLINE') {
       showToast(t($language, '远程目录已离线，暂时无法访问'));
       void refreshRootStatus();
+      return;
+    }
+    if (error instanceof ApiError && error.code === 'REMOTE_TIMEOUT') {
+      showToast(t($language, '远程操作超时，请重试'));
       return;
     }
     if (error instanceof ApiError && error.status === 401) {
@@ -3432,6 +3438,8 @@
     switch (code) {
       case 'REMOTE_OFFLINE':
         return t($language, '远程实例离线，无法完成传输');
+      case 'REMOTE_TIMEOUT':
+        return t($language, '远程传输超时，请检查网络后重试');
       case 'REMOTE_TOKEN_INVALID':
         return t($language, '远程令牌已失效，请重新连接');
       case 'REMOTE_GRANT_REVOKED':
@@ -4770,7 +4778,7 @@
               ondragleave={() => {
                 if (dragOverRootId === root.id) dragOverRootId = null;
               }}
-              ondrop={(event) => onRootDrop(event, root, 'local')}
+              ondrop={onRootDrop}
               ondragend={onRootDragEnd}
             >
               <Icon name="folder" size={18} />
@@ -4809,7 +4817,7 @@
                 ondragleave={() => {
                   if (dragOverRootId === root.id) dragOverRootId = null;
                 }}
-                ondrop={(event) => onRootDrop(event, root, 'online')}
+                ondrop={onRootDrop}
                 ondragend={onRootDragEnd}
               >
                 {#if remote?.avatar_version && !avatarFailures[`${root.id}:${remote?.avatar_version ?? 0}`]}
@@ -4878,7 +4886,7 @@
                   ondragleave={() => {
                     if (dragOverRootId === root.id) dragOverRootId = null;
                   }}
-                  ondrop={(event) => onRootDrop(event, root, 'offline')}
+                  ondrop={onRootDrop}
                   ondragend={onRootDragEnd}
                 >
                   {#if remote?.avatar_version && !avatarFailures[`${root.id}:${remote?.avatar_version ?? 0}`]}

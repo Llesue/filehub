@@ -37,6 +37,8 @@ pub enum AppError {
     RemoteGrantRevoked,
     #[error("remote server is unreachable")]
     RemoteOffline,
+    #[error("remote server timed out")]
+    RemoteTimeout,
     #[error("setup required")]
     SetupRequired,
     #[error("too many requests")]
@@ -144,6 +146,7 @@ impl AppError {
             Self::RemoteTokenInvalid => "REMOTE_TOKEN_INVALID",
             Self::RemoteGrantRevoked => "REMOTE_GRANT_REVOKED",
             Self::RemoteOffline => "REMOTE_OFFLINE",
+            Self::RemoteTimeout => "REMOTE_TIMEOUT",
             Self::Internal(_) => "INTERNAL_ERROR",
         }
     }
@@ -314,6 +317,11 @@ impl IntoResponse for AppError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "REMOTE_OFFLINE",
                 "Remote server is unreachable".to_owned(),
+            ),
+            Self::RemoteTimeout => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "REMOTE_TIMEOUT",
+                "Remote server timed out".to_owned(),
             ),
             Self::Internal(err) => {
                 tracing::error!(error = %err, "internal server error");

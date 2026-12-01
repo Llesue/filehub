@@ -269,7 +269,7 @@ paths:
       description: |
         响应包含 `read_only` 与 `read_only_reason`。`read_only_reason` 为 `policy`（root 或可信链接配置只读）或 `filesystem`（服务进程没有当前目录的写权限），两者皆无时为 `null`。写入只读目录返回 `403 PERMISSION_DENIED`（文件系统）或 `403 FORBIDDEN`（策略）。
         传入 `focus` 时按当前排序定位该名称，返回目标所在页，并附带 `focus_index`、`focus_offset`、`total`；目标不存在返回 `404`。`focus` 不能与 `cursor` 同时使用。
-        远程根不可达时返回 `503 REMOTE_OFFLINE`；对端返回的 4xx 保持原状态码，不转换为 503。
+        远程根不可达时返回 `503 REMOTE_OFFLINE`；对端超时返回 `504 REMOTE_TIMEOUT`；对端返回的 4xx 保持原状态码，不转换为 503。
       parameters:
         - { name: root, in: query, required: true, schema: { type: integer, format: int64 } }
         - { name: path, in: query, schema: { type: string, default: '' } }

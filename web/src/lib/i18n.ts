@@ -381,6 +381,8 @@ const en: Record<string, string> = {
   复制失败: 'Copy failed',
   传输失败: 'Transfer failed',
   '远程实例离线，无法完成传输': 'The remote instance is offline; the transfer cannot complete.',
+  '远程传输超时，请检查网络后重试': 'The remote transfer timed out; check the network and try again',
+  '远程操作超时，请重试': 'The remote operation timed out; try again',
   '远程令牌已失效，请重新连接': 'The remote token is no longer valid. Reconnect the instance.',
   '远端授权已被撤销': 'The remote grant has been revoked.',
   '对端不支持该操作': 'The peer does not support this operation.',

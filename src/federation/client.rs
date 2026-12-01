@@ -27,6 +27,7 @@ impl PeerError {
         match self.code.as_str() {
             "TOKEN_REVOKED" | "TOKEN_EXPIRED" => AppError::RemoteTokenInvalid,
             "GRANT_REVOKED" => AppError::RemoteGrantRevoked,
+            "PEER_TIMEOUT" => AppError::RemoteTimeout,
             "REMOTE_ROOT_UNSUPPORTED" => AppError::RemoteUnsupported,
             "REMOTE_OFFLINE" => AppError::RemoteOffline,
             _ => match self.status {
@@ -48,6 +49,10 @@ pub struct PeerClient {
     base: String,
     token: Option<String>,
     http: reqwest::Client,
+    /// Streaming client: no total request timeout, only an idle timeout, so a
+    /// multi-gigabyte download is not killed at 30s/600s while it is making
+    /// progress. A stalled connection still fails after `read_timeout`.
+    stream: reqwest::Client,
 }
 
 impl PeerClient {
@@ -65,10 +70,18 @@ impl PeerClient {
             .user_agent("FileHub")
             .resolve(host, SocketAddr::new(ip, port))
             .build()?;
+        let stream = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(180))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("FileHub")
+            .resolve(host, SocketAddr::new(ip, port))
+            .build()?;
         Ok(Self {
             base: base_url.trim_end_matches('/').to_owned(),
             token: token.map(str::to_owned),
             http,
+            stream,
         })
     }
 
@@ -203,11 +216,7 @@ impl PeerClient {
         headers: &HeaderMap,
     ) -> Result<reqwest::Response, PeerError> {
         let mut request = self
-            .auth(
-                self.http
-                    .get(self.endpoint("/download"))
-                    .timeout(Duration::from_secs(600)),
-            )
+            .auth(self.stream.get(self.endpoint("/download")))
             .query(&[
                 ("grant", grant.to_string()),
                 ("path", path.to_owned()),
@@ -517,40 +526,66 @@ impl PeerClient {
     }
 
     pub async fn put_chunk(&self, id: &str, index: u32, body: Vec<u8>) -> Result<(), PeerError> {
-        let request = self
-            .auth(
-                self.http
-                    .put(self.endpoint(&format!("/uploads/{id}/chunks/{index}"))),
-            )
-            .header(
-                "idempotency-key",
-                format!("fh_{}", crate::auth::random_token(16)),
-            )
-            .body(body);
-        let response = request.send().await.map_err(|error| PeerError {
-            status: 0,
-            code: "PEER_UNREACHABLE".to_owned(),
-            message: error.to_string(),
-        })?;
-        if response.status().is_success() {
-            return Ok(());
+        // A chained upload waits for the next hop to store the chunk, so a
+        // slow link can easily need more than the default request timeout.
+        // The peer tracks chunk indices, so retrying is safe and idempotent.
+        let mut last = None;
+        for attempt in 0..3_u32 {
+            let request = self
+                .auth(
+                    self.http
+                        .put(self.endpoint(&format!("/uploads/{id}/chunks/{index}")))
+                        .timeout(Duration::from_secs(120)),
+                )
+                .header(
+                    "idempotency-key",
+                    format!("fh_{}", crate::auth::random_token(16)),
+                )
+                .body(body.clone());
+            match request.send().await {
+                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response) => {
+                    let status = response.status();
+                    let payload = response.bytes().await.unwrap_or_default();
+                    let payload: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+                    let error = PeerError {
+                        status: status.as_u16(),
+                        code: payload
+                            .pointer("/error/code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("PEER_ERROR")
+                            .to_owned(),
+                        message: payload
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("peer chunk upload failed")
+                            .to_owned(),
+                    };
+                    if !status.is_server_error() || attempt >= 2 {
+                        return Err(error);
+                    }
+                    last = Some(error);
+                }
+                Err(error) => {
+                    let timed_out = error.is_timeout();
+                    last = Some(PeerError {
+                        status: 0,
+                        code: if timed_out {
+                            "PEER_TIMEOUT"
+                        } else {
+                            "PEER_UNREACHABLE"
+                        }
+                        .to_owned(),
+                        message: error.to_string(),
+                    });
+                    if attempt >= 2 {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt + 1))).await;
         }
-        let status = response.status();
-        let body = response.bytes().await.unwrap_or_default();
-        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        Err(PeerError {
-            status: status.as_u16(),
-            code: body
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .unwrap_or("PEER_ERROR")
-                .to_owned(),
-            message: body
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("peer chunk upload failed")
-                .to_owned(),
-        })
+        Err(last.unwrap_or_else(|| PeerError::transport("chunk upload failed")))
     }
 
     pub async fn complete_upload(&self, id: &str) -> Result<Value, PeerError> {
@@ -599,6 +634,16 @@ impl PeerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeouts_are_not_reported_as_offline() {
+        let timeout = PeerError {
+            status: 0,
+            code: "PEER_TIMEOUT".to_owned(),
+            message: "operation timed out".to_owned(),
+        };
+        assert!(matches!(timeout.into_app(), AppError::RemoteTimeout));
+    }
 
     #[test]
     fn peer_auth_failures_stay_remote() {

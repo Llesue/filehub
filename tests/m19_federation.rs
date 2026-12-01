@@ -1741,7 +1741,7 @@ async fn presence_close_keeps_the_mount_online() {
 }
 
 #[tokio::test]
-async fn revoked_grant_keeps_the_mount_and_marks_it_revoked() {
+async fn revoked_grant_removes_the_mount_on_the_next_health_check() {
     let peer = start().await;
     let mount_instance = start().await;
 
@@ -1812,30 +1812,14 @@ async fn revoked_grant_keeps_the_mount_and_marks_it_revoked() {
     )
     .await;
     let roots = json_body(roots).await;
-    let root = roots["roots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|root| root["id"] == root_id)
-        .expect("a revoked grant must not delete the user's mount");
-    assert_eq!(root["online"], false);
-
-    let mounts = send(
-        &mount_instance.router,
-        Method::GET,
-        "/api/v1/remote/mounts",
-        Some(&mount_instance.cookie),
-        None,
-    )
-    .await;
-    let mounts = json_body(mounts).await;
-    let mount = mounts["mounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|mount| mount["id"] == mount_id)
-        .expect("mount row should still exist");
-    assert_eq!(mount["state"], "grant_revoked");
+    assert!(
+        !roots["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|root| root["id"] == root_id),
+        "a confirmed revocation should remove the remote root: {roots:?}"
+    );
 }
 
 #[tokio::test]
@@ -3474,8 +3458,7 @@ async fn remote_list_shows_valid_symlinks_and_hides_broken_ones() {
     );
 }
 
-/// A revoked upstream keeps the mount row but must stop reporting it online.
-async fn wait_mount_revoked(app: &Instance, mount_id: i64) -> bool {
+async fn wait_mount_gone(app: &Instance, mount_id: i64) -> bool {
     for _ in 0..80 {
         let list = send(
             &app.router,
@@ -3487,13 +3470,12 @@ async fn wait_mount_revoked(app: &Instance, mount_id: i64) -> bool {
         .await;
         if list.status() == StatusCode::OK {
             let body = json_body(list).await;
-            if body["mounts"].as_array().unwrap().iter().any(|item| {
-                item["id"] == mount_id
-                    && matches!(
-                        item["state"].as_str(),
-                        Some("grant_revoked" | "token_invalid" | "offline")
-                    )
-            }) {
+            if !body["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == mount_id)
+            {
                 return true;
             }
         }
@@ -3619,9 +3601,15 @@ async fn disabling_chain_revokes_downstream_mounts() {
         json!({}),
     )
     .await;
-    assert_eq!(tested.status(), StatusCode::OK);
+    // The presence event may already have removed A's mount, in which case the
+    // probe correctly answers 404.
     assert!(
-        wait_mount_revoked(&a, mount_a).await,
+        matches!(tested.status(), StatusCode::OK | StatusCode::NOT_FOUND),
+        "unexpected probe status: {}",
+        tested.status()
+    );
+    assert!(
+        wait_mount_gone(&a, mount_a).await,
         "A's mount should be revoked when C disables chaining"
     );
     let grants = send(

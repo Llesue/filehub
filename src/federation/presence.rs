@@ -438,29 +438,22 @@ async fn run_once(
                                 crate::federation::mounts::refresh_capabilities_now(state, mount);
                             }
                             "grant.revoked" | "token.revoked" | "token.rotated" => {
-                                // Keep the mount and mark it: deleting it here
-                                // lost the user's setup on a single pushed
-                                // event. Downstream grants are revoked so the
-                                // chain stops serving immediately.
+                                // The peer explicitly revoked the grant or the
+                                // token, so the mount can never work again:
+                                // remove it and revoke anything we shared
+                                // through it (remove_mount does both).
                                 let grant_revoked = value.get("type").and_then(Value::as_str)
                                     == Some("grant.revoked");
-                                let (code, message) = if grant_revoked {
-                                    ("GRANT_REVOKED", "the shared grant was revoked")
+                                let reason = if grant_revoked {
+                                    "GRANT_REVOKED"
                                 } else {
-                                    ("TOKEN_REVOKED", "the access token was revoked")
+                                    "TOKEN_REVOKED"
                                 };
-                                let _ = mark(
-                                    state,
-                                    mount,
-                                    false,
-                                    Some(message),
-                                    Some(code),
-                                )
-                                .await;
-                                let _ = crate::federation::mounts::revoke_mount_downstream(
+                                let _ = crate::federation::mounts::remove_mount(
                                     state,
                                     mount.user_id,
-                                    mount.root_id,
+                                    mount,
+                                    Some(reason),
                                 )
                                 .await;
                                 return Ok(());

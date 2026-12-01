@@ -21,7 +21,9 @@ const MAX_DEPTH: usize = 64;
 /// flight, so per-request latency (auth, SQLite progress, file open/seek) does
 /// not cap throughput. The peer writes chunks by offset and tracks them in a
 /// bitmap, so completion order does not matter.
-const UPLOAD_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+// Keep the in-flight window small: chained uploads wait for the next hop, and
+// 8 MB chunks x 3 exceeded the request timeout on ~1 MB/s links.
+const UPLOAD_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 const UPLOAD_CONCURRENCY: usize = 3;
 const COPY_BUFFER: usize = 256 * 1024;
 

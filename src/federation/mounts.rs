@@ -1188,31 +1188,16 @@ async fn refresh_mount_health(
             .and_then(|grants| grant_for(grants, mount.grant_id))
             .is_none()
         {
-            // Keep the mount row: silently deleting the user's mount made the
-            // sidebar entry vanish after a peer hiccup. Mark it revoked so the
-            // badge explains what happened and the user can decide to unmount
-            // or re-auth.
+            // The token authenticated but the grant is gone: this is a
+            // confirmed revocation, not a transient failure. Remove the mount
+            // so the sidebar does not keep a directory that can never work.
+            // Transient failures never reach this branch.
             let code = "GRANT_REVOKED";
             let message = "the shared grant is no longer available";
-            let _ = revoke_mount_downstream(state, mount.user_id, mount.root_id).await;
-            notify_downstream_root_state(state, mount, false, Some(code), Some(message)).await;
-            state
-                .db
-                .federation_update_mount_state(mount.id, false, Some(message), Some(code))
-                .await
-                .map_err(AppError::internal)?;
-            state.events.publish(
-                "roots.changed",
-                Some(mount.user_id),
-                json!({
-                    "user_id": mount.user_id,
-                    "root_id": mount.root_id,
-                    "online": false,
-                }),
-            );
+            let _ = remove_mount(state, mount.user_id, mount, Some(code)).await;
             return Ok(HealthOutcome {
                 online: false,
-                removed: false,
+                removed: true,
                 code: Some(code.to_owned()),
                 message: Some(message.to_owned()),
                 active_url: None,
@@ -1339,27 +1324,13 @@ async fn refresh_mount_health(
             .map(|check| check.code.clone())
             .or_else(|| code.clone())
             .unwrap_or_else(|| "GRANT_REVOKED".to_owned());
-        // Same rule as above: keep the mount, mark it, and revoke anything we
-        // were sharing through it. Automatic deletion lost the user's setup.
-        let _ = revoke_mount_downstream(state, mount.user_id, mount.root_id).await;
-        notify_downstream_root_state(state, mount, false, Some(&reason), message.as_deref()).await;
-        state
-            .db
-            .federation_update_mount_state(mount.id, false, message.as_deref(), Some(&reason))
-            .await
-            .map_err(AppError::internal)?;
-        state.events.publish(
-            "roots.changed",
-            Some(mount.user_id),
-            json!({
-                "user_id": mount.user_id,
-                "root_id": mount.root_id,
-                "online": false,
-            }),
-        );
+        // Every address answered with an auth error: the peer confirmed the
+        // token/grant is dead. Remove it; timeouts and transport errors take
+        // the "mark offline" path below instead.
+        let _ = remove_mount(state, mount.user_id, mount, Some(&reason)).await;
         return Ok(HealthOutcome {
             online: false,
-            removed: false,
+            removed: true,
             code: Some(reason),
             message,
             active_url: None,

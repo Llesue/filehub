@@ -7,6 +7,7 @@
     type Root,
   } from '../api';
   import { copyText } from '../clipboard';
+  import { realtimeEvent } from '../events';
   import { slide } from 'svelte/transition';
   import { language, t } from '../i18n';
   import Icon from './Icon.svelte';
@@ -93,6 +94,21 @@
       return;
     }
     void load();
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = realtimeEvent.subscribe((event) => {
+      if (!event) return;
+      if (event.type !== 'roots.changed' && event.type !== 'share.revoked') return;
+      if (reloadTimer !== null) clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => {
+        reloadTimer = null;
+        // Silent: keep the open lists usable instead of flashing 加载中.
+        void load(true);
+      }, 300);
+    });
+    return () => {
+      if (reloadTimer !== null) clearTimeout(reloadTimer);
+      unsubscribe();
+    };
   });
 
   function focusInput(node: HTMLInputElement): void {
@@ -115,9 +131,11 @@
     return String(value);
   }
 
-  async function load(): Promise<void> {
-    loading = true;
-    error = '';
+  async function load(silent = false): Promise<void> {
+    if (!silent) {
+      loading = true;
+      error = '';
+    }
     try {
       const [grantResult, tokenResult, rootResult, mountResult] = await Promise.all([
         api.remoteGrants(),
@@ -141,9 +159,9 @@
         grantRoot = roots[0]?.id ?? null;
       }
     } catch (value) {
-      error = message(value);
+      if (!silent) error = message(value);
     } finally {
-      loading = false;
+      if (!silent) loading = false;
     }
   }
 
