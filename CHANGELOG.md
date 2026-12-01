@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.12 - 2026-11-30
+## v0.2.12 - 2026-12-02
 
 ### Added
 
@@ -15,6 +15,10 @@
 
 ### Fixed
 
+- Remote browsing no longer knocks mounts offline: the settings page refreshes grants in the background, remote directory-size walks are bounded and cached for 30 seconds, and a single failed request or presence disconnect no longer flips the mount state.
+- A confirmed grant/token revocation removes the mount again (transient failures only mark it), and a missing grant path returns NOT_FOUND instead of GRANT_REVOKED.
+- Chained uploads no longer fail with 404: the middle instance binds proxied upload sessions to the peer token. Copying a file into a brand-new destination folder creates the parent directory, and finished jobs keep their final byte count.
+- The copy/move destination picker no longer lists offline remote roots, and the submit path rejects them if the state changed while the dialog was open.
 - A locally read-only remote mount now rejects mkdir, upload, delete, rename, copy, move, unzip and cross-root transfers instead of only hiding the editor save button.
 - Chained unzip requires write permission, so a read-only downstream grant can no longer write through the chain.
 - Nested grants keep the caller's path, so A can navigate a subdirectory grant without producing `sub/sub`.
@@ -25,6 +29,8 @@
 
 ### Changed
 
+- Chained transfers use 2 MB chunks with an adaptive in-flight window, retry transient chunk failures, report stored bytes instead of read-ahead bytes, and let long downloads run under an idle timeout. Timeouts now surface as REMOTE_TIMEOUT instead of "remote offline".
+- The remote share dialog refreshes while it is open when grants change, and sidebar drag order is persisted on drop.
 - Markdown preview resolves relative images (`pic/screen.png`, `../assets/shot.png`) against the Markdown file's directory; absolute URLs and data URIs are left unchanged.
 - Windows `filehub setup` offers to upgrade an installed service instead of opening the old UI, backs up the binary and database, and rolls back on failure; `filehub service install` reports a running service with next steps instead of failing.
 - File lists expose filesystem read-only/no-access state, hide broken or unauthorized symlinks, label hardlinks only for regular files, and use a server icon for remote roots.
