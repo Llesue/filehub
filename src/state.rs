@@ -117,6 +117,14 @@ pub type FederationCacheKey = (i64, String, String, String, usize);
 #[allow(clippy::type_complexity)]
 pub type FederationCache = Mutex<HashMap<FederationCacheKey, (i64, serde_json::Value)>>;
 
+/// Cached remote directory size: (computed_at, bytes, truncated).
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteDirSize {
+    pub computed_at: i64,
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
 pub struct AppState {
     pub db: Db,
     pub config: ConfigFile,
@@ -148,6 +156,10 @@ pub struct AppState {
     pub updates: Arc<crate::updates::UpdateChecker>,
     pub federation_clients: Mutex<HashMap<i64, Arc<crate::federation::client::PeerClient>>>,
     pub federation_cache: FederationCache,
+    /// Short-lived cache for remote directory sizes. Browsing a remote folder
+    /// asks for one size per subdirectory; without this every reload walks the
+    /// whole tree on the peer again and a slow peer stalls everyone.
+    pub federation_dir_sizes: Mutex<HashMap<(i64, String), RemoteDirSize>>,
     pub federation_streams: Mutex<HashMap<i64, Arc<Semaphore>>>,
     pub federation_read_counts: Mutex<HashMap<(i64, i64, i64, String), i64>>,
     pub presence_tasks: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
@@ -327,6 +339,7 @@ impl AppState {
             updates,
             federation_clients: Mutex::new(HashMap::new()),
             federation_cache: Mutex::new(HashMap::new()),
+            federation_dir_sizes: Mutex::new(HashMap::new()),
             federation_streams: Mutex::new(HashMap::new()),
             federation_read_counts: Mutex::new(HashMap::new()),
             presence_tasks: Mutex::new(HashMap::new()),

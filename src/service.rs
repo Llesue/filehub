@@ -26,9 +26,13 @@ pub fn run_dispatcher() -> anyhow::Result<()> {
 }
 
 #[allow(clippy::print_stdout)]
-pub fn install(config_path: Option<&std::path::Path>, start: bool) -> anyhow::Result<()> {
+pub fn install(
+    config_path: Option<&std::path::Path>,
+    start: bool,
+    force: bool,
+) -> anyhow::Result<()> {
     let executable = std::env::current_exe().context("failed to locate FileHub executable")?;
-    install_at(&executable, config_path, start)
+    install_at(&executable, config_path, start, force)
 }
 
 /// Install the service for a specific executable path.
@@ -40,6 +44,7 @@ pub fn install_at(
     executable: &std::path::Path,
     config_path: Option<&std::path::Path>,
     start: bool,
+    force: bool,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(platform::default_data_dir())
         .context("failed to create ProgramData directory")?;
@@ -48,19 +53,32 @@ pub fn install_at(
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )
     .map_err(|err| anyhow::anyhow!("failed to connect service manager: {err}"))?;
-    if let Ok(service) = manager.open_service(
+    if let Ok(existing) = manager.open_service(
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
     ) {
-        if service
+        let running = existing
             .query_status()
             .map_err(|err| anyhow::anyhow!("failed to query existing service: {err}"))?
             .current_state
-            != ServiceState::Stopped
-        {
-            anyhow::bail!("FileHub service is running; stop it before reinstalling");
+            != ServiceState::Stopped;
+        if running {
+            if !force {
+                // Reinstalling under a running service used to fail outright.
+                // Tell the user what is installed and how to move forward.
+                println!("FileHub service is already installed and running.");
+                println!("  unit: FileHub (Windows service)");
+                println!("  upgrade: filehub setup");
+                println!("  restart: sc.exe stop FileHub && sc.exe start FileHub");
+                println!("  force reinstall: filehub service install --force --start");
+                return Ok(());
+            }
+            existing
+                .stop()
+                .map_err(|err| anyhow::anyhow!("failed to stop existing service: {err}"))?;
+            wait_for_state(&existing, ServiceState::Stopped)?;
         }
-        service
+        existing
             .delete()
             .map_err(|err| anyhow::anyhow!("failed to replace existing service: {err}"))?;
         std::thread::sleep(Duration::from_millis(300));
@@ -119,6 +137,32 @@ pub fn install_at(
         println!("FileHub service installed and started.");
     } else {
         println!("FileHub service installed. Start it with: sc.exe start FileHub");
+    }
+    Ok(())
+}
+
+/// Stop the installed service, if any. Used before replacing the binary or
+/// backing up the database during an upgrade.
+#[allow(clippy::print_stdout)]
+pub fn stop_existing() -> anyhow::Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|err| anyhow::anyhow!("failed to connect service manager: {err}"))?;
+    let Ok(service) = manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
+    ) else {
+        return Ok(());
+    };
+    if service
+        .query_status()
+        .map_err(|err| anyhow::anyhow!("failed to query service status: {err}"))?
+        .current_state
+        != ServiceState::Stopped
+    {
+        service
+            .stop()
+            .map_err(|err| anyhow::anyhow!("failed to stop FileHub service: {err}"))?;
+        wait_for_state(&service, ServiceState::Stopped)?;
     }
     Ok(())
 }

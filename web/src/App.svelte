@@ -1866,6 +1866,7 @@
   const dirSizeControllers = new SvelteSet<AbortController>();
   const dirSizeQueue: Array<() => void> = [];
   const DIR_SIZE_CONCURRENCY = 6;
+  const DIR_SIZE_MAX_RETRIES = 2;
   let dirSizeActive = 0;
 
   function abortDirSizeRequests(): void {
@@ -1975,6 +1976,21 @@
       dirSizeTimers.set(key, timer);
     } catch (error) {
       if (isAbortError(error) || generation !== dirSizeGeneration) return;
+      // Remote size scans can time out while the peer is busy. Retry a couple
+      // of times with backoff instead of painting "—" on every directory.
+      const attempt = (dirSizeAttempts.get(key) ?? 0) + 1;
+      if (attempt <= DIR_SIZE_MAX_RETRIES) {
+        dirSizeAttempts.set(key, attempt);
+        const timer = setTimeout(
+          () => {
+            dirSizeTimers.delete(key);
+            void requestDirectorySize(key, rootId, path, generation);
+          },
+          1000 * attempt * attempt,
+        );
+        dirSizeTimers.set(key, timer);
+        return;
+      }
       keepDirSizeValue(key);
       dirSizeErrors = {
         ...dirSizeErrors,
@@ -2212,7 +2228,7 @@
       error instanceof ApiError &&
       (error.code === 'REMOTE_TOKEN_INVALID' || error.code === 'REMOTE_GRANT_REVOKED')
     ) {
-      showToast(t($language, '远程目录的令牌或授权已失效，正在卸载'));
+      showToast(t($language, '远程目录的令牌或授权已失效，请在挂载设置中重新连接。'));
       void refreshRemoteCaps();
       void refreshRootStatus();
       return;

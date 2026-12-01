@@ -51,8 +51,12 @@ pub mod search;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod service;
+#[cfg(target_os = "linux")]
+pub mod service_linux;
 #[cfg(windows)]
 pub mod setup;
+#[cfg(target_os = "linux")]
+pub mod setup_linux;
 pub mod shares;
 pub mod state;
 pub mod terminal_ws;

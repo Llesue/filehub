@@ -267,6 +267,10 @@ pub(crate) fn invalidate_root(state: &Arc<AppState>, root_id: i64) {
         .federation_cache
         .lock()
         .retain(|key, _| key.0 != root_id);
+    state
+        .federation_dir_sizes
+        .lock()
+        .retain(|key, _| key.0 != root_id);
 }
 
 pub async fn stat(
@@ -389,7 +393,10 @@ pub(crate) async fn mark_mount_error(
     let code = match error.code.as_str() {
         "TOKEN_REVOKED" | "TOKEN_EXPIRED" => "TOKEN_REVOKED",
         "GRANT_REVOKED" => "GRANT_REVOKED",
-        "PEER_UNREACHABLE" => "OFFLINE",
+        // A single failed request (timeout, reset, busy peer) must not flip the
+        // whole mount offline: doing that hid every remote root from the list
+        // after one slow directory scan. The health loop owns online state.
+        "PEER_UNREACHABLE" => return,
         _ => return,
     };
     let _ = state

@@ -59,8 +59,10 @@ The recommended way is to download a static release binary from [GitHub Releases
 
 ```bash
 chmod +x filehub-*-x86_64-unknown-linux-musl
-sudo install -m 0755 filehub-*-x86_64-unknown-linux-musl /usr/local/bin/filehub
+sudo ./filehub-*-x86_64-unknown-linux-musl setup
 ```
+
+The wizard creates the `filehub` service user and directories, writes `/etc/filehub/config.json`, installs the binary to `/usr/local/bin/filehub`, generates and starts a systemd unit, then prints the address and the first-run setup token. `sudo ./filehub setup --yes` accepts the defaults (listen `0.0.0.0:8080`, data `/home/filehub`); run it again with a newer binary to upgrade. Without systemd it only writes the configuration and prints the foreground command.
 
 To build from source instead:
 
@@ -70,50 +72,33 @@ make build
 sudo install -m 0755 target/x86_64-unknown-linux-musl/release/filehub /usr/local/bin/filehub
 ```
 
-Create the service user, configuration, and data directories. The config stays in `/etc/filehub`, while FileHub state lives under `/home/filehub`:
+Manual installation without the wizard:
 
 ```bash
 sudo useradd --system --create-home --home-dir /home/filehub --shell /usr/sbin/nologin filehub
 sudo mkdir -p /etc/filehub /home/filehub/users /home/filehub/cache
 sudo cp config.example.json /etc/filehub/config.json
 sudo chown -R filehub:filehub /home/filehub
+sudo filehub service install --start
 ```
 
 Missing data directories are created automatically at startup (`/home/filehub`, `users`, `cache`); make sure the service user owns them in advance.
 
-Run in the foreground:
+Manage the systemd service through FileHub so the unit stays in sync:
 
 ```bash
-filehub --config /etc/filehub/config.json
+filehub service status          # 0 active, 3 inactive, 4 not installed
+filehub service status --json
+sudo filehub service restart
+sudo filehub service install --force    # overwrite a foreign/outdated unit
+sudo filehub service uninstall          # keeps configuration and data
 ```
 
-Or use systemd:
+`systemd` is the only supervisor: `filehub service` wraps `systemctl` and never daemonizes on its own. An existing unit is reported instead of overwritten; a unit FileHub did not generate needs `--force`.
 
-```ini
-[Unit]
-Description=FileHub
-After=network.target
+The generated unit applies the hardening below.
 
-[Service]
-User=filehub
-Group=filehub
-WorkingDirectory=/home/filehub
-ExecStart=/usr/local/bin/filehub --config /etc/filehub/config.json
-Restart=on-failure
-RestartSec=3
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ReadWritePaths=/home/filehub
-UMask=0077
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-CapabilityBoundingSet=
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`NoNewPrivileges` and an empty `CapabilityBoundingSet` prevent privilege and capability escalation, `PrivateTmp` isolates `/tmp`, `ProtectSystem=strict` makes the filesystem read-only, `ReadWritePaths` restores write access only for `/home/filehub`, `UMask=0077` keeps new files private, and `RestrictAddressFamilies` limits the service to IP and Unix sockets. If you move `users_root`, `cache_dir`, or `db_path` outside `/home/filehub`, add those paths to `ReadWritePaths` (use the parent directory for `db_path`). Do not set `ProtectHome=yes`: it hides `/home` and makes `/home/filehub` inaccessible to the service.
+`filehub service install` writes `ExecStart=/usr/local/bin/filehub --config /etc/filehub/config.json`, `Restart=on-failure`, and `ReadWritePaths` covering `db_path`, `users_root`, and `cache_dir`. `NoNewPrivileges` and an empty `CapabilityBoundingSet` prevent privilege and capability escalation, `PrivateTmp` isolates `/tmp`, `ProtectSystem=strict` makes the filesystem read-only, `ReadWritePaths` restores write access only for the data paths, `UMask=0077` keeps new files private, and `RestrictAddressFamilies` limits the service to IP and Unix sockets. If you move `users_root`, `cache_dir`, or `db_path` outside `/home/filehub`, add those paths to `ReadWritePaths` (use the parent directory for `db_path`). Do not set `ProtectHome=yes`: it hides `/home` and makes `/home/filehub` inaccessible to the service.
 
 The default address is `http://<host>:8080/`. On first start, FileHub prints a setup token to the log (or uses `FILEHUB_SETUP_TOKEN`). Open the UI and use that token to create the first administrator.
 
@@ -128,6 +113,8 @@ The wizard:
 - installs and starts the `FileHub` service (automatic startup), adding a firewall rule when listening on `0.0.0.0`;
 - opens the browser and copies the first-run setup token to the clipboard;
 - closes after 30 seconds, or immediately when Enter is pressed.
+
+Run `setup` again with a newer `filehub.exe` to upgrade: it stops the service, backs up the binary and database, replaces the executable, and rolls back automatically when the new build fails its health check. Downgrades are refused unless you pass `--force`.
 
 For a non-interactive install use `--yes`:
 

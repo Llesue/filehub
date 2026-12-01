@@ -9,6 +9,8 @@
 - The file-list context menu and the blank-area menu can share a remote folder or the current folder, including a mount root.
 - Remote share dialogs show the proxy hint and lock read-only when the upstream mount is read-only. Grant rows can switch between read-only and read-write and show chained depth.
 - Mount details show whether chained sharing is allowed and the source chain; administrators can set the maximum chained depth.
+- Linux: `filehub setup` creates the service user, directories and config, installs the binary and starts a generated systemd unit; `filehub service start|stop|restart|status` wrap `systemctl` and never daemonize on their own.
+- Linux upgrades back up the binary and database, validate the new build with `--check-config`, wait for `/healthz`, and roll back automatically when the new version cannot start.
 
 ### Fixed
 
@@ -23,6 +25,7 @@
 ### Changed
 
 - Markdown preview resolves relative images (`pic/screen.png`, `../assets/shot.png`) against the Markdown file's directory; absolute URLs and data URIs are left unchanged.
+- Windows `filehub setup` offers to upgrade an installed service instead of opening the old UI, backs up the binary and database, and rolls back on failure; `filehub service install` reports a running service with next steps instead of failing.
 - File lists expose filesystem read-only/no-access state, hide broken or unauthorized symlinks, label hardlinks only for regular files, and use a server icon for remote roots.
 
 ## v0.2.11 - 2026-11-30

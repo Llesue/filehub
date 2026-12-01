@@ -1717,3 +1717,46 @@ pub fn path_size_cancellable(
     on_bytes(result.total);
     Ok(result.total)
 }
+
+#[cfg(test)]
+mod dir_size_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn dir_size_scan_reports_partial_when_budget_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..12 {
+            let child = dir.path().join(format!("d{index}"));
+            std::fs::create_dir(&child).unwrap();
+            std::fs::write(child.join("payload.bin"), vec![7_u8; 1000]).unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let full = dir_size_scan(
+            dir.path(),
+            &[],
+            &cancel,
+            true,
+            Duration::from_secs(60),
+            10_000,
+            &mut |_, _, _, _| {},
+        )
+        .unwrap();
+        assert!(!full.partial);
+        assert_eq!(full.total, 12_000);
+
+        let capped = dir_size_scan(
+            dir.path(),
+            &[],
+            &cancel,
+            true,
+            Duration::from_secs(60),
+            3,
+            &mut |_, _, _, _| {},
+        )
+        .unwrap();
+        assert!(capped.partial, "capped scan must be flagged partial");
+        assert!(capped.total <= full.total);
+    }
+}

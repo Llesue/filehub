@@ -24,6 +24,11 @@ use crate::jobs::{JobContext, JobKind, JobOutcome, SubmitOutcome};
 use crate::state::{AppState, DeleteItem, DeletePreview, UsageInvalidation};
 use crate::usage;
 
+/// How long a remote directory size stays cached before it is recomputed.
+const REMOTE_DIR_SIZE_TTL: i64 = 30;
+/// Hard cap for the remote directory size cache.
+const REMOTE_DIR_SIZE_MAX_ENTRIES: usize = 2048;
+
 pub async fn roots(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2808,6 +2813,25 @@ pub async fn dir_size(
     let current = auth::current_user(&state, &headers).await?;
     let root = load_root(&state, current.user.id, query.root).await?;
     if root.is_remote() {
+        // Browsing a remote folder requests one size per subdirectory. Cache
+        // the answer briefly so list reloads and retries do not re-walk the
+        // peer's tree and starve its disk (which used to knock every mount
+        // offline for a while).
+        let key = (root.id, query.path.clone());
+        let now = unix_now();
+        if let Some(cached) = state.federation_dir_sizes.lock().get(&key).copied()
+            && now.saturating_sub(cached.computed_at) < REMOTE_DIR_SIZE_TTL
+        {
+            return Ok(Json(json!({
+                "status": "ready",
+                "size": cached.bytes,
+                "indexed": false,
+                "partial": cached.truncated,
+                "stale": false,
+                "refreshing": false,
+                "error": null,
+            })));
+        }
         let (client, mount) =
             crate::federation::mounts::client_for_root(&state, current.user.id, root.id).await?;
         let value = match client.dir_size(mount.grant_id, &query.path).await {
@@ -2830,6 +2854,20 @@ pub async fn dir_size(
             .get("truncated")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        {
+            let mut cache = state.federation_dir_sizes.lock();
+            if cache.len() >= REMOTE_DIR_SIZE_MAX_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                crate::state::RemoteDirSize {
+                    computed_at: unix_now(),
+                    bytes,
+                    truncated,
+                },
+            );
+        }
         return Ok(Json(json!({
             "status": "ready",
             "size": bytes,

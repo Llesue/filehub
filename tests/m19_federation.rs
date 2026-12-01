@@ -1648,7 +1648,7 @@ async fn presence_websocket_authenticates_and_pushes_events() {
 }
 
 #[tokio::test]
-async fn presence_marks_the_mount_offline_when_the_socket_closes() {
+async fn presence_close_keeps_the_mount_online() {
     let app = start().await;
     // Minimal peer that accepts the upgrade and immediately drops the socket.
     let peer = axum::Router::new().route(
@@ -1700,7 +1700,9 @@ async fn presence_marks_the_mount_offline_when_the_socket_closes() {
 
     let mut events = app.state.events.subscribe();
     filehub::federation::presence::ensure(&app.state, mount_id);
-    let offline = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    server.abort();
+    let went_offline = tokio::time::timeout(std::time::Duration::from_secs(4), async {
         while let Ok(event) = events.recv().await {
             if event.event == "roots.changed"
                 && event
@@ -1721,15 +1723,25 @@ async fn presence_marks_the_mount_offline_when_the_socket_closes() {
     })
     .await
     .unwrap_or(false);
-    server.abort();
     assert!(
-        offline,
-        "closed presence socket should mark the mount offline"
+        !went_offline,
+        "a closed presence socket must not mark the mount offline"
+    );
+    let mount = app
+        .state
+        .db
+        .federation_mount_any(mount_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        mount.last_error_code.is_none(),
+        "presence close must not write an error state"
     );
 }
 
 #[tokio::test]
-async fn revoked_grant_removes_the_mount_on_the_next_health_check() {
+async fn revoked_grant_keeps_the_mount_and_marks_it_revoked() {
     let peer = start().await;
     let mount_instance = start().await;
 
@@ -1800,14 +1812,30 @@ async fn revoked_grant_removes_the_mount_on_the_next_health_check() {
     )
     .await;
     let roots = json_body(roots).await;
-    assert!(
-        !roots["roots"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|root| root["id"] == root_id),
-        "revoked grant should remove its remote root: {roots:?}"
-    );
+    let root = roots["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|root| root["id"] == root_id)
+        .expect("a revoked grant must not delete the user's mount");
+    assert_eq!(root["online"], false);
+
+    let mounts = send(
+        &mount_instance.router,
+        Method::GET,
+        "/api/v1/remote/mounts",
+        Some(&mount_instance.cookie),
+        None,
+    )
+    .await;
+    let mounts = json_body(mounts).await;
+    let mount = mounts["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["id"] == mount_id)
+        .expect("mount row should still exist");
+    assert_eq!(mount["state"], "grant_revoked");
 }
 
 #[tokio::test]

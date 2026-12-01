@@ -177,11 +177,9 @@ pub(crate) async fn revoke_mount_downstream(
         );
     }
     for share_id in &revoked.shares {
-        state.events.publish(
-            "share.revoked",
-            Some(user_id),
-            json!({ "id": share_id }),
-        );
+        state
+            .events
+            .publish("share.revoked", Some(user_id), json!({ "id": share_id }));
         state
             .events
             .publish_share("share.revoked", *share_id, json!({ "id": share_id }));
@@ -1190,12 +1188,33 @@ async fn refresh_mount_health(
             .and_then(|grants| grant_for(grants, mount.grant_id))
             .is_none()
         {
-            let _ = remove_mount(state, mount.user_id, mount, Some("GRANT_REVOKED")).await;
+            // Keep the mount row: silently deleting the user's mount made the
+            // sidebar entry vanish after a peer hiccup. Mark it revoked so the
+            // badge explains what happened and the user can decide to unmount
+            // or re-auth.
+            let code = "GRANT_REVOKED";
+            let message = "the shared grant is no longer available";
+            let _ = revoke_mount_downstream(state, mount.user_id, mount.root_id).await;
+            notify_downstream_root_state(state, mount, false, Some(code), Some(message)).await;
+            state
+                .db
+                .federation_update_mount_state(mount.id, false, Some(message), Some(code))
+                .await
+                .map_err(AppError::internal)?;
+            state.events.publish(
+                "roots.changed",
+                Some(mount.user_id),
+                json!({
+                    "user_id": mount.user_id,
+                    "root_id": mount.root_id,
+                    "online": false,
+                }),
+            );
             return Ok(HealthOutcome {
                 online: false,
-                removed: true,
-                code: Some("GRANT_REVOKED".to_owned()),
-                message: Some("the shared grant is no longer available".to_owned()),
+                removed: false,
+                code: Some(code.to_owned()),
+                message: Some(message.to_owned()),
                 active_url: None,
                 latency_ms: active.latency_ms,
             });
@@ -1320,10 +1339,27 @@ async fn refresh_mount_health(
             .map(|check| check.code.clone())
             .or_else(|| code.clone())
             .unwrap_or_else(|| "GRANT_REVOKED".to_owned());
-        let _ = remove_mount(state, mount.user_id, mount, Some(&reason)).await;
+        // Same rule as above: keep the mount, mark it, and revoke anything we
+        // were sharing through it. Automatic deletion lost the user's setup.
+        let _ = revoke_mount_downstream(state, mount.user_id, mount.root_id).await;
+        notify_downstream_root_state(state, mount, false, Some(&reason), message.as_deref()).await;
+        state
+            .db
+            .federation_update_mount_state(mount.id, false, message.as_deref(), Some(&reason))
+            .await
+            .map_err(AppError::internal)?;
+        state.events.publish(
+            "roots.changed",
+            Some(mount.user_id),
+            json!({
+                "user_id": mount.user_id,
+                "root_id": mount.root_id,
+                "online": false,
+            }),
+        );
         return Ok(HealthOutcome {
             online: false,
-            removed: true,
+            removed: false,
             code: Some(reason),
             message,
             active_url: None,
@@ -1395,6 +1431,43 @@ fn directory_size(path: &std::path::Path) -> u64 {
 fn capability_refresh_seen() -> &'static Mutex<HashMap<i64, i64>> {
     static SEEN: OnceLock<Mutex<HashMap<i64, i64>>> = OnceLock::new();
     SEEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn grant_refresh_seen() -> &'static Mutex<HashMap<i64, i64>> {
+    static SEEN: OnceLock<Mutex<HashMap<i64, i64>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Refresh one mount's grant metadata in the background.
+///
+/// The settings page used to call `GET /remote/mounts?refresh=true` and wait
+/// for every mount, with an 8s timeout each: one unreachable peer froze the
+/// whole page for seconds. Callers now get the cached row immediately and the
+/// refresh lands in the database for the next read.
+fn schedule_grant_refresh(state: &Arc<AppState>, mount: &FederationMount) {
+    let now = crate::db::unix_now();
+    {
+        let mut seen = grant_refresh_seen()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if now.saturating_sub(seen.get(&mount.id).copied().unwrap_or(0)) < 10 {
+            return;
+        }
+        seen.insert(mount.id, now);
+    }
+    let state = Arc::clone(state);
+    let mount = mount.clone();
+    tokio::spawn(async move {
+        match tokio::time::timeout(Duration::from_secs(10), refresh_mount_grant(&state, &mount))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(mount = mount.id, %error, "failed to refresh grant metadata")
+            }
+            Err(_) => tracing::debug!(mount = mount.id, "refreshing grant metadata timed out"),
+        }
+    });
 }
 
 fn schedule_capability_refresh(state: &Arc<AppState>, mount: &FederationMount) {
@@ -1514,31 +1587,15 @@ pub async fn list(
     Query(query): Query<MountListQuery>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
-    let mut mounts = state
+    let mounts = state
         .db
         .federation_list_mounts(current.user.id)
         .await
         .map_err(AppError::internal)?;
     if query.refresh.unwrap_or(false) {
-        let targets: Vec<FederationMount> = mounts.to_vec();
-        let results = futures_util::future::join_all(targets.iter().map(|mount| async {
-            tokio::time::timeout(Duration::from_secs(8), refresh_mount_grant(&state, mount)).await
-        }))
-        .await;
-        for (mount, result) in targets.iter().zip(results) {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::debug!(mount = mount.id, %error, "failed to refresh grant metadata")
-                }
-                Err(_) => tracing::debug!(mount = mount.id, "refreshing grant metadata timed out"),
-            }
+        for mount in &mounts {
+            schedule_grant_refresh(&state, mount);
         }
-        mounts = state
-            .db
-            .federation_list_mounts(current.user.id)
-            .await
-            .map_err(AppError::internal)?;
     }
     let mut items = Vec::new();
     for mount in mounts {
@@ -1686,6 +1743,10 @@ pub(crate) async fn remove_mount(
     state.federation_streams.lock().remove(&mount.id);
     state
         .federation_cache
+        .lock()
+        .retain(|key, _| key.0 != mount.root_id);
+    state
+        .federation_dir_sizes
         .lock()
         .retain(|key, _| key.0 != mount.root_id);
     let thumb_dir = state

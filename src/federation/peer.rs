@@ -20,6 +20,9 @@ use crate::pathresolver;
 use crate::state::AppState;
 
 pub const REPOSITORY: &str = "https://github.com/Llesue/filehub";
+/// Upper bound for a single remote directory-size walk.
+const DIR_SIZE_MAX_ENTRIES: u64 = 50_000;
+const DIR_SIZE_BUDGET: Duration = Duration::from_secs(8);
 pub const CAPABILITIES: &[&str] = &[
     "list",
     "stat",
@@ -444,7 +447,10 @@ async fn resolve_grant(
         return Err(AppError::GrantRevoked);
     }
     if !std::path::Path::new(&grant.real_path).is_dir() {
-        return Err(AppError::GrantRevoked);
+        // The shared folder was moved or deleted upstream. That is a missing
+        // path, not a revoked token; reporting GRANT_REVOKED here used to pop
+        // "authorization expired" and flip the whole mount to revoked.
+        return Err(AppError::NotFound);
     }
     if require_write && (root.read_only || grant.mode != "rw") {
         return Err(AppError::Forbidden);
@@ -1097,13 +1103,27 @@ pub async fn dir_size(
     }
     let resolved = resolve_grant(&state, grant, &path, false).await?;
     let absolute = resolved.absolute.clone();
-    let (bytes, files) = tokio::task::spawn_blocking(move || fsops::path_usage(&absolute))
-        .await
-        .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
+    // Bound the walk: a shared directory can contain millions of files, and an
+    // unbounded scan blocks the blocking pool while the peer's disk is busy.
+    // Callers get `truncated` and can show a partial size instead of timing out.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let usage = tokio::task::spawn_blocking(move || {
+        fsops::dir_size_scan(
+            &absolute,
+            &[],
+            &cancel,
+            true,
+            DIR_SIZE_BUDGET,
+            DIR_SIZE_MAX_ENTRIES,
+            &mut |_: &std::path::Path, _: u64, _: i64, _: bool| {},
+        )
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
     Ok(Json(json!({
-        "bytes": bytes,
-        "files": files,
-        "truncated": false,
+        "bytes": usage.total,
+        "files": usage.directories,
+        "truncated": usage.partial,
     })))
 }
 

@@ -209,22 +209,25 @@ async fn run_mount(state: Arc<AppState>, mount: super::db::FederationMount) {
         match run_once(&state, &current).await {
             Ok(()) => {
                 tracing::info!(mount = current.id, "presence closed");
-                mark(&state, &current, false, Some("presence_closed"), None).await;
+                // A closed presence socket says nothing about whether the peer
+                // can serve requests; the health loop owns online state.
                 backoff = 1;
             }
             Err(PresenceError::Auth) => {
                 tracing::warn!(mount = current.id, "presence rejected the token");
-                // The peer rejected the token. Remove the mount so a revoked
-                // directory disappears instead of sitting there as offline.
-                let _ = mark(&state, &current, false, None, Some("UNAUTHORIZED")).await;
-                let _ = crate::federation::mounts::remove_mount(
+                // Surface it as a token problem and keep the mount: deleting it
+                // here lost the user's setup on a single rejected handshake.
+                let _ = mark(
                     &state,
-                    current.user_id,
                     &current,
+                    false,
+                    Some("presence rejected the token"),
                     Some("TOKEN_REVOKED"),
                 )
                 .await;
-                return;
+                tokio::time::sleep(jitter(backoff)).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
+                continue;
             }
             Err(PresenceError::Unsupported) => {
                 state.presence_unsupported.lock().insert(current.id);
@@ -237,7 +240,6 @@ async fn run_mount(state: Arc<AppState>, mount: super::db::FederationMount) {
             Err(PresenceError::Transport { connected }) => {
                 tracing::warn!(mount = current.id, connected, "presence transport failed");
                 if connected {
-                    mark(&state, &current, false, Some("presence_unreachable"), None).await;
                     backoff = 1;
                 }
             }
@@ -582,14 +584,8 @@ async fn mark(
     {
         return false;
     }
-    crate::federation::mounts::notify_downstream_root_state(
-        state,
-        mount,
-        online,
-        code,
-        error,
-    )
-    .await;
+    crate::federation::mounts::notify_downstream_root_state(state, mount, online, code, error)
+        .await;
     state.events.publish(
         "roots.changed",
         Some(mount.user_id),

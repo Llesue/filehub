@@ -9,6 +9,8 @@
 - 文件列表右键和空白处菜单可以分享远程目录或当前目录，包括远程挂载根。
 - 远程分享对话框显示代理提示；上游只读时锁定只读。授权行支持切换只读/读写并显示链式深度。
 - 挂载详情显示是否允许链式分享和来源链；管理员可以设置最大链式深度。
+- Linux：`filehub setup` 创建服务用户、目录和配置，安装二进制并启动生成的 systemd unit；`filehub service start|stop|restart|status` 是 `systemctl` 的薄封装，不会自己 daemon 化。
+- Linux 升级会备份旧二进制和数据库，用 `--check-config` 校验新版本，等待 `/healthz`，启动失败自动回滚。
 
 ### 修复
 
@@ -22,6 +24,7 @@
 
 ### 改进
 
+- Windows：`filehub setup` 检测到已安装服务时提供升级，而不是直接打开旧版界面；升级前备份二进制和数据库，失败自动回滚；服务运行时 `filehub service install` 会说明当前状态和后续命令，不再直接报错。
 - Markdown 预览会按 Markdown 文件所在目录解析相对图片（如 `pic/screen.png`、`../assets/shot.png`），绝对 URL 和 data URI 保持不变。
 - 文件列表显示文件系统只读/无权限状态，隐藏坏链和越权软链，硬链接只标记普通文件；远程根目录使用服务器图标。
 

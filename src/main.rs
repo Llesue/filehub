@@ -26,16 +26,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Install or remove the service
+    /// Manage the system service
     Service {
         #[command(subcommand)]
         action: ServiceAction,
     },
-    /// First-run setup wizard (Windows)
+    /// First-run setup and upgrade
     Setup {
         /// Accept the defaults without prompting
         #[arg(long)]
         yes: bool,
+        /// Allow downgrading an installed service
+        #[arg(long)]
+        force: bool,
         /// Internal: elevated child process request file
         #[arg(long, hide = true)]
         elevated: Option<PathBuf>,
@@ -44,12 +47,35 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ServiceAction {
+    /// Install the service unit (Linux: systemd)
     Install {
         /// Start the service after installing it
         #[arg(long)]
         start: bool,
+        /// Overwrite an existing unit, or reinstall ours
+        #[arg(long)]
+        force: bool,
+        /// Refresh the installed unit and restart the service
+        #[arg(long)]
+        upgrade: bool,
+        /// Service user (Linux)
+        #[arg(long)]
+        user: Option<String>,
     },
-    Uninstall,
+    /// Remove the unit; configuration and data are kept
+    Uninstall {
+        /// Remove a unit that FileHub did not generate
+        #[arg(long)]
+        force: bool,
+    },
+    Start,
+    Stop,
+    Restart,
+    Status {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -76,22 +102,58 @@ async fn main() -> anyhow::Result<()> {
         #[cfg(windows)]
         {
             return match action {
-                ServiceAction::Install { start } => {
-                    filehub::service::install(cli.config.as_deref(), *start)
+                ServiceAction::Install { start, force, .. } => {
+                    filehub::service::install(cli.config.as_deref(), *start, *force)
                 }
-                ServiceAction::Uninstall => filehub::service::uninstall(),
+                ServiceAction::Uninstall { .. } => filehub::service::uninstall(),
+                _ => anyhow::bail!(
+                    "service start/stop/restart/status is not available on Windows yet; use Services (services.msc)"
+                ),
             };
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
-            let _ = action;
-            anyhow::bail!("Service management is only available on Windows");
+            use filehub::service_linux as service;
+            return match action {
+                ServiceAction::Install {
+                    start,
+                    force,
+                    upgrade,
+                    user,
+                } => service::install(
+                    cli.config.as_deref(),
+                    *start,
+                    *force,
+                    *upgrade,
+                    user.as_deref(),
+                ),
+                ServiceAction::Uninstall { force } => service::uninstall(*force),
+                ServiceAction::Start => service::control("start"),
+                ServiceAction::Stop => service::control("stop"),
+                ServiceAction::Restart => service::control("restart"),
+                ServiceAction::Status { json } => {
+                    let code = service::status(*json)?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                    Ok(())
+                }
+            };
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            anyhow::bail!("Service management is not available on this platform");
         }
     }
-    if let Some(Command::Setup { yes, elevated }) = &cli.command {
+    if let Some(Command::Setup {
+        yes,
+        force,
+        elevated,
+    }) = &cli.command
+    {
         #[cfg(windows)]
         {
-            match filehub::setup::run_wizard(*yes, elevated.as_deref()) {
+            match filehub::setup::run_wizard(*yes, *force, elevated.as_deref()) {
                 Ok(filehub::setup::Outcome::Exit) => return Ok(()),
                 Ok(filehub::setup::Outcome::Foreground(path)) => {
                     let state = AppState::new(Some(&path)).await?;
@@ -104,10 +166,21 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
-            let _ = (yes, elevated);
-            anyhow::bail!("The setup wizard is only available on Windows");
+            let _ = elevated;
+            match filehub::setup_linux::run(*yes, *force, cli.config.as_deref())? {
+                filehub::setup_linux::Outcome::Exit => return Ok(()),
+                filehub::setup_linux::Outcome::Foreground(path) => {
+                    let state = AppState::new(Some(&path)).await?;
+                    return app::run(state).await;
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (yes, force, elevated);
+            anyhow::bail!("setup is not available on this platform");
         }
     }
     let config_file = config::load_config_file(cli.config.as_deref())?;
@@ -146,13 +219,13 @@ fn first_run_wizard() -> FirstRun {
     }
 
     if filehub::platform::default_config_path().exists() {
-        if filehub::setup::open_existing_if_running() {
+        if filehub::setup::open_existing_if_running(false, false) {
             return FirstRun::Exit;
         }
         return FirstRun::Continue;
     }
 
-    match filehub::setup::run_wizard(false, None) {
+    match filehub::setup::run_wizard(false, false, None) {
         Ok(filehub::setup::Outcome::Exit) => FirstRun::Exit,
         Ok(filehub::setup::Outcome::Foreground(path)) => FirstRun::Foreground(path),
         Err(error) => {

@@ -249,6 +249,12 @@ fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+/// Compare `major.minor.patch` versions. Returns `None` when either side is
+/// not a plain version string, so callers never guess about upgrades.
+pub fn compare_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    Some(parse_version(left)?.cmp(&parse_version(right)?))
+}
+
 fn newer(latest: &str, current: &str) -> bool {
     let Some(latest) = parse_version(latest) else {
         return false;

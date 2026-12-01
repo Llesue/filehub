@@ -2,14 +2,26 @@
 
 ## 部署
 
+推荐用自带向导完成首次安装：创建服务用户和目录、写配置、把二进制装到 `/usr/local/bin/filehub`、生成并启动 systemd unit，最后打印访问地址和首次设置 token。
+
 ```bash
-# 推荐从 GitHub Releases 下载对应架构的静态二进制；也可在源码目录执行 make build。
+# 从 GitHub Releases 下载对应架构的静态二进制；也可在源码目录执行 make build。
 chmod +x filehub-*-x86_64-unknown-linux-musl
+sudo ./filehub-*-x86_64-unknown-linux-musl setup          # 交互
+sudo ./filehub-*-x86_64-unknown-linux-musl setup --yes    # 默认值，非交互
+```
+
+默认值：监听 `0.0.0.0:8080`、数据目录 `/home/filehub`、配置 `/etc/filehub/config.json`、服务用户 `filehub`。没有 systemd 的环境只写配置并提示前台运行命令，不会假装安装成功。
+
+手动安装（不使用向导）：
+
+```bash
 sudo install -m 0755 filehub-*-x86_64-unknown-linux-musl /usr/local/bin/filehub
 sudo useradd --system --create-home --home-dir /home/filehub --shell /usr/sbin/nologin filehub
 sudo mkdir -p /etc/filehub /home/filehub/users /home/filehub/cache
 sudo cp config.example.json /etc/filehub/config.json
 sudo chown -R filehub:filehub /home/filehub
+sudo filehub service install --start
 ```
 
 使用专用非 root 用户运行，确保 `users_root`、`db_path` 父目录、`cache_dir` 可写。这些目录缺失时会在启动或 `reload_settings` 时自动创建（Unix 下 `users_root`/`cache_dir` 会收紧到 `0700`），但属主仍需提前配置；外部存储根不会被自动创建。
@@ -37,25 +49,55 @@ sudo setfacl -R -d -m u:filehub:rwX /mnt/media/photos
 
 **Windows**：无法可靠探测目录 ACL 写权限，列表只反映应用层只读；写失败时统一返回 `403 PERMISSION_DENIED`。以 LocalSystem 运行时同样只挂载必要的数据目录。
 
-## systemd
+## 服务管理（Linux）
+
+`systemd` 是 Linux 上唯一的 supervisor：FileHub 进程始终前台运行，`filehub service` 只是 `systemctl` 的薄封装，不会自己 fork、daemon 化或写 PID 文件。
+
+```bash
+filehub service status            # 0 active / 3 inactive / 4 未安装
+filehub service status --json
+sudo filehub service start
+sudo filehub service stop
+sudo filehub service restart
+sudo filehub service install --start
+sudo filehub service install --force     # 覆盖非 FileHub 生成的 unit
+sudo filehub service install --upgrade   # 刷新 unit 并重启已安装服务
+sudo filehub service uninstall           # 只删 unit，保留配置和数据
+```
+
+行为约定：
+
+- 需要 root 的命令在非 root 下直接提示 `sudo`，不自动提权。
+- 已有 `filehub.service` 且是 FileHub 生成的 unit：`service install` 只打印 unit 路径、状态、版本、配置和后续命令，不覆盖；加 `--force` 才重写。
+- 已有同名 unit 但不是 FileHub 生成的：默认拒绝并显示 `systemctl cat filehub.service`，加 `--force` 才覆盖。
+- 没有 systemd（容器、WSL、OpenRC 等）：明确报错，不安装 unit。
+- 安装前检查端口，避免和手动启动的实例抢端口。
+- `uninstall` 默认不删除数据库、配置和用户目录。
+
+## systemd unit
+
+`filehub service install` 生成的 unit（路径、用户、数据目录会按配置调整）：
 
 ```ini
+# Managed-By: FileHub
 [Unit]
-Description=FileHub
-After=network.target
+Description=FileHub self-hosted file manager
+After=network-online.target
+Wants=network-online.target
 
 [Service]
+Type=simple
 User=filehub
 Group=filehub
 WorkingDirectory=/home/filehub
 ExecStart=/usr/local/bin/filehub --config /etc/filehub/config.json
 Restart=on-failure
 RestartSec=2
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=/home/filehub
-UMask=0077
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 
@@ -80,6 +122,22 @@ WantedBy=multi-user.target
 ```bash
 journalctl -u filehub -f
 ```
+
+## 升级（Linux）
+
+```bash
+sudo /path/to/new/filehub setup
+```
+
+向导会读取已安装 unit 的二进制和配置，比较版本：
+
+- 新版本：确认后停服务，备份旧二进制到 `/usr/local/bin/filehub.bak-<时间戳>`，备份数据库（`filehub.db` 及 `-wal`/`-shm`），替换二进制，跑 `--check-config`，启动并等待健康检查。
+- 健康检查失败：自动停新服务、恢复旧二进制和数据库，再启动旧版本并报错。
+- 同版本：提示已是最新。
+- 旧版本：默认拒绝降级，`--force` 才继续。
+- `--yes`：非交互执行默认动作（有新版本时直接升级）。
+
+`ReadWritePaths` 会自动包含 `db_path` 父目录、`users_root` 和 `cache_dir`；如果配置改了这些路径，重新执行 `sudo filehub service install --force --start` 刷新 unit。
 
 ## Windows 服务日志
 

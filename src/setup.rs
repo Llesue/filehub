@@ -39,11 +39,15 @@ struct ElevationRequest {
     config_path: PathBuf,
     data_dir: PathBuf,
     listen: String,
+    /// Upgrade an existing install: keep the current config, back up the
+    /// binary and database, and roll back if the new build does not start.
+    #[serde(default)]
+    upgrade: bool,
 }
 
 /// Run the wizard, or the elevated installation phase when `elevated` points
 /// at a request file written by the unelevated wizard.
-pub fn run_wizard(yes: bool, elevated: Option<&Path>) -> anyhow::Result<Outcome> {
+pub fn run_wizard(yes: bool, force: bool, elevated: Option<&Path>) -> anyhow::Result<Outcome> {
     if let Some(request) = elevated {
         run_elevated(request)?;
         return Ok(Outcome::Exit);
@@ -55,7 +59,7 @@ pub fn run_wizard(yes: bool, elevated: Option<&Path>) -> anyhow::Result<Outcome>
     println!("FileHub 首次启动向导");
     println!();
 
-    if open_existing_if_running() {
+    if open_existing_if_running(yes, force) {
         return Ok(Outcome::Exit);
     }
 
@@ -123,22 +127,27 @@ pub fn run_wizard(yes: bool, elevated: Option<&Path>) -> anyhow::Result<Outcome>
     println!();
     println!("即将安装 Windows 服务，可能会请求管理员权限...");
     let request = ElevationRequest {
-        config_path: config_path.clone(),
+        config_path,
         data_dir: defaults.data_dir.clone(),
         listen: listen.to_string(),
+        upgrade: false,
     };
+    run_install_request(&request)?;
+    Ok(Outcome::Exit)
+}
+
+fn run_install_request(request: &ElevationRequest) -> anyhow::Result<()> {
     let request_path =
         std::env::temp_dir().join(format!("filehub-setup-{}.json", std::process::id()));
-    std::fs::write(&request_path, serde_json::to_vec_pretty(&request)?)
+    std::fs::write(&request_path, serde_json::to_vec_pretty(request)?)
         .with_context(|| format!("无法写入临时配置 {}", request_path.display()))?;
-
-    if is_elevated() {
-        run_elevated(&request_path)?;
+    let result = if is_elevated() {
+        run_elevated(&request_path)
     } else {
-        elevate(&request_path)?;
-    }
+        elevate(&request_path)
+    };
     let _ = std::fs::remove_file(&request_path);
-    Ok(Outcome::Exit)
+    result
 }
 
 struct WizardAnswers {
@@ -252,16 +261,21 @@ fn run_elevated(request_path: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("无法创建数据目录 {}", request.data_dir.display()))?;
     std::fs::create_dir_all(request.data_dir.join("users")).context("无法创建用户目录")?;
     std::fs::create_dir_all(request.data_dir.join("cache")).context("无法创建缓存目录")?;
-    write_config(&request.config_path, &request.data_dir, listen)?;
 
-    let executable = install_executable()?;
-    service::install_at(&executable, Some(&request.config_path), true)
-        .context("安装 FileHub 服务失败")?;
-    if listen.ip().is_unspecified() {
-        add_firewall_rule(listen.port());
+    if request.upgrade {
+        // Never rewrite the config here: it may carry custom paths and
+        // settings far beyond what the wizard collects.
+        upgrade_install(&request, listen)?;
+    } else {
+        write_config(&request.config_path, &request.data_dir, listen)?;
+        let executable = install_executable()?;
+        service::install_at(&executable, Some(&request.config_path), true, false)
+            .context("安装 FileHub 服务失败")?;
+        if listen.ip().is_unspecified() {
+            add_firewall_rule(listen.port());
+        }
+        wait_for_health(listen)?;
     }
-
-    wait_for_health(listen)?;
     let url = local_url(listen);
     println!();
     println!("FileHub 已启动");
@@ -398,17 +412,132 @@ fn service_is_running() -> bool {
 }
 
 /// If the installed service or another FileHub instance already serves the
-/// configured address, open it and return true.
-pub fn open_existing_if_running() -> bool {
+/// configured address, offer an upgrade when the binary is newer, then open it.
+pub fn open_existing_if_running(yes: bool, force: bool) -> bool {
     let config_path = platform::default_config_path();
     let listen = existing_listen(&config_path).unwrap_or(default_listen());
     if service_is_running() || is_filehub(listen) {
+        maybe_upgrade(yes, force, &config_path, listen);
         let url = local_url(listen);
         println!("FileHub 已经在运行：{url}");
         open_browser(&url);
         return true;
     }
     false
+}
+
+fn installed_version() -> Option<String> {
+    let executable = Path::new(INSTALL_DIR).join("filehub.exe");
+    let output = Command::new(executable).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace().last().map(str::to_owned)
+}
+
+fn maybe_upgrade(yes: bool, force: bool, config_path: &Path, listen: SocketAddr) {
+    let Some(installed) = installed_version() else {
+        return;
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    match crate::updates::compare_versions(current, &installed) {
+        Some(std::cmp::Ordering::Greater) => {
+            println!("检测到已安装 {installed}，当前程序是 {current}。");
+        }
+        Some(std::cmp::Ordering::Less) if force => {
+            println!("已安装 {installed}，当前程序 {current}：按 --force 降级。");
+        }
+        Some(std::cmp::Ordering::Less) => {
+            println!(
+                "已安装 {installed}，高于当前程序 {current}；默认不降级（需要时加 --force）。"
+            );
+            return;
+        }
+        _ => return,
+    }
+    let proceed = if yes {
+        true
+    } else {
+        ask_yes_no("升级系统服务", true).unwrap_or(false)
+    };
+    if !proceed {
+        return;
+    }
+    println!("即将升级 Windows 服务，可能会请求管理员权限...");
+    let request = ElevationRequest {
+        config_path: config_path.to_path_buf(),
+        data_dir: existing_data_dir(config_path).unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR)),
+        listen: listen.to_string(),
+        upgrade: true,
+    };
+    match run_install_request(&request) {
+        Ok(()) => {
+            println!("已升级到 {current}。");
+        }
+        Err(error) => {
+            eprintln!("升级失败：{error:#}");
+        }
+    }
+}
+
+fn backup_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+fn backup_database(data_dir: &Path, stamp: u64) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+    let db_path = data_dir.join("filehub.db");
+    let mut backups = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let source = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if !source.exists() {
+            continue;
+        }
+        let target = PathBuf::from(format!("{}.bak-{stamp}", source.display()));
+        std::fs::copy(&source, &target)
+            .with_context(|| format!("无法备份 {}", source.display()))?;
+        backups.push((source, target));
+    }
+    Ok(backups)
+}
+
+fn upgrade_install(request: &ElevationRequest, listen: SocketAddr) -> anyhow::Result<()> {
+    let executable = Path::new(INSTALL_DIR).join("filehub.exe");
+    let stamp = backup_timestamp();
+    service::stop_existing().context("无法停止旧服务")?;
+    let binary_backup = PathBuf::from(format!("{}.bak-{stamp}", executable.display()));
+    std::fs::copy(&executable, &binary_backup)
+        .with_context(|| format!("无法备份 {}", executable.display()))?;
+    let db_backups = backup_database(&request.data_dir, stamp)?;
+    let outcome = (|| -> anyhow::Result<()> {
+        let installed = install_executable()?;
+        service::install_at(&installed, Some(&request.config_path), true, true)
+            .context("安装新版本服务失败")?;
+        wait_for_health(listen)?;
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => {
+            println!();
+            println!("FileHub 已升级到 {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("升级失败：{error:#}");
+            eprintln!("正在回滚...");
+            let _ = service::stop_existing();
+            let _ = std::fs::copy(&binary_backup, &executable);
+            for (original, backup) in &db_backups {
+                let _ = std::fs::copy(backup, original);
+            }
+            let _ = service::install_at(&executable, Some(&request.config_path), true, true);
+            let _ = wait_for_health(listen);
+            bail!("升级失败，已回滚到旧版本")
+        }
+    }
 }
 
 fn existing_listen(config_path: &Path) -> Option<SocketAddr> {
