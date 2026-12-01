@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -25,6 +26,9 @@ const MAX_DEPTH: usize = 64;
 // 8 MB chunks x 3 exceeded the request timeout on ~1 MB/s links.
 const UPLOAD_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 const UPLOAD_CONCURRENCY: usize = 3;
+/// Chained uploads pay two hops per chunk; a deeper pipeline keeps the middle
+/// instance busy while the previous chunk is still being stored upstream.
+const CHAINED_UPLOAD_CONCURRENCY: usize = 6;
 const COPY_BUFFER: usize = 256 * 1024;
 
 #[derive(Debug)]
@@ -199,7 +203,12 @@ struct RemoteWriter {
     chunk_size: usize,
     buffer: Vec<u8>,
     index: u32,
-    inflight: JoinSet<Result<(), AppError>>,
+    limit: usize,
+    max_limit: usize,
+    completed: u64,
+    avg_chunk_ms: f64,
+    uploaded: u64,
+    inflight: JoinSet<Result<(u64, u64), AppError>>,
 }
 
 impl RemoteWriter {
@@ -217,17 +226,20 @@ impl RemoteWriter {
         let client = Arc::clone(&self.client);
         let upload_id = self.upload_id.clone();
         let index = self.index;
+        let len = chunk.len() as u64;
         self.index += 1;
         self.inflight.spawn(async move {
+            let started = Instant::now();
             client
                 .put_chunk(&upload_id, index, chunk)
                 .await
+                .map(|()| (len, started.elapsed().as_millis() as u64))
                 .map_err(|error| error.into_app())
         });
     }
 
     async fn reap_to_limit(&mut self) -> Result<(), AppError> {
-        while self.inflight.len() >= UPLOAD_CONCURRENCY {
+        while self.inflight.len() >= self.limit {
             self.reap_one().await?;
         }
         Ok(())
@@ -235,7 +247,23 @@ impl RemoteWriter {
 
     async fn reap_one(&mut self) -> Result<(), AppError> {
         match self.inflight.join_next().await {
-            Some(Ok(Ok(()))) => Ok(()),
+            Some(Ok(Ok((len, elapsed_ms)))) => {
+                self.uploaded = self.uploaded.saturating_add(len);
+                self.completed = self.completed.saturating_add(1);
+                let sample = elapsed_ms as f64;
+                self.avg_chunk_ms = if self.completed == 1 {
+                    sample
+                } else {
+                    self.avg_chunk_ms * 0.7 + sample * 0.3
+                };
+                // Only widen the pipeline when chunks come back quickly. On a
+                // slow link a deep pipeline just adds queueing and loss.
+                if self.limit < self.max_limit && self.completed >= 3 && self.avg_chunk_ms < 1500.0
+                {
+                    self.limit = self.max_limit;
+                }
+                Ok(())
+            }
             Some(Ok(Err(error))) => Err(error),
             Some(Err(error)) => Err(AppError::internal(anyhow::anyhow!(
                 "upload task failed: {error}"
@@ -244,7 +272,7 @@ impl RemoteWriter {
         }
     }
 
-    async fn finish(mut self) -> Result<(), AppError> {
+    async fn finish(mut self) -> Result<u64, AppError> {
         if !self.buffer.is_empty() {
             let chunk = std::mem::take(&mut self.buffer);
             self.spawn_chunk(chunk);
@@ -259,7 +287,7 @@ impl RemoteWriter {
             self.abort().await;
             return Err(error.into_app());
         }
-        Ok(())
+        Ok(self.uploaded)
     }
 
     async fn abort(&mut self) {
@@ -273,6 +301,7 @@ struct LocalWriter {
     file: tokio::fs::File,
     temp: PathBuf,
     target: PathBuf,
+    written: u64,
 }
 
 impl LocalWriter {
@@ -280,16 +309,20 @@ impl LocalWriter {
         self.file
             .write_all(data)
             .await
-            .map_err(crate::fsops::io_error)
+            .map_err(crate::fsops::io_error)?;
+        self.written = self.written.saturating_add(data.len() as u64);
+        Ok(())
     }
 
-    async fn finish(self) -> Result<(), AppError> {
+    async fn finish(self) -> Result<u64, AppError> {
+        let written = self.written;
         self.file.sync_all().await.map_err(crate::fsops::io_error)?;
         drop(self.file);
         let _ = tokio::fs::remove_file(&self.target).await;
         tokio::fs::rename(&self.temp, &self.target)
             .await
-            .map_err(crate::fsops::io_error)
+            .map_err(crate::fsops::io_error)?;
+        Ok(written)
     }
 
     async fn abort(&self) {
@@ -303,6 +336,13 @@ enum Writer {
 }
 
 impl Writer {
+    fn uploaded(&self) -> u64 {
+        match self {
+            Self::Local(writer) => writer.written,
+            Self::Remote(writer) => writer.uploaded,
+        }
+    }
+
     async fn write(&mut self, data: &[u8]) -> Result<(), AppError> {
         match self {
             Self::Local(writer) => writer.write(data).await,
@@ -310,7 +350,7 @@ impl Writer {
         }
     }
 
-    async fn finish(self) -> Result<(), AppError> {
+    async fn finish(self) -> Result<u64, AppError> {
         match self {
             Self::Local(writer) => writer.finish().await,
             Self::Remote(writer) => writer.finish().await,
@@ -397,6 +437,15 @@ async fn copy_one(
             chunk_size,
             buffer: Vec::with_capacity(chunk_size),
             index: 0,
+            limit: UPLOAD_CONCURRENCY,
+            max_limit: if mount.chain_depth > 0 {
+                CHAINED_UPLOAD_CONCURRENCY
+            } else {
+                UPLOAD_CONCURRENCY
+            },
+            completed: 0,
+            avg_chunk_ms: 0.0,
+            uploaded: 0,
             inflight: JoinSet::new(),
         })
     } else {
@@ -414,10 +463,12 @@ async fn copy_one(
                 .map_err(crate::fsops::io_error)?,
             temp,
             target: resolved.absolute,
+            written: 0,
         })
     };
 
     let mut buffer = vec![0_u8; COPY_BUFFER];
+    let base = *copied;
     let read_result: Result<(), AppError> = async {
         loop {
             ctx.check_cancelled()?;
@@ -429,7 +480,10 @@ async fn copy_one(
                 break;
             }
             writer.write(&buffer[..read]).await?;
-            *copied = copied.saturating_add(read as u64);
+            // Report bytes actually stored, not bytes read into the buffer.
+            // A remote writer buffers a whole chunk before uploading it, so
+            // read-based progress jumps to full speed and then freezes.
+            *copied = base.saturating_add(writer.uploaded());
             ctx.report(done, total, *copied, total_bytes);
         }
         Ok(())
@@ -440,7 +494,9 @@ async fn copy_one(
         writer.abort().await;
         return Err(error);
     }
-    writer.finish().await
+    let stored = writer.finish().await?;
+    *copied = base.saturating_add(stored);
+    Ok(())
 }
 
 async fn ensure_destination_dir(
@@ -570,13 +626,27 @@ pub(crate) async fn run(
     let mut done = 0_usize;
     let mut failed: Vec<Value> = Vec::new();
 
-    for entry in entries.iter().filter(|entry| entry.is_dir) {
+    for entry in entries.iter() {
         let relative = if dest_base.is_empty() {
             entry.relative.clone()
         } else {
             join(&dest_base, &entry.relative)
         };
-        if let Err(error) = ensure_destination_dir(&state, user_id, &dest_root, &relative).await {
+        // Directories are created as themselves; a file needs its parent
+        // created, otherwise a transfer into a brand-new folder fails with
+        // "parent directory does not exist".
+        let directory = if entry.is_dir {
+            relative.clone()
+        } else {
+            relative
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_owned())
+                .unwrap_or_default()
+        };
+        if directory.is_empty() {
+            continue;
+        }
+        if let Err(error) = ensure_destination_dir(&state, user_id, &dest_root, &directory).await {
             failed.push(json!({
                 "source": entry.source,
                 "target": relative,

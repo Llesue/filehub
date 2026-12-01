@@ -3005,12 +3005,15 @@ impl Db {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn finish_job(
         &self,
         id: &str,
         status: &str,
         result: Option<&str>,
         error: Option<&str>,
+        bytes_done: Option<i64>,
+        bytes_total: Option<i64>,
     ) -> anyhow::Result<()> {
         let id = id.to_owned();
         let status = status.to_owned();
@@ -3018,9 +3021,19 @@ impl Db {
         let error = error.map(str::to_owned);
         self.call(move |connection| {
             connection.execute(
-                "UPDATE jobs SET status = ?2, result = ?3, error = ?4, finished_at = ?5 \
+                "UPDATE jobs SET status = ?2, result = ?3, error = ?4, finished_at = ?5, \
+                 bytes_done = COALESCE(?6, bytes_done), \
+                 bytes_total = COALESCE(?7, bytes_total) \
                  WHERE id = ?1 AND status IN ('queued', 'running')",
-                params![id, status, result, error, unix_now()],
+                params![
+                    id,
+                    status,
+                    result,
+                    error,
+                    unix_now(),
+                    bytes_done,
+                    bytes_total
+                ],
             )?;
             Ok(())
         })

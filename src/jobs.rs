@@ -167,6 +167,14 @@ impl JobOutcome {
             bytes_total: 0,
         }
     }
+
+    /// Keep the final byte counters so progress does not snap back to zero
+    /// when the job completes.
+    pub fn with_bytes(mut self, bytes_done: u64, bytes_total: u64) -> Self {
+        self.bytes_done = bytes_done;
+        self.bytes_total = bytes_total;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -701,7 +709,14 @@ impl JobManager {
         if kind != JobKind::Thumbnail
             && let Err(write_error) = self
                 .db
-                .finish_job(&id, status, result.as_deref(), error.as_deref())
+                .finish_job(
+                    &id,
+                    status,
+                    result.as_deref(),
+                    error.as_deref(),
+                    Some(bytes_done.min(i64::MAX as u64) as i64),
+                    Some(bytes_total.min(i64::MAX as u64) as i64),
+                )
                 .await
         {
             tracing::warn!(job_id = %id, error = %write_error, "failed to persist job result");
@@ -779,7 +794,11 @@ impl JobManager {
     }
 
     async fn finish_row(&self, id: &str, status: &str, result: Option<&str>, error: Option<&str>) {
-        if let Err(write_error) = self.db.finish_job(id, status, result, error).await {
+        if let Err(write_error) = self
+            .db
+            .finish_job(id, status, result, error, None, None)
+            .await
+        {
             tracing::warn!(job_id = %id, error = %write_error, "failed to persist job state");
         }
     }

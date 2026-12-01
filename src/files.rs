@@ -1818,6 +1818,7 @@ pub async fn create_upload(
         return crate::federation::proxy::create_upload(
             &state,
             current.user.id,
+            None,
             &root,
             &path,
             &path,

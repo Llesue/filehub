@@ -583,6 +583,7 @@ pub async fn move_items(
 pub async fn create_upload(
     state: &Arc<AppState>,
     user_id: i64,
+    token_id: Option<i64>,
     root: &Root,
     dir: &str,
     local_dir: &str,
@@ -642,7 +643,7 @@ pub async fn create_upload(
         remote_upload_id: Some(peer_id),
         if_match: None,
         if_none_match: None,
-        token_id: None,
+        token_id,
         mtime,
     };
     state

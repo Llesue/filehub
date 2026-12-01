@@ -530,6 +530,9 @@
   const offlineRemoteRoots = $derived(
     remoteRoots.filter((root) => !!remoteStateBadge(root)),
   );
+  // Copy/move destinations must be reachable: an offline remote root would
+  // only fail after the user picks it.
+  const transferRoots = $derived(roots.filter((root) => !rootIsOffline(root.id)));
   let offlineOpen = $state(false);
   let remoteCaps = $state<Record<number, string[]>>({});
   let remoteMounts = $state<Record<number, RemoteMount>>({});
@@ -3633,6 +3636,10 @@
     const pending = transfer;
     transfer = null;
     if (!pending || activeRootId === null) return;
+    if (rootIsOffline(destRoot)) {
+      showToast(t($language, '远程目录离线，无法作为目标'));
+      return;
+    }
     const rootId = activeRootId;
     const sourcePath = currentPath;
     const startedAt = Date.now();
@@ -6587,8 +6594,10 @@
       open
       mode={transfer.mode}
       count={transfer.entries.length}
-      {roots}
-      initialRoot={activeRootId}
+      roots={transferRoots}
+      initialRoot={transferRoots.some((root) => root.id === activeRootId)
+        ? activeRootId
+        : null}
       initialPath={currentPath}
       onConfirm={(rootId, path) => void submitTransfer(rootId, path)}
       onClose={() => (transfer = null)}

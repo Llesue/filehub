@@ -2286,6 +2286,7 @@ pub async fn create_upload(
                 let Json(value) = crate::federation::proxy::create_upload(
                     &state,
                     grant.user_id,
+                    Some(auth.token.id),
                     &remote.root,
                     &remote_dir,
                     &dir,
