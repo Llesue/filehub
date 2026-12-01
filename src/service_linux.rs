@@ -113,8 +113,20 @@ pub fn render_unit(config: &UnitConfig) -> String {
     )
 }
 
+/// A unit is ours when it carries the marker, or when it runs a FileHub binary
+/// with an explicit config. The second rule keeps units written before 0.2.12
+/// (no marker yet) upgradeable without forcing users to pass --force.
 pub fn is_managed(contents: &str) -> bool {
-    contents.lines().any(|line| line.trim() == MARKER)
+    if contents.lines().any(|line| line.trim() == MARKER) {
+        return true;
+    }
+    exec_start(contents).is_some_and(|(binary, config)| {
+        config.is_some()
+            && binary
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "filehub" || name == "filehub.exe")
+    })
 }
 
 fn unit_line<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
@@ -228,10 +240,27 @@ pub fn is_enabled() -> bool {
     )
 }
 
+/// systemd also accepts a bare program name and resolves it with its own PATH.
+/// Resolve it the same way so upgrades copy the real file instead of `./filehub`.
+pub fn resolve_binary(binary: &Path) -> Option<PathBuf> {
+    if binary.is_absolute() {
+        return binary.is_file().then(|| binary.to_path_buf());
+    }
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    for dir in ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        dirs.push(PathBuf::from(dir));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(binary))
+        .find(|candidate| candidate.is_file())
+}
+
 /// Version reported by the binary referenced by the unit.
 pub fn installed_version(contents: &str) -> Option<String> {
     let (binary, _) = exec_start(contents)?;
-    binary_version(&binary)
+    binary_version(&resolve_binary(&binary)?)
 }
 
 pub fn binary_version(binary: &Path) -> Option<String> {
@@ -432,7 +461,7 @@ pub fn install(
         binary: existing
             .as_deref()
             .and_then(exec_start)
-            .map(|(binary, _)| binary)
+            .and_then(|(binary, _)| resolve_binary(&binary))
             .unwrap_or_else(|| PathBuf::from(BINARY_PATH)),
         config_path: config_path.clone(),
         read_write_paths: read_write,
@@ -556,7 +585,7 @@ pub fn status(as_json: bool) -> anyhow::Result<i32> {
     let active_state = show_property("ActiveState").unwrap_or_else(|| "unknown".to_owned());
     let unit_state = show_property("UnitFileState").unwrap_or_else(|| "unknown".to_owned());
     let (binary, config) = match exec_start(&contents) {
-        Some((binary, config)) => (Some(binary), config),
+        Some((binary, config)) => (resolve_binary(&binary), config),
         None => (None, None),
     };
     let version = installed_version(&contents);
@@ -645,6 +674,16 @@ mod tests {
         );
         assert!(unit.contains("ReadWritePaths=/home/filehub /var/cache/filehub"));
         assert!(unit.contains("WantedBy=multi-user.target"));
+    }
+
+    #[test]
+    fn recognises_a_legacy_filehub_unit() {
+        let legacy = "[Service]\nExecStart=/usr/bin/filehub --config /etc/filehub/config.json\n";
+        assert!(is_managed(legacy));
+        let foreign = "[Service]\nExecStart=/usr/bin/other --config /etc/other.json\n";
+        assert!(!is_managed(foreign));
+        let filehub_without_config = "[Service]\nExecStart=/usr/bin/filehub\n";
+        assert!(!is_managed(filehub_without_config));
     }
 
     #[test]

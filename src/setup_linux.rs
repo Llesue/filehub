@@ -458,8 +458,14 @@ fn restore_db(backups: &[(PathBuf, PathBuf)]) {
 }
 
 fn upgrade(contents: &str, fallback_config: &Path) -> anyhow::Result<()> {
-    let Some((binary, unit_config)) = service::exec_start(contents) else {
+    let Some((raw_binary, unit_config)) = service::exec_start(contents) else {
         bail!("{} 中没有可用的 ExecStart，无法升级", service::UNIT_PATH);
+    };
+    let Some(binary) = service::resolve_binary(&raw_binary) else {
+        bail!(
+            "unit 的 ExecStart 指向 {}，但找不到这个可执行文件",
+            raw_binary.display()
+        );
     };
     let config_path = unit_config.unwrap_or_else(|| fallback_config.to_path_buf());
     let snapshot =

@@ -3474,8 +3474,9 @@ async fn remote_list_shows_valid_symlinks_and_hides_broken_ones() {
     );
 }
 
-async fn wait_mount_gone(app: &Instance, mount_id: i64) -> bool {
-    for _ in 0..60 {
+/// A revoked upstream keeps the mount row but must stop reporting it online.
+async fn wait_mount_revoked(app: &Instance, mount_id: i64) -> bool {
+    for _ in 0..80 {
         let list = send(
             &app.router,
             Method::GET,
@@ -3486,12 +3487,13 @@ async fn wait_mount_gone(app: &Instance, mount_id: i64) -> bool {
         .await;
         if list.status() == StatusCode::OK {
             let body = json_body(list).await;
-            if !body["mounts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["id"] == mount_id)
-            {
+            if body["mounts"].as_array().unwrap().iter().any(|item| {
+                item["id"] == mount_id
+                    && matches!(
+                        item["state"].as_str(),
+                        Some("grant_revoked" | "token_invalid" | "offline")
+                    )
+            }) {
                 return true;
             }
         }
@@ -3542,7 +3544,9 @@ async fn disabling_chain_revokes_downstream_mounts() {
     )
     .await;
     assert_eq!(mounted.status(), StatusCode::OK);
-    let root_b = json_body(mounted).await["root_id"].as_i64().unwrap();
+    let mounted = json_body(mounted).await;
+    let root_b = mounted["root_id"].as_i64().unwrap();
+    let mount_b = mounted["id"].as_i64().unwrap();
 
     let nested = send_json(
         &b.router,
@@ -3594,8 +3598,30 @@ async fn disabling_chain_revokes_downstream_mounts() {
     .await;
     assert_eq!(updated.status(), StatusCode::OK);
 
+    // Run the health probe on B and A explicitly so the assertion does not
+    // depend on a presence message racing with the mount creation.
+    let tested = send_json(
+        &b.router,
+        Method::POST,
+        &format!("/api/v1/remote/mounts/{mount_b}/test"),
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({}),
+    )
+    .await;
+    assert_eq!(tested.status(), StatusCode::OK);
+    let tested = send_json(
+        &a.router,
+        Method::POST,
+        &format!("/api/v1/remote/mounts/{mount_a}/test"),
+        Some(&a.cookie),
+        Some(&a.csrf),
+        json!({}),
+    )
+    .await;
+    assert_eq!(tested.status(), StatusCode::OK);
     assert!(
-        wait_mount_gone(&a, mount_a).await,
+        wait_mount_revoked(&a, mount_a).await,
         "A's mount should be revoked when C disables chaining"
     );
     let grants = send(

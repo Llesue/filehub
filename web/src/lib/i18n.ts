@@ -90,6 +90,7 @@ const en: Record<string, string> = {
   '保存地址': 'Save addresses',
   '至少需要一个地址': 'At least one address is required',
   '没有更多目录': 'No more folders',
+  '目录过大，显示的是已统计到的下限': 'This folder is very large; the size shown is a lower bound',
   '远程目录的令牌或授权已失效，请在挂载设置中重新连接。': 'The remote token or grant is no longer valid. Reconnect it from mount settings.',
   '上游目录只读，只能创建只读授权。': 'The upstream folder is read-only, so only read-only grants can be created.',
   '最大链式深度（0 不限，1-32）': 'Maximum chained depth (0 = unlimited, 1-32)',

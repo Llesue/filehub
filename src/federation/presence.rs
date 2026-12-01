@@ -438,11 +438,29 @@ async fn run_once(
                                 crate::federation::mounts::refresh_capabilities_now(state, mount);
                             }
                             "grant.revoked" | "token.revoked" | "token.rotated" => {
-                                let _ = crate::federation::mounts::remove_mount(
+                                // Keep the mount and mark it: deleting it here
+                                // lost the user's setup on a single pushed
+                                // event. Downstream grants are revoked so the
+                                // chain stops serving immediately.
+                                let grant_revoked = value.get("type").and_then(Value::as_str)
+                                    == Some("grant.revoked");
+                                let (code, message) = if grant_revoked {
+                                    ("GRANT_REVOKED", "the shared grant was revoked")
+                                } else {
+                                    ("TOKEN_REVOKED", "the access token was revoked")
+                                };
+                                let _ = mark(
+                                    state,
+                                    mount,
+                                    false,
+                                    Some(message),
+                                    Some(code),
+                                )
+                                .await;
+                                let _ = crate::federation::mounts::revoke_mount_downstream(
                                     state,
                                     mount.user_id,
-                                    mount,
-                                    Some("TOKEN_REVOKED"),
+                                    mount.root_id,
                                 )
                                 .await;
                                 return Ok(());

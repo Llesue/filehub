@@ -141,7 +141,7 @@
   let clock = $state(Date.now());
   let entries = $state<Entry[]>([]);
   let selected = $state<string[]>([]);
-  let dirSizes = $state<Record<string, { size: number; stale: boolean } | null>>({});
+  let dirSizes = $state<Record<string, { size: number; stale: boolean; partial: boolean } | null>>({});
   let dirSizeErrors = $state<Record<string, string | null>>({});
   let selectionAnchor = $state<string | null>(null);
   let filesLoading = $state(true);
@@ -1925,7 +1925,7 @@
   function keepDirSizeValue(key: string): void {
     const current = dirSizes[key];
     if (current) {
-      dirSizes = { ...dirSizes, [key]: { size: current.size, stale: true } };
+      dirSizes = { ...dirSizes, [key]: { size: current.size, stale: true, partial: current.partial } };
     } else {
       dirSizes = { ...dirSizes, [key]: null };
     }
@@ -1945,7 +1945,7 @@
       if (generation !== dirSizeGeneration) return;
       if (result.status === 'ready' && result.size !== null) {
         const stale = Boolean(result.stale);
-        dirSizes = { ...dirSizes, [key]: { size: result.size, stale } };
+        dirSizes = { ...dirSizes, [key]: { size: result.size, stale, partial: Boolean(result.partial) } };
         dirSizeErrors = { ...dirSizeErrors, [key]: result.error ?? null };
         resortEntriesBySize();
         if (!stale || !result.refreshing) {
@@ -2014,7 +2014,8 @@
     if (size === undefined) {
       return entry.size > 0 ? formatSize(entry.size) : t($language, '计算中…');
     }
-    return size === null ? '—' : formatSize(size.size);
+    if (size === null) return '—';
+    return size.partial ? `≥ ${formatSize(size.size)}` : formatSize(size.size);
   }
 
   function entrySizeStale(entry: Entry): boolean {
@@ -2051,6 +2052,10 @@
     if (!entry.is_dir || activeRootId === null) return '';
     const error = dirSizeErrors[`${activeRootId}:${joinPath(currentPath, entry.name)}`];
     if (error) return error;
+    const key = `${activeRootId}:${joinPath(currentPath, entry.name)}`;
+    if (dirSizes[key]?.partial) {
+      return t($language, '目录过大，显示的是已统计到的下限');
+    }
     return entrySizeStale(entry) ? t($language, '显示的是上次统计结果，正在后台更新…') : '';
   }
 
