@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.13 - 2026-12-02
+
+### Added
+
+- Streaming, resumable federation uploads: one long PATCH per file with `Upload-Offset`, `HEAD`-based resume, and chained relay. Chunked uploads remain the fallback for older peers and mixed chains.
+
+### Fixed
+
+- A chained mount no longer alternates between online and offline when the middle node's upstream is down: the peer's grant list reports `root_online`, consumers mark the mount `UPSTREAM_OFFLINE`, and upstream state notifications only publish on a real transition.
+
 ## v0.2.12 - 2026-12-02
 
 ### Added

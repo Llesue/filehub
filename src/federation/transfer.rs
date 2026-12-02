@@ -1,12 +1,15 @@
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinSet;
-use tokio_util::io::StreamReader;
+use tokio_util::io::{ReaderStream, StreamReader};
 
 use crate::db::Root;
 use crate::error::AppError;
@@ -15,6 +18,7 @@ use crate::federation::mounts::{client_for_root, client_for_write};
 use crate::files::TransferJobPayload;
 use crate::jobs::{JobContext, JobOutcome};
 use crate::state::AppState;
+use axum::http::{HeaderMap, HeaderValue, header};
 
 const MAX_ENTRIES: usize = 20_000;
 const MAX_DEPTH: usize = 64;
@@ -365,6 +369,175 @@ impl Writer {
     }
 }
 
+struct CountingReader<R> {
+    inner: R,
+    counter: Arc<AtomicU64>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &result {
+            let read = buf.filled().len().saturating_sub(before);
+            self.counter.fetch_add(read as u64, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+async fn open_stream_source(
+    state: &Arc<AppState>,
+    user_id: i64,
+    source_root: &Root,
+    source_relative: &str,
+    offset: u64,
+) -> Result<Box<dyn AsyncRead + Unpin + Send>, AppError> {
+    if source_root.is_remote() {
+        let (client, mount) = client_for_root(state, user_id, source_root.id).await?;
+        let mut headers = HeaderMap::new();
+        if offset > 0 {
+            headers.insert(
+                header::RANGE,
+                HeaderValue::from_str(&format!("bytes={offset}-"))
+                    .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?,
+            );
+        }
+        let response = client
+            .download(mount.grant_id, source_relative, false, &headers)
+            .await
+            .map_err(|error| error.into_app())?;
+        let partial = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        let mut reader = remote_reader(response);
+        if offset > 0 && !partial {
+            // The peer ignored Range; drain the already stored prefix so the
+            // resumed upload still starts at the right byte.
+            let mut remaining = offset;
+            let mut buffer = vec![0_u8; 64 * 1024];
+            while remaining > 0 {
+                let want = remaining.min(buffer.len() as u64) as usize;
+                let read = reader
+                    .read(&mut buffer[..want])
+                    .await
+                    .map_err(crate::fsops::io_error)?;
+                if read == 0 {
+                    return Err(AppError::bad_request("source ended before resume offset"));
+                }
+                remaining -= read as u64;
+            }
+        }
+        Ok(reader)
+    } else {
+        let resolved =
+            crate::authz::resolve(state, user_id, source_root.id, source_relative, false).await?;
+        let mut file = tokio::fs::File::open(&resolved.absolute)
+            .await
+            .map_err(crate::fsops::io_error)?;
+        if offset > 0 {
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(crate::fsops::io_error)?;
+        }
+        Ok(Box::new(file))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_upload(
+    state: &Arc<AppState>,
+    user_id: i64,
+    source_root: &Root,
+    dest_root: &Root,
+    source_relative: &str,
+    dest_relative: &str,
+    size: u64,
+    base: u64,
+    total_bytes: u64,
+    done: usize,
+    total: usize,
+    ctx: &JobContext,
+) -> Result<u64, AppError> {
+    let (client, mount) = client_for_write(state, user_id, dest_root.id).await?;
+    let (parent, filename) = dest_relative
+        .rsplit_once('/')
+        .unwrap_or(("", dest_relative));
+    let created = client
+        .create_stream_upload(
+            mount.grant_id,
+            parent,
+            filename,
+            size as i64,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(|error| error.into_app())?;
+    let upload_id = created
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::internal(anyhow::anyhow!("peer did not return an upload id")))?
+        .to_owned();
+    let mut offset = created.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let mut attempt = 0_u32;
+    while offset < size {
+        ctx.check_cancelled()?;
+        let reader =
+            open_stream_source(state, user_id, source_root, source_relative, offset).await?;
+        let counter = Arc::new(AtomicU64::new(0));
+        let counting = CountingReader {
+            inner: reader,
+            counter: Arc::clone(&counter),
+        };
+        let stream = ReaderStream::with_capacity(counting, 256 * 1024);
+        let ticker = {
+            let ctx = ctx.clone();
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let sent = counter.load(Ordering::Relaxed);
+                    ctx.report(done, total, base.saturating_add(sent), total_bytes);
+                }
+            })
+        };
+        let result = client.patch_stream(&upload_id, offset, stream).await;
+        ticker.abort();
+        match result {
+            Ok(next) => {
+                if next <= offset {
+                    return Err(AppError::internal(anyhow::anyhow!(
+                        "upload offset did not advance"
+                    )));
+                }
+                offset = next;
+                attempt = 0;
+            }
+            Err(error) => {
+                attempt += 1;
+                if attempt > 3 {
+                    return Err(error.into_app());
+                }
+                match client.head_stream_upload(&upload_id).await {
+                    Ok((current, _)) => offset = current,
+                    Err(head_error) => return Err(head_error.into_app()),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300 * u64::from(attempt)))
+                    .await;
+            }
+        }
+    }
+    client
+        .complete_upload(&upload_id)
+        .await
+        .map_err(|error| error.into_app())?;
+    Ok(size)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn copy_one(
     state: &Arc<AppState>,
@@ -381,6 +554,31 @@ async fn copy_one(
     ctx: &JobContext,
 ) -> Result<(), AppError> {
     ctx.check_cancelled()?;
+    let base = *copied;
+    if dest_root.is_remote() {
+        let (_, mount) = client_for_write(state, user_id, dest_root.id).await?;
+        let capabilities: Vec<String> =
+            serde_json::from_str(&mount.capabilities).unwrap_or_default();
+        if capabilities.iter().any(|value| value == "stream-upload") {
+            let stored = stream_upload(
+                state,
+                user_id,
+                source_root,
+                dest_root,
+                source_relative,
+                dest_relative,
+                size,
+                base,
+                total_bytes,
+                done,
+                total,
+                ctx,
+            )
+            .await?;
+            *copied = base.saturating_add(stored);
+            return Ok(());
+        }
+    }
 
     let mut reader: Box<dyn AsyncRead + Unpin + Send> = if source_root.is_remote() {
         let (client, mount) = client_for_root(state, user_id, source_root.id).await?;
@@ -468,7 +666,6 @@ async fn copy_one(
     };
 
     let mut buffer = vec![0_u8; COPY_BUFFER];
-    let base = *copied;
     let read_result: Result<(), AppError> = async {
         loop {
             ctx.check_cancelled()?;

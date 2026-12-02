@@ -659,6 +659,116 @@ pub async fn create_upload(
     })))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn create_stream_upload(
+    state: &Arc<AppState>,
+    user_id: i64,
+    token_id: Option<i64>,
+    root: &Root,
+    dir: &str,
+    local_dir: &str,
+    filename: &str,
+    total_size: i64,
+    if_match: Option<&str>,
+    if_none_match: Option<&str>,
+    mtime: Option<i64>,
+) -> Result<Json<Value>, AppError> {
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
+    let value = client
+        .create_stream_upload(
+            mount.grant_id,
+            dir,
+            filename,
+            total_size,
+            if_match,
+            if_none_match,
+            mtime,
+        )
+        .await
+        .map_err(|error| error.into_app())?;
+    let peer_id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::internal(anyhow::anyhow!("peer did not return an upload id")))?
+        .to_owned();
+    let local_id = format!("up_{}", crate::auth::random_token(16));
+    let now = crate::db::unix_now();
+    let ttl = state.settings().settings.uploads.session_ttl_hours as i64;
+    let upload = crate::db::UploadSession {
+        id: local_id.clone(),
+        user_id,
+        root_id: root.id,
+        dir_path: local_dir.to_owned(),
+        filename: filename.to_owned(),
+        total_size,
+        chunk_size: 0,
+        received: 0,
+        chunk_bitmap: Vec::new(),
+        temp_path: String::new(),
+        sha256: None,
+        verify: "auto".to_owned(),
+        hash_status: None,
+        hash_error: None,
+        verified_at: None,
+        expires_at: now + ttl.saturating_mul(3600),
+        created_at: now,
+        updated_at: now,
+        remote_upload_id: Some(peer_id),
+        if_match: None,
+        if_none_match: None,
+        token_id,
+        mtime,
+    };
+    state
+        .db
+        .insert_upload(&upload)
+        .await
+        .map_err(AppError::internal)?;
+    Ok(Json(json!({
+        "upload_id": local_id,
+        "streaming": true,
+        "offset": 0,
+        "expires_at": upload.expires_at,
+    })))
+}
+
+pub async fn patch_stream_upload(
+    state: &Arc<AppState>,
+    user_id: i64,
+    upload: &crate::db::UploadSession,
+    offset: u64,
+    body: Body,
+) -> Result<u64, AppError> {
+    let (client, _mount) = client_for_root(state, user_id, upload.root_id).await?;
+    let peer_id = upload
+        .remote_upload_id
+        .as_deref()
+        .ok_or_else(|| AppError::internal(anyhow::anyhow!("streaming upload has no peer id")))?;
+    let stream = body
+        .into_data_stream()
+        .map(|item| item.map_err(std::io::Error::other));
+    client
+        .patch_stream(peer_id, offset, stream)
+        .await
+        .map_err(|error| error.into_app())
+}
+
+pub async fn head_stream_upload(
+    state: &Arc<AppState>,
+    user_id: i64,
+    upload: &crate::db::UploadSession,
+) -> Result<(u64, u64), AppError> {
+    let (client, _mount) = client_for_root(state, user_id, upload.root_id).await?;
+    let peer_id = upload
+        .remote_upload_id
+        .as_deref()
+        .ok_or_else(|| AppError::internal(anyhow::anyhow!("streaming upload has no peer id")))?;
+    client
+        .head_stream_upload(peer_id)
+        .await
+        .map_err(|error| error.into_app())
+}
+
 pub async fn upload_chunk(
     state: &Arc<AppState>,
     user_id: i64,

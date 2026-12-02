@@ -40,6 +40,7 @@ pub const CAPABILITIES: &[&str] = &[
     "move",
     "delete",
     "uploads",
+    "stream-upload",
     "unzip",
     "archive-zip",
     "audio-info",
@@ -96,7 +97,7 @@ async fn authenticate(state: &Arc<AppState>, headers: &HeaderMap) -> Result<Peer
     }
     if !state
         .public_rate
-        .allow(&format!("federation:{}", token.id), 600, 60)
+        .allow(&format!("federation:{}", token.id), 12_000, 60)
     {
         return Err(AppError::TooManyRequests);
     }
@@ -2306,9 +2307,29 @@ pub async fn create_upload(
             }
             let dir = request.dir.clone().unwrap_or_default();
             if request.stream.unwrap_or(false) {
-                if remote_grant(&state, &grant, true).await?.is_some() {
-                    // Chained streaming lands in the next milestone.
-                    return Err(AppError::RemoteUnsupported);
+                if let Some(remote) = remote_grant(&state, &grant, true).await? {
+                    let remote_dir = remote_path(&remote, &dir)?;
+                    let Json(value) = crate::federation::proxy::create_stream_upload(
+                        &state,
+                        grant.user_id,
+                        Some(auth.token.id),
+                        &remote.root,
+                        &remote_dir,
+                        &dir,
+                        &request.filename,
+                        request.total_size,
+                        request.if_match.as_deref(),
+                        request.if_none_match.as_deref(),
+                        mtime,
+                    )
+                    .await?;
+                    return Ok(Json(json!({
+                        "id": value.get("upload_id").cloned().unwrap_or(Value::Null),
+                        "streaming": true,
+                        "offset": 0,
+                        "total_size": request.total_size,
+                    }))
+                    .into_response());
                 }
                 if request.total_size < 0 {
                     return Err(AppError::bad_request("invalid upload size"));
@@ -2573,6 +2594,22 @@ pub async fn head_upload(
     if upload.chunk_size != 0 {
         return Err(AppError::bad_request("not a streaming upload"));
     }
+    if upload.remote_upload_id.is_some() {
+        let (offset, length) =
+            crate::federation::proxy::head_stream_upload(&state, upload.user_id, &upload).await?;
+        let mut response = StatusCode::OK.into_response();
+        for (name, value) in [
+            ("upload-offset", offset.to_string()),
+            ("upload-length", length.to_string()),
+        ] {
+            response.headers_mut().insert(
+                header::HeaderName::from_static(name),
+                header::HeaderValue::from_str(&value)
+                    .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?,
+            );
+        }
+        return Ok(response);
+    }
     let temp = std::path::PathBuf::from(&upload.temp_path);
     let offset = tokio::fs::metadata(&temp)
         .await
@@ -2593,6 +2630,17 @@ pub async fn head_upload(
     Ok(response)
 }
 
+struct PatchLockGuard {
+    state: Arc<AppState>,
+    id: String,
+}
+
+impl Drop for PatchLockGuard {
+    fn drop(&mut self) {
+        self.state.upload_patch_locks.lock().remove(&self.id);
+    }
+}
+
 pub async fn patch_upload(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2604,9 +2652,16 @@ pub async fn patch_upload(
     if upload.chunk_size != 0 {
         return Err(AppError::bad_request("not a streaming upload"));
     }
-    if upload.remote_upload_id.is_some() {
-        return Err(AppError::RemoteUnsupported);
+    let acquired = state.upload_patch_locks.lock().insert(id.clone());
+    if !acquired {
+        return Err(AppError::Conflict(
+            "another patch is already in progress".to_owned(),
+        ));
     }
+    let _patch_guard = PatchLockGuard {
+        state: Arc::clone(&state),
+        id: id.clone(),
+    };
     let offset = headers
         .get("upload-offset")
         .and_then(|value| value.to_str().ok())
@@ -2614,6 +2669,23 @@ pub async fn patch_upload(
         .and_then(upload_offset_header)?;
     if offset > upload.total_size {
         return Err(AppError::bad_request("offset exceeds total size"));
+    }
+    if upload.remote_upload_id.is_some() {
+        let written = crate::federation::proxy::patch_stream_upload(
+            &state,
+            upload.user_id,
+            &upload,
+            offset as u64,
+            body,
+        )
+        .await?;
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        response.headers_mut().insert(
+            header::HeaderName::from_static("upload-offset"),
+            header::HeaderValue::from_str(&written.to_string())
+                .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?,
+        );
+        return Ok(response);
     }
     let temp = std::path::PathBuf::from(&upload.temp_path);
     let current = tokio::fs::metadata(&temp)

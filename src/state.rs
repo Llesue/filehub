@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,6 +160,9 @@ pub struct AppState {
     /// asks for one size per subdirectory; without this every reload walks the
     /// whole tree on the peer again and a slow peer stalls everyone.
     pub federation_dir_sizes: Mutex<HashMap<(i64, String), RemoteDirSize>>,
+    /// Upload ids with an in-flight streaming PATCH; a second concurrent PATCH
+    /// would write at the same offset and corrupt the temp file.
+    pub upload_patch_locks: Mutex<HashSet<String>>,
     pub federation_streams: Mutex<HashMap<i64, Arc<Semaphore>>>,
     pub federation_read_counts: Mutex<HashMap<(i64, i64, i64, String), i64>>,
     pub presence_tasks: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
@@ -340,6 +343,7 @@ impl AppState {
             federation_clients: Mutex::new(HashMap::new()),
             federation_cache: Mutex::new(HashMap::new()),
             federation_dir_sizes: Mutex::new(HashMap::new()),
+            upload_patch_locks: Mutex::new(HashSet::new()),
             federation_streams: Mutex::new(HashMap::new()),
             federation_read_counts: Mutex::new(HashMap::new()),
             presence_tasks: Mutex::new(HashMap::new()),

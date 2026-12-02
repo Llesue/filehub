@@ -45,6 +45,25 @@ impl PeerError {
     }
 }
 
+async fn peer_error(response: reqwest::Response) -> PeerError {
+    let status = response.status();
+    let body = response.bytes().await.unwrap_or_default();
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    PeerError {
+        status: status.as_u16(),
+        code: body
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .unwrap_or("PEER_ERROR")
+            .to_owned(),
+        message: body
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("peer request failed")
+            .to_owned(),
+    }
+}
+
 pub struct PeerClient {
     base: String,
     token: Option<String>,
@@ -520,6 +539,105 @@ impl PeerClient {
         self.write("POST", "/uploads", &body).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_stream_upload(
+        &self,
+        grant: i64,
+        dir: &str,
+        filename: &str,
+        total_size: i64,
+        if_match: Option<&str>,
+        if_none_match: Option<&str>,
+        mtime: Option<i64>,
+    ) -> Result<Value, PeerError> {
+        let mut body = serde_json::json!({
+            "grant": grant,
+            "dir": dir,
+            "filename": filename,
+            "total_size": total_size,
+            "stream": true,
+        });
+        if let Some(value) = if_match {
+            body["if_match"] = Value::String(value.to_owned());
+        }
+        if let Some(value) = if_none_match {
+            body["if_none_match"] = Value::String(value.to_owned());
+        }
+        if let Some(value) = mtime {
+            body["mtime"] = Value::Number(value.into());
+        }
+        self.write("POST", "/uploads", &body).await
+    }
+
+    pub async fn patch_stream<S>(&self, id: &str, offset: u64, stream: S) -> Result<u64, PeerError>
+    where
+        S: futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static,
+    {
+        let request = self.auth(
+            self.stream
+                .patch(self.endpoint(&format!("/uploads/{id}")))
+                .header("upload-offset", offset.to_string())
+                .header("content-type", "application/offset+octet-stream")
+                .header(
+                    "idempotency-key",
+                    format!("fh_{}", crate::auth::random_token(16)),
+                )
+                .body(reqwest::Body::wrap_stream(stream)),
+        );
+        let response = request.send().await.map_err(|error| PeerError {
+            status: 0,
+            code: if error.is_timeout() {
+                "PEER_TIMEOUT"
+            } else {
+                "PEER_UNREACHABLE"
+            }
+            .to_owned(),
+            message: error.to_string(),
+        })?;
+        if response.status().is_success() {
+            return Ok(response
+                .headers()
+                .get("upload-offset")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(offset));
+        }
+        Err(peer_error(response).await)
+    }
+
+    pub async fn head_stream_upload(&self, id: &str) -> Result<(u64, u64), PeerError> {
+        let response = self
+            .auth(self.stream.head(self.endpoint(&format!("/uploads/{id}"))))
+            .send()
+            .await
+            .map_err(|error| PeerError {
+                status: 0,
+                code: if error.is_timeout() {
+                    "PEER_TIMEOUT"
+                } else {
+                    "PEER_UNREACHABLE"
+                }
+                .to_owned(),
+                message: error.to_string(),
+            })?;
+        if !response.status().is_success() {
+            return Err(peer_error(response).await);
+        }
+        let offset = response
+            .headers()
+            .get("upload-offset")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let length = response
+            .headers()
+            .get("upload-length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        Ok((offset, length))
+    }
+
     pub async fn upload_status(&self, id: &str) -> Result<Value, PeerError> {
         self.json(self.auth(self.http.get(self.endpoint(&format!("/uploads/{id}")))))
             .await
@@ -561,7 +679,7 @@ impl PeerClient {
                             .unwrap_or("peer chunk upload failed")
                             .to_owned(),
                     };
-                    if !status.is_server_error() || attempt >= 2 {
+                    if !(status.is_server_error() || status.as_u16() == 429) || attempt >= 2 {
                         return Err(error);
                     }
                     last = Some(error);
