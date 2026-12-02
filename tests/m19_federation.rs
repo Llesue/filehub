@@ -3788,3 +3788,114 @@ async fn upstream_offline_reaches_downstream_mount() {
         "A must stay offline instead of flapping online"
     );
 }
+
+#[tokio::test]
+async fn streaming_upload_resumes_by_offset() {
+    let peer = start().await;
+    let grant = send_json(
+        &peer.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&peer.cookie),
+        Some(&peer.csrf),
+        json!({"root": peer.root_id, "path": "shared", "label": "stream", "mode": "rw"}),
+    )
+    .await;
+    assert_eq!(grant.status(), StatusCode::OK);
+    let grant_id = json_body(grant).await["id"].as_i64().unwrap();
+    let token = send_json(
+        &peer.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&peer.cookie),
+        Some(&peer.csrf),
+        json!({"name": "stream", "grant_ids": [grant_id]}),
+    )
+    .await;
+    assert_eq!(token.status(), StatusCode::OK);
+    let token = json_body(token).await["token"].as_str().unwrap().to_owned();
+
+    let client = reqwest::Client::new();
+    let total = 3 * 1024 * 1024 + 123;
+    let created = client
+        .post(format!("{}/api/federation/v1/uploads", peer.base))
+        .bearer_auth(&token)
+        .header("idempotency-key", "stream-create")
+        .json(&json!({
+            "grant": grant_id,
+            "dir": "",
+            "filename": "stream.bin",
+            "total_size": total,
+            "stream": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let created = created.json::<Value>().await.unwrap();
+    assert_eq!(created["streaming"], true);
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let first = vec![3_u8; 1024 * 1024];
+    let second = vec![9_u8; total as usize - first.len()];
+    let upload = client
+        .patch(format!("{}/api/federation/v1/uploads/{id}", peer.base))
+        .bearer_auth(&token)
+        .header("idempotency-key", "stream-p1")
+        .header("upload-offset", "0")
+        .body(first.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::NO_CONTENT);
+    assert_eq!(upload.headers()["upload-offset"], first.len().to_string());
+
+    // A stale offset is rejected with 409 and the current offset stays intact.
+    let stale = client
+        .patch(format!("{}/api/federation/v1/uploads/{id}", peer.base))
+        .bearer_auth(&token)
+        .header("idempotency-key", "stream-stale")
+        .header("upload-offset", "1")
+        .body(b"x".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+    let head = client
+        .head(format!("{}/api/federation/v1/uploads/{id}", peer.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["upload-offset"], first.len().to_string());
+    assert_eq!(head.headers()["upload-length"], total.to_string());
+
+    let upload = client
+        .patch(format!("{}/api/federation/v1/uploads/{id}", peer.base))
+        .bearer_auth(&token)
+        .header("idempotency-key", "stream-p2")
+        .header("upload-offset", first.len().to_string())
+        .body(second.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::NO_CONTENT);
+
+    let completed = client
+        .post(format!(
+            "{}/api/federation/v1/uploads/{id}/complete",
+            peer.base
+        ))
+        .bearer_auth(&token)
+        .header("idempotency-key", "stream-complete")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(completed.status(), StatusCode::OK);
+    let data = std::fs::read(peer._dir.path().join("users/admin/shared/stream.bin")).unwrap();
+    assert_eq!(data.len() as i64, total);
+    assert_eq!(&data[..first.len()], &first[..]);
+    assert_eq!(&data[first.len()..], &second[..]);
+}

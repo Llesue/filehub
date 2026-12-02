@@ -8,8 +8,10 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::auth;
 use crate::db::{Root, unix_now};
@@ -623,7 +625,13 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/dir-size", get(dir_size))
         .route("/search", get(search))
         .route("/uploads", post(create_upload))
-        .route("/uploads/{id}", get(upload_status).delete(cancel_upload))
+        .route(
+            "/uploads/{id}",
+            get(upload_status)
+                .delete(cancel_upload)
+                .head(head_upload)
+                .patch(patch_upload),
+        )
         .route("/uploads/{id}/chunks/{index}", put(upload_chunk))
         .route("/uploads/{id}/complete", post(complete_upload))
         .route("/mkdir", post(mkdir))
@@ -2224,6 +2232,8 @@ pub struct CreateUploadRequest {
     if_match: Option<String>,
     /// `*` refuses to overwrite an existing file.
     if_none_match: Option<String>,
+    /// Stream the file in one long PATCH instead of numbered chunks.
+    stream: Option<bool>,
 }
 
 async fn peer_upload(
@@ -2295,6 +2305,71 @@ pub async fn create_upload(
                 return Err(AppError::bad_request("too many upload chunks"));
             }
             let dir = request.dir.clone().unwrap_or_default();
+            if request.stream.unwrap_or(false) {
+                if remote_grant(&state, &grant, true).await?.is_some() {
+                    // Chained streaming lands in the next milestone.
+                    return Err(AppError::RemoteUnsupported);
+                }
+                if request.total_size < 0 {
+                    return Err(AppError::bad_request("invalid upload size"));
+                }
+                let resolved = resolve_grant(&state, &grant, &dir, true).await?;
+                if !resolved.absolute.is_dir() {
+                    return Err(AppError::bad_request("upload target is not a directory"));
+                }
+                let root = state
+                    .db
+                    .find_root(grant.root_id, grant.user_id)
+                    .await
+                    .map_err(AppError::internal)?
+                    .ok_or(AppError::GrantRevoked)?;
+                let dir_relative = resolved
+                    .absolute
+                    .strip_prefix(std::path::Path::new(&root.real_path))
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let upload_id = format!("up_{}", auth::random_token(16));
+                let temp = fsops::create_upload_temp(&resolved.absolute, &upload_id)?;
+                let now = unix_now();
+                let ttl = state.settings().settings.uploads.session_ttl_hours as i64;
+                let upload = crate::db::UploadSession {
+                    id: upload_id.clone(),
+                    user_id: grant.user_id,
+                    root_id: grant.root_id,
+                    dir_path: dir_relative,
+                    filename: request.filename.clone(),
+                    total_size: request.total_size,
+                    chunk_size: 0,
+                    received: 0,
+                    chunk_bitmap: Vec::new(),
+                    temp_path: temp.to_string_lossy().to_string(),
+                    sha256: None,
+                    verify: "auto".to_owned(),
+                    hash_status: None,
+                    hash_error: None,
+                    verified_at: None,
+                    expires_at: now + ttl.saturating_mul(3600),
+                    created_at: now,
+                    updated_at: now,
+                    remote_upload_id: None,
+                    if_match: request.if_match.clone(),
+                    if_none_match: request.if_none_match.clone(),
+                    token_id: Some(token_id),
+                    mtime,
+                };
+                state
+                    .db
+                    .insert_upload(&upload)
+                    .await
+                    .map_err(AppError::internal)?;
+                return Ok(Json(json!({
+                    "id": upload_id,
+                    "streaming": true,
+                    "offset": 0,
+                    "total_size": request.total_size,
+                }))
+                .into_response());
+            }
             if let Some(remote) = remote_grant(&state, &grant, true).await? {
                 let remote_dir = remote_path(&remote, &dir)?;
                 let Json(value) = crate::federation::proxy::create_upload(
@@ -2388,6 +2463,9 @@ pub async fn upload_chunk(
     let auth = authenticate(&state, &headers).await?;
     let _ = idempotency_key(&headers)?;
     let upload = peer_upload(&state, &auth, &id).await?;
+    if upload.chunk_size == 0 {
+        return Err(AppError::bad_request("streaming uploads use PATCH"));
+    }
     let index = index as i64;
     let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
     if index < 0 || index >= chunks {
@@ -2443,6 +2521,21 @@ pub async fn upload_status(
     let auth = authenticate(&state, &headers).await?;
     let _ = idempotency_key(&headers)?;
     let upload = peer_upload(&state, &auth, &id).await?;
+    if upload.chunk_size == 0 {
+        let temp = std::path::PathBuf::from(&upload.temp_path);
+        let received = tokio::fs::metadata(&temp)
+            .await
+            .map(|metadata| metadata.len() as i64)
+            .unwrap_or(0);
+        return Ok(Json(json!({
+            "received": received,
+            "total_chunks": 0,
+            "received_bytes": received,
+            "received_chunks": [],
+            "expires_at": upload.expires_at,
+            "streaming": true,
+        })));
+    }
     let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
     let received_chunks: Vec<u32> = (0..chunks)
         .filter(|chunk| {
@@ -2460,6 +2553,108 @@ pub async fn upload_status(
         "received_chunks": received_chunks,
         "expires_at": upload.expires_at,
     })))
+}
+
+fn upload_offset_header(value: &str) -> Result<i64, AppError> {
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|offset| *offset >= 0)
+        .ok_or_else(|| AppError::bad_request("invalid Upload-Offset"))
+}
+
+pub async fn head_upload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, AppError> {
+    let auth = authenticate(&state, &headers).await?;
+    let upload = peer_upload(&state, &auth, &id).await?;
+    if upload.chunk_size != 0 {
+        return Err(AppError::bad_request("not a streaming upload"));
+    }
+    let temp = std::path::PathBuf::from(&upload.temp_path);
+    let offset = tokio::fs::metadata(&temp)
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let mut response = StatusCode::OK.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::HeaderName::from_static("upload-offset"),
+        header::HeaderValue::from_str(&offset.to_string())
+            .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?,
+    );
+    headers.insert(
+        header::HeaderName::from_static("upload-length"),
+        header::HeaderValue::from_str(&upload.total_size.to_string())
+            .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?,
+    );
+    Ok(response)
+}
+
+pub async fn patch_upload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Body,
+) -> Result<Response, AppError> {
+    let auth = authenticate(&state, &headers).await?;
+    let upload = peer_upload(&state, &auth, &id).await?;
+    if upload.chunk_size != 0 {
+        return Err(AppError::bad_request("not a streaming upload"));
+    }
+    if upload.remote_upload_id.is_some() {
+        return Err(AppError::RemoteUnsupported);
+    }
+    let offset = headers
+        .get("upload-offset")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| AppError::bad_request("Upload-Offset is required"))
+        .and_then(upload_offset_header)?;
+    if offset > upload.total_size {
+        return Err(AppError::bad_request("offset exceeds total size"));
+    }
+    let temp = std::path::PathBuf::from(&upload.temp_path);
+    let current = tokio::fs::metadata(&temp)
+        .await
+        .map(|metadata| metadata.len() as i64)
+        .unwrap_or(0);
+    if offset != current {
+        return Err(AppError::Conflict(format!(
+            "offset mismatch: current {current}"
+        )));
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&temp)
+        .await
+        .map_err(fsops::io_error)?;
+    file.seek(std::io::SeekFrom::Start(offset as u64))
+        .await
+        .map_err(fsops::io_error)?;
+    let mut written = offset;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| AppError::bad_request(error.to_string()))?;
+        if written + chunk.len() as i64 > upload.total_size {
+            return Err(AppError::bad_request("upload exceeds total size"));
+        }
+        file.write_all(&chunk).await.map_err(fsops::io_error)?;
+        written += chunk.len() as i64;
+    }
+    file.flush().await.map_err(fsops::io_error)?;
+    let _ = state
+        .db
+        .set_upload_received(&upload.id, upload.user_id, written)
+        .await;
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        header::HeaderName::from_static("upload-offset"),
+        header::HeaderValue::from_str(&written.to_string())
+            .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?,
+    );
+    Ok(response)
 }
 
 pub async fn complete_upload(
@@ -2480,17 +2675,28 @@ pub async fn complete_upload(
         value["path"] = json!(relative);
         return Ok(Json(value));
     }
-    let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
-    let received = (0..chunks)
-        .filter(|chunk| {
-            upload
-                .chunk_bitmap
-                .get((chunk / 8) as usize)
-                .is_some_and(|value| value & (1_u8 << (chunk % 8)) != 0)
-        })
-        .count() as i64;
-    if received != chunks {
-        return Err(AppError::bad_request("upload is incomplete"));
+    if upload.chunk_size == 0 {
+        let temp = std::path::PathBuf::from(&upload.temp_path);
+        let length = tokio::fs::metadata(&temp)
+            .await
+            .map_err(fsops::io_error)?
+            .len() as i64;
+        if length != upload.total_size {
+            return Err(AppError::bad_request("upload is incomplete"));
+        }
+    } else {
+        let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
+        let received = (0..chunks)
+            .filter(|chunk| {
+                upload
+                    .chunk_bitmap
+                    .get((chunk / 8) as usize)
+                    .is_some_and(|value| value & (1_u8 << (chunk % 8)) != 0)
+            })
+            .count() as i64;
+        if received != chunks {
+            return Err(AppError::bad_request("upload is incomplete"));
+        }
     }
     let root = state
         .db

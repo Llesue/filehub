@@ -1680,6 +1680,24 @@ impl Db {
         .await
     }
 
+    pub async fn set_upload_received(
+        &self,
+        id: &str,
+        user_id: i64,
+        received: i64,
+    ) -> anyhow::Result<()> {
+        let id = id.to_owned();
+        self.call(move |connection| {
+            connection.execute(
+                "UPDATE upload_sessions SET received = ?1, updated_at = ?2 \
+                 WHERE id = ?3 AND user_id = ?4",
+                params![received, unix_now(), id, user_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn delete_upload(&self, id: &str, user_id: i64) -> anyhow::Result<()> {
         let id = id.to_owned();
         self.call(move |connection| {
