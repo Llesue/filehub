@@ -939,7 +939,7 @@ fn enrich_entries(entries: &mut [IndexEntry], video_enabled: bool) {
         entry.mime_type = mime_guess::from_path(&entry.name)
             .first_or_octet_stream()
             .to_string();
-        entry.is_hidden = entry.name.starts_with('.');
+        entry.is_hidden = entry.is_hidden || entry.name.starts_with('.');
         entry.has_preview = !entry.is_dir && crate::thumbs::can_preview(&entry.name, video_enabled);
     }
 }
@@ -1222,7 +1222,7 @@ fn read_directory_contents(
             created_at,
             mime_type: String::new(),
             has_preview: false,
-            is_hidden: false,
+            is_hidden: crate::fsops::is_hidden_name(&name, &metadata),
         });
 
         if file_type.is_dir() {

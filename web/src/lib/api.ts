@@ -167,6 +167,7 @@ export interface VersionInfo {
 export interface Entry {
   item_id?: number;
   name: string;
+  hidden?: boolean;
   is_dir: boolean;
   is_symlink: boolean;
   size: number;

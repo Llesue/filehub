@@ -2,6 +2,7 @@
   type IconName =
     | 'folder'
     | 'search'
+    | 'info'
     | 'upload'
     | 'list'
     | 'grid'
@@ -28,6 +29,8 @@
     | 'copy'
     | 'share'
     | 'chevron-down'
+    | 'chevron-left'
+    | 'chevron-right'
     | 'chevrons-down'
     | 'settings'
     | 'logout'
@@ -71,6 +74,10 @@
   {:else if name === 'search'}
     <circle cx="11" cy="11" r="6" />
     <path d="m16 16 4 4" />
+  {:else if name === 'info'}
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 11v5" />
+    <path d="M12 8h.01" />
   {:else if name === 'upload'}
     <path d="M12 16V4" />
     <path d="m8 8 4-4 4 4" />
@@ -141,6 +148,10 @@
     <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" />
   {:else if name === 'chevron-down'}
     <path d="m6 9 6 6 6-6" />
+  {:else if name === 'chevron-left'}
+    <path d="m15 6-6 6 6 6" />
+  {:else if name === 'chevron-right'}
+    <path d="m9 6 6 6-6 6" />
   {:else if name === 'chevrons-down'}
     <path d="m6 6 6 6 6-6" />
     <path d="m6 12 6 6 6-6" />

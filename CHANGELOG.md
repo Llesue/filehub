@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.2.14 - 2026-12-02
+
+### Added
+
+- Press F2 to rename the selected file or folder, reusing the context-menu rename flow.
+- The directory picker root selector shows a folder icon for local roots and the peer owner's avatar for remote roots, with keyboard navigation.
+
+### Changed
+
+- The editor's Save button now saves and closes; Ctrl/Cmd+S saves without closing. Saves use a content snapshot so typing during a save cannot be marked as saved, and conflict/encoding retries keep the original close intent.
+- Directory picker requests are sequenced so quickly changing roots or paths cannot show stale contents.
+- The lightbox uses a gradient top overlay with share, zoom, original, download, details, delete and close actions, drops the bottom bar, and adds semi-transparent previous/next buttons. Video and audio keep native seeking and get mobile navigation buttons.
+- Hidden entries (dotfiles and the Windows hidden attribute) are shown semi-transparent when hidden files are visible.
+- Browser back/forward, mouse side buttons and trackpad navigation now walk directory history; back/forward closes an open overlay first instead of navigating behind it, and inside the lightbox the mouse side buttons switch to the previous/next item.
+- Wheel zoom in the lightbox now zooms around the mouse pointer instead of the image center.
+
+### Fixed
+
+- Markdown preview images handle the URL encoding produced by `marked` (Chinese names and spaces) and clamp `..` at the root instead of leaving a broken relative URL.
+- Pinch zoom stays anchored to the midpoint between the fingers after the image has been panned.
+- Toggling between the preview and the original image keeps the current zoom/pan, shows the preview until the original has loaded instead of a black frame, and caches the original layer so later toggles do not download it again.
+- Mouse side buttons in the lightbox no longer start an image drag, and the forward button advances the gallery instead of relying on a forward history entry.
+- Windows setup upgrades compare the running service version as well as the installed file, verify the expected version after restart, preserve the registered executable, config path and service account, keep custom data directories, and write `setup.log`; failed upgrades no longer open the old UI silently, and declining an upgrade starts the installed service before opening it.
+- Windows setup treats versions it cannot compare (for example a pre-release) explicitly instead of silently skipping the upgrade.
+
 ## v0.2.13 - 2026-12-02
 
 ### Added

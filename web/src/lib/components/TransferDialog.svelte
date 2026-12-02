@@ -1,7 +1,7 @@
 <script lang="ts">
   import { focusTrap } from '../focusTrap';
   import { onMount } from 'svelte';
-  import { type Root } from '../api';
+  import { type RemoteMount, type Root } from '../api';
   import { language, rootAlias, t } from '../i18n';
   import DirectoryPicker from './DirectoryPicker.svelte';
 
@@ -10,6 +10,7 @@
     mode,
     count,
     roots,
+    mounts,
     initialRoot,
     initialPath,
     onConfirm,
@@ -19,6 +20,7 @@
     mode: 'copy' | 'move';
     count: number;
     roots: Root[];
+    mounts?: Record<number, RemoteMount>;
     initialRoot: number | null;
     initialPath: string;
     onConfirm: (rootId: number, path: string) => void;
@@ -68,6 +70,7 @@
       <p class="hint">{t($language, '共 {count} 项，点击选择目标目录。', { count })}</p>
       <DirectoryPicker
         {roots}
+        {mounts}
         {rootId}
         {path}
         rootLabel={t($language, '存储目录')}

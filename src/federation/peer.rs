@@ -918,10 +918,7 @@ pub async fn list(
     let mut entries = if preferences.show_hidden {
         entries
     } else {
-        entries
-            .into_iter()
-            .filter(|entry| !entry.name.starts_with('.'))
-            .collect()
+        entries.into_iter().filter(|entry| !entry.hidden).collect()
     };
     entries.retain(|entry| !entry.is_symlink || entry.symlink_state.as_deref() == Some("ok"));
     let video_enabled = {
@@ -938,6 +935,7 @@ pub async fn list(
         .map(|entry| {
             json!({
                 "name": entry.name,
+                "hidden": entry.hidden,
                 "is_dir": entry.is_dir,
                 "is_symlink": entry.is_symlink,
                 "symlink_state": entry.symlink_state,

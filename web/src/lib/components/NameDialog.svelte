@@ -8,6 +8,7 @@
     label,
     initialValue = '',
     inputType = 'text',
+    selectStem = false,
     confirmLabel,
     onConfirm,
     onClose,
@@ -17,6 +18,7 @@
     label: string;
     initialValue?: string;
     inputType?: 'text' | 'password';
+    selectStem?: boolean;
     confirmLabel?: string;
     onConfirm: (value: string) => void;
     onClose: () => void;
@@ -24,9 +26,22 @@
 
   let value = $state('');
   let overlayPressed = false;
+  let input = $state<HTMLInputElement | null>(null);
 
   $effect(() => {
-    if (open) value = initialValue;
+    if (!open) return;
+    value = initialValue;
+    const frame = requestAnimationFrame(() => {
+      if (!input) return;
+      input.focus();
+      if (selectStem && inputType === 'text') {
+        const dot = value.lastIndexOf('.');
+        input.setSelectionRange(0, dot > 0 ? dot : value.length);
+      } else {
+        input.select();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
   });
 
   function submit(event: SubmitEvent): void {
@@ -59,7 +74,7 @@
       <h2>{title}</h2>
       <label>
         <span>{label}</span>
-        <input bind:value type={inputType} />
+        <input bind:this={input} bind:value type={inputType} />
       </label>
       <div class="dialog-actions">
         <button type="button" class="ghost" onclick={onClose}>{t($language, '取消')}</button>

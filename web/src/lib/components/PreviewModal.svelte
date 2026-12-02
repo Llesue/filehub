@@ -20,6 +20,12 @@
     downloadHref,
     previewEdge = 2048,
     onEditSource,
+    onShare,
+    onDetails,
+    onDelete,
+    onMouseSideButton,
+    canShare = true,
+    canDelete = true,
     csrf,
   }: {
     root: number;
@@ -33,11 +39,18 @@
     downloadHref?: (entry: Entry) => string;
     previewEdge?: number;
     onEditSource?: (entry: Entry) => void;
+    onShare?: (entry: Entry) => void;
+    onDetails?: (entry: Entry) => void;
+    onDelete?: (entry: Entry) => void;
+    onMouseSideButton?: () => void;
+    canShare?: boolean;
+    canDelete?: boolean;
     csrf?: string;
   } = $props();
 
   let current = $derived(items[index]);
   let zoom = $state(1);
+  let actualSize = $state(false);
   let offsetX = $state(0);
   let offsetY = $state(0);
   let showOriginal = $state(false);
@@ -45,6 +58,8 @@
   let previewFailed = $state(false);
   let failureText = $state('');
   let hiResLoaded = $state(false);
+  let originalReady = $state(false);
+  let originalLoading = $state(false);
   let blurPhase = $state<'visible' | 'fading' | 'hidden'>('visible');
   let frameRatio = $state(1);
   let frameReady = $state(false);
@@ -125,6 +140,16 @@
   );
   let isSvgPreview = $derived(current ? isSvgName(current.name) : false);
   let isGifPreview = $derived(current ? /\.gif$/i.test(current.name) : false);
+  let isImagePreview = $derived(
+    current
+      ? !isVideo(current.name) && !isAudio(current.name) && !isPdf(current.name)
+      : false,
+  );
+  let isMediaDocument = $derived(
+    current
+      ? isVideo(current.name) || isAudio(current.name) || isPdf(current.name)
+      : false,
+  );
   let url = $derived(current ? (srcFor ? srcFor(current) : api.previewUrl(root, entryPath)) : '');
   let audioInfo = $state<AudioInfo | null>(null);
   let audioInfoToken = 0;
@@ -196,7 +221,7 @@
     current
       ? isSvgPreview
         ? svgUrl
-        : showOriginal || imageFallback || isGifPreview
+        : imageFallback || isGifPreview
           ? url
           : thumbSrcFor
             ? thumbSrcFor(current)
@@ -256,6 +281,15 @@
     blurFallback = false;
     naturalWidth = 0;
     frameRatio = 1;
+    actualSize = false;
+    showOriginal = false;
+    imageFallback = false;
+    previewFailed = false;
+    failureText = '';
+    hiResLoaded = false;
+    originalReady = false;
+    originalLoading = false;
+    blurPhase = 'visible';
     infoWidth = 0;
     infoHeight = 0;
     if (!entry) return;
@@ -407,10 +441,12 @@
     if (isSvgPreview) {
       if (image.naturalWidth > 0 && image.naturalHeight > 0) {
         frameRatio = image.naturalWidth / image.naturalHeight;
+        naturalWidth = image.naturalWidth;
       }
       frameReady = true;
-    } else if (!blurImageLoaded && image.naturalWidth > 0 && image.naturalHeight > 0) {
-      frameRatio = image.naturalWidth / image.naturalHeight;
+    } else if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+      if (!blurImageLoaded) frameRatio = image.naturalWidth / image.naturalHeight;
+      if (naturalWidth === 0) naturalWidth = image.naturalWidth;
     }
     hiResLoaded = true;
     clearBlurTimers();
@@ -442,29 +478,66 @@
     }
   }
 
-  function resetView(): void {
-    clearBlurTimers();
+  function resetTransform(): void {
     zoom = 1;
     offsetX = 0;
     offsetY = 0;
+    actualSize = false;
+    pinching = false;
+    dragging = false;
+  }
+
+  function resetView(): void {
+    clearBlurTimers();
+    resetTransform();
     showOriginal = false;
     imageFallback = false;
     previewFailed = false;
     failureText = '';
     hiResLoaded = false;
+    originalReady = false;
+    originalLoading = false;
     blurPhase = 'visible';
     naturalWidth = 0;
     frameReady = false;
   }
 
+  function toggleActualSize(): void {
+    if (!isImagePreview) return;
+    if (actualSize) {
+      resetTransform();
+      return;
+    }
+    const frame = frameEl;
+    const layoutWidth = frame?.offsetWidth ?? 0;
+    if (!frame || layoutWidth <= 0 || naturalWidth <= 0) return;
+    const target = naturalWidth / layoutWidth;
+    if (target <= 1.01) return;
+    zoom = Math.min(8, target);
+    offsetX = 0;
+    offsetY = 0;
+    actualSize = true;
+  }
+
   function toggleOriginal(): void {
+    // The preview thumbnail stays mounted underneath; the full image is a
+    // separate layer. Toggling therefore keeps the current zoom/pan and never
+    // blanks the frame while the original is still loading.
     showOriginal = !showOriginal;
-    hiResLoaded = false;
-    previewFailed = false;
-    failureText = '';
-    naturalWidth = 0;
-    clearBlurTimers();
-    blurPhase = showOriginal ? 'hidden' : 'visible';
+    originalLoading = showOriginal && !originalReady;
+  }
+
+  function handleOriginalLoad(): void {
+    originalLoading = false;
+    originalReady = true;
+  }
+
+  function handleOriginalError(): void {
+    originalLoading = false;
+    if (showOriginal) {
+      previewFailed = true;
+      failureText = t($language, '无法显示该图片');
+    }
   }
 
   function clearSvg(): void {
@@ -532,6 +605,40 @@
     mobile = window.matchMedia('(pointer: coarse)').matches;
   });
 
+  onMount(() => {
+    let pointerButton: number | null = null;
+    const activate = (button: number): void => {
+      onMouseSideButton?.();
+      if (button === 3) {
+        if (index > 0) previous();
+        else onClose();
+      } else if (index < items.length - 1) {
+        next();
+      }
+    };
+    const onPointerDown = (event: PointerEvent): void => {
+      if (event.button !== 3 && event.button !== 4) return;
+      pointerButton = event.button;
+      event.preventDefault();
+      event.stopPropagation();
+      activate(event.button);
+    };
+    const onMouseUp = (event: MouseEvent): void => {
+      if (event.button !== 3 && event.button !== 4) return;
+      const handled = pointerButton === event.button;
+      pointerButton = null;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!handled) activate(event.button);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('mouseup', onMouseUp, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('mouseup', onMouseUp, true);
+    };
+  });
+
   function onStageClick(): void {
     if (!mobile) {
       if (dragged) {
@@ -568,11 +675,15 @@
   }
 
   function onTouchStart(event: TouchEvent): void {
+    if (!isImagePreview) return;
     if (event.touches.length === 2) {
       const metrics = pinchMetrics(event.touches);
       const rect = frameEl?.getBoundingClientRect();
-      pinchCenterX = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
-      pinchCenterY = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
+      // The rect already includes the current translate, so subtract it to
+      // recover the untransformed layout center. Using the translated center
+      // makes pinch anchors drift after the image has been panned.
+      pinchCenterX = (rect ? rect.left + rect.width / 2 : window.innerWidth / 2) - offsetX;
+      pinchCenterY = (rect ? rect.top + rect.height / 2 : window.innerHeight / 2) - offsetY;
       if (tapTimer) {
         window.clearTimeout(tapTimer);
         tapTimer = null;
@@ -594,7 +705,7 @@
   }
 
   function onTouchMove(event: TouchEvent): void {
-    if (!pinching || event.touches.length !== 2) return;
+    if (!isImagePreview || !pinching || event.touches.length !== 2) return;
     event.preventDefault();
     const metrics = pinchMetrics(event.touches);
     const target = Math.min(
@@ -603,11 +714,13 @@
     );
     const ratio = target / pinchStartZoom;
     zoom = target;
+    actualSize = false;
     offsetX = metrics.midX - pinchCenterX - (pinchStartMidX - pinchCenterX - pinchStartOffsetX) * ratio;
     offsetY = metrics.midY - pinchCenterY - (pinchStartMidY - pinchCenterY - pinchStartOffsetY) * ratio;
   }
 
   function onTouchEnd(event: TouchEvent): void {
+    if (!isImagePreview) return;
     if (pinching) {
       if (event.touches.length < 2) {
         pinching = false;
@@ -639,6 +752,8 @@
   }
 
   function startDrag(event: PointerEvent): void {
+    // Side buttons are navigation, not a drag gesture.
+    if (event.button !== 0) return;
     event.preventDefault();
     dragging = true;
     dragged = false;
@@ -660,17 +775,50 @@
   }
 
   function onKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Escape') onClose();
-    if (event.key === 'ArrowLeft') previous();
-    if (event.key === 'ArrowRight') next();
-    if (event.key === '0') resetView();
+    const mediaTarget =
+      event.target instanceof HTMLVideoElement || event.target instanceof HTMLAudioElement;
+    if (event.key === 'Escape') {
+      // Let the browser leave native video fullscreen on the first Escape.
+      if (document.fullscreenElement) return;
+      event.preventDefault();
+      onClose();
+      return;
+    }
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      if (mediaTarget && !event.altKey) return;
+      event.preventDefault();
+      if (event.key === 'ArrowLeft') previous();
+      else next();
+      return;
+    }
+    if (event.key === '0' && !mediaTarget) {
+      event.preventDefault();
+      resetTransform();
+    }
   }
 
   function zoomBy(event: WheelEvent): void {
-    if (!current || isVideo(current.name) || isAudio(current.name) || isPdf(current.name)) return;
+    if (!isImagePreview) return;
     event.preventDefault();
     const factor = event.deltaY < 0 ? 1.15 : 0.87;
-    zoom = Math.min(8, Math.max(0.2, zoom * factor));
+    const next = Math.min(8, Math.max(0.2, zoom * factor));
+    if (Math.abs(next - zoom) < 0.0001) return;
+    const frame = frameEl;
+    if (frame) {
+      // `getBoundingClientRect()` includes the current translate, so recover
+      // the untransformed layout center first. Then keep the content point
+      // under the cursor fixed while changing the scale.
+      const rect = frame.getBoundingClientRect();
+      const centerX = rect.left + rect.width / 2 - offsetX;
+      const centerY = rect.top + rect.height / 2 - offsetY;
+      const ratio = next / zoom;
+      offsetX =
+        event.clientX - centerX - (event.clientX - centerX - offsetX) * ratio;
+      offsetY =
+        event.clientY - centerY - (event.clientY - centerY - offsetY) * ratio;
+    }
+    zoom = next;
+    actualSize = false;
   }
 
   function isVideo(name: string): boolean {
@@ -690,25 +838,12 @@
   }
 </script>
 
-{#snippet imageTools()}
-  {#if current && !isVideo(current.name) && !isAudio(current.name) && !isPdf(current.name)}
-    <button type="button" onclick={() => (zoom = Math.max(0.2, zoom - 0.2))}>−</button>
-    <span class="zoom-value">{Math.round(zoom * 100)}%</span>
-    <button type="button" onclick={() => (zoom = Math.min(8, zoom + 0.2))}>+</button>
-    <button type="button" onclick={() => resetView()}>{t($language, '复位')}</button>
-    {#if !isSvgPreview && !isGifPreview}
-      <button type="button" onclick={toggleOriginal}>
-        {showOriginal ? t($language, '显示预览图') : t($language, '显示原图')}
-      </button>
-    {/if}
-  {/if}
-{/snippet}
-
 <svelte:window onkeydown={onKeydown} onpointermove={drag} onpointerup={endDrag} />
 
 <div
   class="lightbox"
   class:mobile
+  class:media-nav={isMediaDocument}
   class:chrome-hidden={chromeHidden}
   role="presentation"
   onclick={onClose}
@@ -721,24 +856,136 @@
     ></div>
   {/if}
   <header class="lightbox-bar" role="presentation" onclick={(event) => event.stopPropagation()}>
-    <strong><FileName name={current?.name ?? ''} /></strong>
+    <strong class="lightbox-title"><FileName name={current?.name ?? ''} /></strong>
     <div class="lightbox-actions">
-      <span class="desktop-image-tools">{@render imageTools()}</span>
-      {#if current && isSvgPreview && onEditSource}
-        <button type="button" onclick={() => onEditSource(current)}>
-          {t($language, '编辑源码')}
-        </button>
+      {#if current}
+        {#if onShare}
+          <button
+            type="button"
+            class="lightbox-icon"
+            aria-label={t($language, '分享文件')}
+            title={t($language, '分享文件')}
+            disabled={!canShare}
+            onclick={() => onShare?.(current)}
+          >
+            <Icon name="share" size={20} />
+          </button>
+        {/if}
+        {#if isImagePreview}
+          <button
+            type="button"
+            class="lightbox-icon"
+            class:active={actualSize}
+            aria-label={actualSize ? t($language, '适应窗口') : t($language, '100% 实际大小')}
+            title={actualSize ? t($language, '适应窗口') : t($language, '100% 实际大小')}
+            onclick={toggleActualSize}
+          >
+            <Icon name="search" size={20} />
+          </button>
+        {/if}
+        {#if isSvgPreview && onEditSource}
+          <button
+            type="button"
+            class="lightbox-icon"
+            aria-label={t($language, '编辑源码')}
+            title={t($language, '编辑源码')}
+            onclick={() => onEditSource?.(current)}
+          >
+            <Icon name="pencil" size={20} />
+          </button>
+        {/if}
+        {#if isImagePreview && !isSvgPreview && !isGifPreview}
+          <button
+            type="button"
+            class="lightbox-icon"
+            class:active={showOriginal}
+            class:loading={originalLoading}
+            aria-label={originalLoading
+              ? t($language, '加载原图…')
+              : showOriginal
+                ? t($language, '显示预览图')
+                : t($language, '显示原图')}
+            title={originalLoading
+              ? t($language, '加载原图…')
+              : showOriginal
+                ? t($language, '显示预览图')
+                : t($language, '显示原图')}
+            onclick={toggleOriginal}
+          >
+            <Icon name="image" size={20} />
+          </button>
+        {/if}
+        <a
+          class="lightbox-icon"
+          href={downloadHref ? downloadHref(current) : api.downloadUrl(root, entryPath)}
+          download={current.name}
+          aria-label={t($language, '下载')}
+          title={t($language, '下载')}
+        >
+          <Icon name="download" size={20} />
+        </a>
+        {#if onDetails}
+          <button
+            type="button"
+            class="lightbox-icon"
+            aria-label={t($language, '详情')}
+            title={t($language, '详情')}
+            onclick={() => onDetails?.(current)}
+          >
+            <Icon name="info" size={20} />
+          </button>
+        {/if}
+        {#if onDelete}
+          <button
+            type="button"
+            class="lightbox-icon"
+            aria-label={t($language, '删除')}
+            title={t($language, '删除')}
+            disabled={!canDelete || current.can_delete === false}
+            onclick={() => onDelete?.(current)}
+          >
+            <Icon name="trash" size={20} />
+          </button>
+        {/if}
       {/if}
       <button
         type="button"
-        class="icon-button"
+        class="lightbox-icon"
         aria-label={t($language, '关闭预览')}
+        title={t($language, '关闭预览')}
         onclick={onClose}
       >
         <Icon name="close" size={22} />
       </button>
     </div>
   </header>
+
+  <button
+    type="button"
+    class="lightbox-nav-button prev"
+    aria-label={t($language, '上一项')}
+    title={t($language, '上一项')}
+    disabled={index <= 0}
+    onclick={(event) => {
+      event.stopPropagation();
+      previous();
+    }}
+  >
+    <Icon name="chevron-left" size={28} />
+  </button>
+  <button
+    type="button"
+    class="lightbox-nav-button next"
+    aria-label={t($language, '下一项')}
+    title={t($language, '下一项')}
+    disabled={index >= items.length - 1}
+    onclick={(event) => {
+      event.stopPropagation();
+      next();
+    }}
+  >
+    <Icon name="chevron-right" size={28} />
+  </button>
 
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -829,97 +1076,166 @@
               onerror={handleHiResError}
             />
           {/if}
+          {#if current && !isSvgPreview && !isGifPreview && (showOriginal || originalReady)}
+            <img
+              class="preview-original"
+              class:visible={showOriginal && originalReady}
+              src={url}
+              alt={current.name}
+              draggable="false"
+              onload={handleOriginalLoad}
+              onerror={handleOriginalError}
+            />
+          {/if}
         </div>
       {/if}
     {/if}
   </div>
 
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <footer class="lightbox-footer" onclick={(event) => event.stopPropagation()}>
-    <div class="lightbox-mobile-tools">{@render imageTools()}</div>
-    <div class="lightbox-nav">
-      <button type="button" onclick={previous} disabled={index <= 0}
-        >{t($language, '上一项')}</button
-      >
-      <span>{index + 1} / {items.length}</span>
-      <button type="button" onclick={next} disabled={index >= items.length - 1}
-        >{t($language, '下一项')}</button
-      >
-    </div>
-  </footer>
 </div>
 
 <style>
-  .lightbox-mobile-tools {
-    display: none;
-  }
-
-  .lightbox-actions button,
-  .lightbox-footer button {
-    white-space: nowrap;
-    flex: 0 0 auto;
-  }
-
-  .lightbox-nav {
+  .lightbox-actions {
     display: flex;
     align-items: center;
-    justify-content: center;
-    gap: 10px;
+    gap: 4px;
+  }
+
+  .lightbox-icon {
+    display: grid;
+    width: 36px;
+    height: 36px;
+    flex: 0 0 auto;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: rgb(255 255 255 / 82%);
+    text-decoration: none;
+    place-items: center;
+    transition:
+      background var(--motion-fast) var(--ease),
+      color var(--motion-fast) var(--ease),
+      opacity var(--motion-fast) var(--ease);
+  }
+
+  .lightbox-icon:hover,
+  .lightbox-icon.active {
+    background: rgb(255 255 255 / 16%);
+    color: rgb(255 255 255);
+  }
+
+  .lightbox-icon:focus-visible {
+    outline: 2px solid rgb(255 255 255 / 70%);
+    outline-offset: 1px;
+  }
+
+  .lightbox-icon:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+    pointer-events: auto;
+  }
+
+  .lightbox-icon.loading {
+    animation: lightbox-pulse 1s ease-in-out infinite;
+  }
+
+  @keyframes lightbox-pulse {
+    50% {
+      opacity: 0.45;
+    }
+  }
+
+  .lightbox-nav-button {
+    position: absolute;
+    top: 50%;
+    z-index: 2;
+    display: grid;
+    width: 52px;
+    height: 52px;
+    padding: 0;
+    border: 1px solid rgb(255 255 255 / 16%);
+    border-radius: 50%;
+    background: rgb(0 0 0 / 28%);
+    color: rgb(255 255 255 / 72%);
+    cursor: pointer;
+    opacity: 0.5;
+    place-items: center;
+    transform: translateY(-50%);
+    transition:
+      opacity var(--motion-fast) var(--ease),
+      background var(--motion-fast) var(--ease),
+      color var(--motion-fast) var(--ease);
+  }
+
+  .lightbox-nav-button.prev {
+    left: 18px;
+  }
+
+  .lightbox-nav-button.next {
+    right: 18px;
+  }
+
+  .lightbox-nav-button:hover,
+  .lightbox-nav-button:focus-visible {
+    background: rgb(0 0 0 / 56%);
+    color: rgb(255 255 255);
+    opacity: 1;
+  }
+
+  .lightbox-nav-button:focus-visible {
+    outline: 2px solid rgb(255 255 255 / 70%);
+    outline-offset: 2px;
+  }
+
+  .lightbox-nav-button:disabled {
+    opacity: 0.16;
+    cursor: default;
+    pointer-events: auto;
   }
 
   @media (max-width: 640px) {
-    .lightbox-bar {
-      padding: 6px 8px;
-      padding-top: max(6px, env(safe-area-inset-top, 6px));
-    }
-
-    .lightbox-actions button {
-      width: 44px;
-      height: 44px;
-    }
-
-    .lightbox-bar strong {
-      min-width: 0;
-      flex: 1;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+    .lightbox .lightbox-bar {
+      padding: max(8px, env(safe-area-inset-top, 8px)) 8px 34px;
     }
 
     .lightbox-actions {
-      flex: 0 0 auto;
+      gap: 2px;
+      margin-left: auto;
     }
 
-    .desktop-image-tools {
+    .lightbox-icon {
+      width: 34px;
+      height: 34px;
+    }
+
+    .lightbox-nav-button {
       display: none;
     }
 
-    .lightbox-footer {
-      flex-direction: column;
-      padding-bottom: max(8px, env(safe-area-inset-bottom, 8px));
+    .lightbox.media-nav .lightbox-nav-button {
+      display: grid;
+      width: 36px;
+      height: 36px;
     }
 
-    .lightbox-mobile-tools {
-      display: flex;
-      width: 100%;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
+    .lightbox.media-nav .lightbox-nav-button.prev {
+      left: 8px;
     }
 
-    .lightbox-mobile-tools button {
-      min-height: 40px;
-      padding: 0 10px;
+    .lightbox.media-nav .lightbox-nav-button.next {
+      right: 8px;
     }
 
-    .lightbox-nav {
-      width: 100%;
+    .lightbox.chrome-hidden .lightbox-nav-button {
+      opacity: 0;
+      pointer-events: none;
     }
+  }
 
-    .lightbox-nav button {
-      min-height: 40px;
+  @media (max-width: 420px) {
+    .lightbox-title {
+      display: none;
     }
   }
 
@@ -929,7 +1245,7 @@
     z-index: 80;
     display: flex;
     flex-direction: column;
-    background: var(--scrim-strong);
+    background: rgb(0 0 0);
     color: var(--lightbox-fg);
   }
 
@@ -945,19 +1261,16 @@
   }
 
   .lightbox-bar,
-  .lightbox-stage,
-  .lightbox-footer {
+  .lightbox-stage {
     position: relative;
     z-index: 1;
   }
 
-  .lightbox-bar,
-  .lightbox-footer {
+  .lightbox-bar {
     transition: opacity var(--motion-base) var(--ease);
   }
 
-  .lightbox.chrome-hidden .lightbox-bar,
-  .lightbox.chrome-hidden .lightbox-footer {
+  .lightbox.chrome-hidden .lightbox-bar {
     opacity: 0;
     pointer-events: none;
   }
@@ -980,20 +1293,30 @@
     height: auto;
   }
 
-  .lightbox-bar,
-  .lightbox-footer {
+  .lightbox-bar {
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 0;
+    z-index: 3;
     display: flex;
-    flex: 0 0 auto;
     align-items: center;
-    justify-content: space-between;
-    padding: 10px 16px;
-    background: rgb(0 0 0 / 38%);
+    gap: 12px;
+    padding: 14px 18px 54px;
+    background: linear-gradient(
+      180deg,
+      rgb(0 0 0 / 94%) 0%,
+      rgb(0 0 0 / 62%) 52%,
+      transparent 100%
+    );
     color: var(--lightbox-fg);
+    pointer-events: none;
   }
 
-  .lightbox-bar strong {
+  .lightbox-title {
     overflow: hidden;
-    max-width: 60vw;
+    min-width: 0;
+    flex: 1;
     font-size: var(--fs-14);
     font-weight: 500;
     text-overflow: ellipsis;
@@ -1001,38 +1324,8 @@
   }
 
   .lightbox-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--fs-13);
-  }
-
-  .lightbox-actions button,
-  .lightbox-footer button {
-    height: 30px;
-    padding: 0 10px;
-    border: 1px solid rgb(255 255 255 / 24%);
-    border-radius: 4px;
-    background: rgb(255 255 255 / 8%);
-    color: var(--lightbox-fg);
-    font-size: var(--fs-13);
-  }
-
-  .lightbox-actions button:hover,
-  .lightbox-footer button:hover {
-    background: rgb(255 255 255 / 18%);
-  }
-
-  .lightbox-actions button:disabled,
-  .lightbox-footer button:disabled {
-    opacity: 0.4;
-  }
-
-  .lightbox-actions .icon-button {
-    display: grid;
-    width: 36px;
-    padding: 0;
-    place-items: center;
+    flex: 0 0 auto;
+    pointer-events: auto;
   }
 
   .preview-failure {
@@ -1134,6 +1427,23 @@
     opacity: 1;
   }
 
+  .preview-frame .preview-original {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--motion-fast) var(--ease);
+  }
+
+  .preview-frame .preview-original.visible {
+    opacity: 1;
+  }
+
   .lightbox-stage img {
     max-width: 92vw;
     max-height: 78vh;
@@ -1162,12 +1472,6 @@
     height: 78vh;
     border: 0;
     background: var(--surface);
-  }
-
-  .lightbox-footer {
-    justify-content: center;
-    gap: 16px;
-    font-size: var(--fs-13);
   }
 
   .audio-warning {

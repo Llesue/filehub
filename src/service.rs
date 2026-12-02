@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -139,6 +140,73 @@ pub fn install_at(
         println!("FileHub service installed. Start it with: sc.exe start FileHub");
     }
     Ok(())
+}
+
+/// Where the installed service actually lives.
+///
+/// `C:\Program Files\FileHub` is only the default; an administrator may have
+/// installed elsewhere or moved the binary. Upgrades must replace the file the
+/// service is registered to run, not a hard-coded path. `QueryServiceConfig`
+/// returns the complete command line in `lpBinaryPathName`, so split it before
+/// taking the executable and the optional `--config` argument.
+#[derive(Debug, Clone)]
+pub struct ServiceInstall {
+    pub executable: PathBuf,
+    pub config_path: Option<PathBuf>,
+}
+
+pub fn install_info() -> anyhow::Result<Option<ServiceInstall>> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .context("failed to connect service manager")?;
+    let Ok(service) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG) else {
+        return Ok(None);
+    };
+    let config = service
+        .query_config()
+        .context("failed to query FileHub service config")?;
+    let raw = config.executable_path.to_string_lossy();
+    let args = split_command_line(&raw);
+    let Some(executable) = args.first() else {
+        return Ok(None);
+    };
+    let config_path = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--config=").map(PathBuf::from))
+        .or_else(|| {
+            args.windows(2)
+                .find(|pair| pair[0] == "--config")
+                .map(|pair| PathBuf::from(&pair[1]))
+        });
+    Ok(Some(ServiceInstall {
+        executable: PathBuf::from(executable),
+        config_path,
+    }))
+}
+
+/// Split a Windows service command line into arguments.
+///
+/// Service command lines contain quoted paths with spaces but not the
+/// backslash/quote escapes used by a general-purpose argument parser, so a
+/// small state machine is enough.
+fn split_command_line(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            ch if ch.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            ch => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
 }
 
 /// Stop the installed service, if any. Used before replacing the binary or
@@ -382,4 +450,32 @@ fn init_service_logging() {
         .with_writer(writer)
         .try_init();
     std::mem::forget(guard);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_command_line;
+
+    #[test]
+    fn splits_a_quoted_service_command_line() {
+        assert_eq!(
+            split_command_line(
+                r#""C:\Program Files\FileHub\filehub.exe" --service --config "D:\FileHub Data\config.json""#
+            ),
+            vec![
+                r"C:\Program Files\FileHub\filehub.exe",
+                "--service",
+                "--config",
+                r"D:\FileHub Data\config.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_an_unquoted_service_command_line() {
+        assert_eq!(
+            split_command_line(r"C:\FileHub\filehub.exe --service"),
+            vec![r"C:\FileHub\filehub.exe", "--service"]
+        );
+    }
 }

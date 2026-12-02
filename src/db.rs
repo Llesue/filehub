@@ -458,7 +458,7 @@ fn locate_child_offset(
 ) -> rusqlite::Result<Option<(i64, usize, usize)>> {
     let sql = format!(
         "SELECT COUNT(*) FROM index_entries \
-         WHERE dir_id = ?1 AND (?2 = 1 OR name NOT LIKE '.%') AND (\
+         WHERE dir_id = ?1 AND (?2 = 1 OR is_hidden = 0) AND (\
            is_dir > ?3 \
            OR (is_dir = ?3 AND {key_column} {comparison} ?4) \
            OR (is_dir = ?3 AND {key_column} = ?4 AND name COLLATE NOCASE {comparison} ?5))"
@@ -3362,7 +3362,7 @@ impl Db {
             let target = connection
                 .query_row(
                     "SELECT is_dir, size, mtime, name FROM index_entries \
-                     WHERE dir_id = ?1 AND name = ?2 AND (?3 = 1 OR name NOT LIKE '.%')",
+                     WHERE dir_id = ?1 AND name = ?2 AND (?3 = 1 OR is_hidden = 0)",
                     params![dir_id, name, show_hidden as i64],
                     |row| {
                         Ok((
@@ -3379,7 +3379,7 @@ impl Db {
             };
             let total: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM index_entries \
-                 WHERE dir_id = ?1 AND (?2 = 1 OR name NOT LIKE '.%')",
+                 WHERE dir_id = ?1 AND (?2 = 1 OR is_hidden = 0)",
                 params![dir_id, show_hidden as i64],
                 |row| row.get(0),
             )?;
@@ -3443,7 +3443,7 @@ impl Db {
                     e.has_preview, e.is_hidden \
              FROM index_entries e JOIN indexed_dirs d ON d.id = e.dir_id \
              WHERE d.real_path = ?1 AND d.status = 'ready' \
-               AND (?4 = 1 OR e.name NOT LIKE '.%') \
+               AND (?4 = 1 OR e.is_hidden = 0) \
              ORDER BY e.is_dir DESC, {order_column} {direction}, e.name COLLATE NOCASE {direction} \
              LIMIT ?2 OFFSET ?3"
         );
@@ -3528,7 +3528,7 @@ impl Db {
                 index += 2;
             }
             sql.push_str(&format!(
-                ") AND (?{index} = 1 OR e.name NOT LIKE '.%') \
+                ") AND (?{index} = 1 OR e.is_hidden = 0) \
                  AND (?{next} IS NULL OR e.size >= ?{next}) \
                  AND (?{after} IS NULL OR e.size <= ?{after}) \
                  AND (?{mtime_after} IS NULL OR e.mtime >= ?{mtime_after}) \
@@ -3660,7 +3660,7 @@ impl Db {
                 index += 2;
             }
             sql.push_str(&format!(
-                ") AND (?{index} = 1 OR e.name NOT LIKE '.%') \
+                ") AND (?{index} = 1 OR e.is_hidden = 0) \
                  AND (?{next} IS NULL OR e.size >= ?{next}) \
                  AND (?{after} IS NULL OR e.size <= ?{after}) \
                  AND (?{mtime_after} IS NULL OR e.mtime >= ?{mtime_after}) \
@@ -3818,7 +3818,7 @@ impl Db {
                      WHERE d.status IN ('ready', 'stale') AND d.visible = 1 \
                        AND index_fts MATCH ?1
                        AND (e.real_path = ?3 OR e.real_path LIKE ?4 ESCAPE '!')
-                       AND (?5 = 1 OR e.name NOT LIKE '.%')
+                       AND (?5 = 1 OR e.is_hidden = 0)
                        AND (?6 IS NULL OR e.size >= ?6)
                        AND (?7 IS NULL OR e.size <= ?7)
                        AND (?8 IS NULL OR e.mtime >= ?8)
@@ -3880,7 +3880,7 @@ impl Db {
                      WHERE d.status IN ('ready', 'stale') AND d.visible = 1 \
                        AND e.name LIKE ?1 ESCAPE '\\'
                        AND (e.real_path = ?3 OR e.real_path LIKE ?4 ESCAPE '!')
-                       AND (?5 = 1 OR e.name NOT LIKE '.%')
+                       AND (?5 = 1 OR e.is_hidden = 0)
                        AND (?6 IS NULL OR e.size >= ?6)
                        AND (?7 IS NULL OR e.size <= ?7)
                        AND (?8 IS NULL OR e.mtime >= ?8)

@@ -3,6 +3,7 @@
     api,
     ApiError,
     type RemoteGrantInfo,
+    type RemoteMount,
     type RemoteTokenInfo,
     type Root,
   } from '../api';
@@ -14,6 +15,7 @@
   import PencilHint from './PencilHint.svelte';
   import CollapseToggle from './CollapseToggle.svelte';
   import DirectoryPicker from './DirectoryPicker.svelte';
+  import RootSelect from './RootSelect.svelte';
 
   const collapseDuration =
     typeof window !== 'undefined' &&
@@ -30,6 +32,7 @@
   let grants = $state<RemoteGrantInfo[]>([]);
   let tokens = $state<RemoteTokenInfo[]>([]);
   let roots = $state<Root[]>([]);
+  let mounts = $state<Record<number, RemoteMount>>({});
   let loading = $state(false);
   let busy = $state(false);
   let error = $state('');
@@ -155,6 +158,9 @@
           root.kind !== 'remote' ||
           (root.online !== false && chainAllowed.has(root.id)),
       );
+      const nextMounts: Record<number, RemoteMount> = {};
+      for (const mount of mountResult.mounts) nextMounts[mount.root_id] = mount;
+      mounts = nextMounts;
       if (grantRoot === null || !roots.some((root) => root.id === grantRoot)) {
         grantRoot = roots[0]?.id ?? null;
       }
@@ -668,19 +674,21 @@
     >
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
         <header><h2>{t($language, '添加授权目录')}</h2></header>
-        <label class="field"><span>{t($language, '根目录')}</span>
-          <select
-            value={grantRoot}
-            onchange={(event) => {
-              const value = Number(event.currentTarget.value);
+        <div class="field">
+          <span>{t($language, '根目录')}</span>
+          <RootSelect
+            roots={roots}
+            rootId={grantRoot ?? 0}
+            {mounts}
+            showLabel={false}
+            label={t($language, '根目录')}
+            onchange={(value) => {
               grantRoot = value;
               grantPath = '';
               if (roots.find((root) => root.id === value)?.read_only) grantMode = 'ro';
             }}
-          >
-            {#each roots as root (root.id)}<option value={root.id}>{root.alias}</option>{/each}
-          </select>
-        </label>
+          />
+        </div>
         <label class="field"><span>{t($language, '路径')}</span>
           <div
             class="path-input"

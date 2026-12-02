@@ -186,12 +186,14 @@ fn map_indexed_entry(
     writable: bool,
     can_delete: bool,
     hardlink_count: u64,
+    hidden: bool,
 ) -> fsops::Entry {
     // Recompute preview support from the current settings so a stale indexed
     // flag cannot keep requesting thumbnails that are now disabled.
     let has_preview = !entry.is_dir && crate::thumbs::can_preview(&entry.name, video_enabled);
     fsops::Entry {
         name: entry.name,
+        hidden,
         is_dir: entry.is_dir,
         is_symlink: false,
         size: entry.size,
@@ -226,24 +228,25 @@ async fn map_indexed_entries(
         probes
             .into_iter()
             .map(|(name, is_dir)| {
-                let path = base.join(name);
+                let path = base.join(&name);
+                let hidden = fsops::is_hidden_path(&path, &name);
                 let (readable, writable) = fsops::entry_access(&path, is_dir);
                 let hardlink_count = if is_dir {
                     1
                 } else {
                     fsops::hardlink_count(&path)
                 };
-                (readable, writable, can_delete, hardlink_count)
+                (readable, writable, can_delete, hardlink_count, hidden)
             })
-            .collect::<Vec<(bool, bool, bool, u64)>>()
+            .collect::<Vec<(bool, bool, bool, u64, bool)>>()
     })
     .await
-    .unwrap_or_else(|_| vec![(true, false, false, 1); count]);
+    .unwrap_or_else(|_| vec![(true, false, false, 1, false); count]);
     entries
         .into_iter()
         .zip(permissions)
         .map(
-            |(entry, (readable, writable, can_delete, hardlink_count))| {
+            |(entry, (readable, writable, can_delete, hardlink_count, hidden))| {
                 map_indexed_entry(
                     entry,
                     video_enabled,
@@ -251,6 +254,7 @@ async fn map_indexed_entries(
                     writable,
                     can_delete,
                     hardlink_count,
+                    hidden,
                 )
             },
         )
@@ -513,7 +517,7 @@ pub async fn list(
 
     if sort_by_size {
         if !show_hidden {
-            all_entries.retain(|entry| !entry.name.starts_with('.'));
+            all_entries.retain(|entry| !entry.hidden);
         }
         let (mut entries, unknown) =
             enrich_directory_sizes(&state, all_entries, &resolved.absolute).await?;
@@ -574,7 +578,7 @@ pub async fn list(
 
     if let Some(focus_name) = focus.as_deref() {
         if !show_hidden {
-            all_entries.retain(|entry| !entry.name.starts_with('.'));
+            all_entries.retain(|entry| !entry.hidden);
         }
         let total = all_entries.len();
         let focus_offset = all_entries
@@ -647,7 +651,7 @@ pub async fn list(
             .collect()
     };
     if !show_hidden {
-        entries.retain(|entry| !entry.name.starts_with('.'));
+        entries.retain(|entry| !entry.hidden);
     }
     for entry in &mut entries {
         entry.has_preview = !entry.is_dir && crate::thumbs::can_preview(&entry.name, video_enabled);

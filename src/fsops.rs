@@ -5,6 +5,8 @@ use std::fs::{FileTimes, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,6 +22,8 @@ use crate::pathresolver::ResolvedPath;
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry {
     pub name: String,
+    #[serde(default)]
+    pub hidden: bool,
     pub is_dir: bool,
     pub is_symlink: bool,
     pub size: i64,
@@ -35,6 +39,41 @@ pub struct Entry {
     pub writable: bool,
     pub can_delete: bool,
     pub hardlink_count: u64,
+}
+
+/// Hidden by name (dotfile) or by the Windows hidden attribute.
+pub fn is_hidden_name(name: &str, metadata: &std::fs::Metadata) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Hidden check for paths whose metadata is not already available.
+pub fn is_hidden_path(path: &Path, name: &str) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        std::fs::symlink_metadata(path)
+            .map(|metadata| is_hidden_name(name, &metadata))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +168,7 @@ pub fn list_dir(resolved: &ResolvedPath, sort: &str, order: &str) -> Result<Vec<
         let hardlink_count = 1_u64;
 
         entries.push(Entry {
+            hidden: is_hidden_name(&name, &metadata),
             name,
             is_dir,
             is_symlink,

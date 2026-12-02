@@ -3,6 +3,7 @@
   import { api, type Entry, type Root } from '../api';
   import { language, t } from '../i18n';
   import Icon from './Icon.svelte';
+  import RootSelect from './RootSelect.svelte';
   import { overlayGuard } from '../overlayGuard';
 
   let {
@@ -68,16 +69,17 @@
         ><Icon name="close" size={18} /></button
       >
     </header>
-    <select
-      value={rootId}
-      onchange={(event) => {
-        rootId = Number((event.currentTarget as HTMLSelectElement).value);
+    <RootSelect
+      {roots}
+      {rootId}
+      showLabel={false}
+      label={t($language, '存储目录')}
+      onchange={(value) => {
+        rootId = value;
         path = '';
         void load();
       }}
-    >
-      {#each roots as root (root.id)}<option value={root.id}>{root.alias}</option>{/each}
-    </select>
+    />
     <div class="crumbs">/{path}</div>
     <div class="picker-list">
       {#if loading}<p class="muted">{t($language, '加载中…')}</p>{:else if error}<p class="error">
@@ -125,14 +127,6 @@
   h2 {
     margin: 0;
     font-size: var(--fs-20);
-  }
-  select {
-    height: 38px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--text);
   }
   .crumbs {
     overflow: hidden;

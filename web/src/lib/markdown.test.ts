@@ -1,5 +1,13 @@
+import { marked } from 'marked';
 import { describe, expect, it } from 'vitest';
 import { resolveMarkdownImage } from './markdown';
+
+function imageSrc(markdown: string): string {
+  const html = String(marked.parse(markdown));
+  const match = /<img src="([^"]+)"/.exec(html);
+  if (!match?.[1]) throw new Error(`no image in ${html}`);
+  return match[1];
+}
 
 describe('resolveMarkdownImage', () => {
   it('resolves a relative path next to the markdown file', () => {
@@ -17,9 +25,43 @@ describe('resolveMarkdownImage', () => {
     );
   });
 
-  it('encodes spaces and Chinese names', () => {
-    expect(resolveMarkdownImage('截图 1.png', 3, 'readme.md')).toBe(
-      '/api/v1/download?root=3&path=%E6%88%AA%E5%9B%BE%201.png&inline=true',
+  it('accepts the percent-encoding that marked emits', () => {
+    expect(
+      resolveMarkdownImage(
+        imageSrc('![pic](<../目录/图片 1.png>)'),
+        3,
+        'readme.md',
+      ),
+    ).toBe(
+      '/api/v1/download?root=3&path=%E7%9B%AE%E5%BD%95/%E5%9B%BE%E7%89%87%201.png&inline=true',
+    );
+    expect(
+      resolveMarkdownImage('../%E7%9B%AE%E5%BD%95/%E5%9B%BE%E7%89%87%201.png', 3, 'readme.md'),
+    ).toBe(
+      '/api/v1/download?root=3&path=%E7%9B%AE%E5%BD%95/%E5%9B%BE%E7%89%87%201.png&inline=true',
+    );
+    expect(
+      resolveMarkdownImage(imageSrc('![pic](../目录/图片.png)'), 3, 'docs/readme.md'),
+    ).toBe(
+      '/api/v1/download?root=3&path=%E7%9B%AE%E5%BD%95/%E5%9B%BE%E7%89%87.png&inline=true',
+    );
+  });
+
+  it('clamps parent traversal at the root', () => {
+    expect(resolveMarkdownImage('../../etc/passwd', 3, 'docs/readme.md')).toBe(
+      '/api/v1/download?root=3&path=etc/passwd&inline=true',
+    );
+    expect(resolveMarkdownImage('../../../a.png', 3, 'readme.md')).toBe(
+      '/api/v1/download?root=3&path=a.png&inline=true',
+    );
+    expect(
+      resolveMarkdownImage('../%E5%9B%BE%E7%89%87.png', 3, 'readme.md'),
+    ).toBe('/api/v1/download?root=3&path=%E5%9B%BE%E7%89%87.png&inline=true');
+  });
+
+  it('encodes literal percent signs once', () => {
+    expect(resolveMarkdownImage('100%.png', 3, 'readme.md')).toBe(
+      '/api/v1/download?root=3&path=100%25.png&inline=true',
     );
   });
 
@@ -30,8 +72,8 @@ describe('resolveMarkdownImage', () => {
     expect(resolveMarkdownImage('#anchor', 3, 'readme.md')).toBeNull();
   });
 
-  it('rejects paths that escape the root', () => {
-    expect(resolveMarkdownImage('../../etc/passwd', 3, 'docs/readme.md')).toBeNull();
+  it('rejects paths that resolve to the root itself', () => {
     expect(resolveMarkdownImage('..', 3, 'readme.md')).toBeNull();
+    expect(resolveMarkdownImage('../../', 3, 'docs/readme.md')).toBeNull();
   });
 });

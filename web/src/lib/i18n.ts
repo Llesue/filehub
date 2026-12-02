@@ -8,6 +8,7 @@ const en: Record<string, string> = {
   存储目录: 'Storage directories',
   暂无目录: 'No locations',
   分享: 'Shares',
+  分享文件: 'Share',
   '分享 {count} 个文件': 'Share {count} files',
   目录请单独分享: 'Share folders separately',
   分享管理: 'Share management',
@@ -789,6 +790,11 @@ const en: Record<string, string> = {
   '删除 {name}': 'Delete {name}',
   有未保存修改: 'Unsaved changes',
   已保存: 'Saved',
+  '已保存，保存期间有新修改，未关闭':
+    'Saved, but newer changes were made while saving; the editor stays open',
+  '当前编码无法表示部分字符，请切换到 UTF-8 后保存':
+    'The current encoding cannot represent some characters; switch to UTF-8 before saving',
+  '保存并关闭（Ctrl/⌘+S 仅保存）': 'Save and close (Ctrl/Cmd+S saves without closing)',
   品牌: 'Branding',
   '下载 / ZIP': 'Downloads / ZIP',
   'ZIP 最大下载': 'ZIP size limit',
@@ -797,6 +803,8 @@ const en: Record<string, string> = {
 
   属性: 'Properties',
   详情: 'Details',
+  '100% 实际大小': 'Actual size (100%)',
+  适应窗口: 'Fit to window',
   路径: 'Path',
   创建时间: 'Created',
   访问时间: 'Accessed',
@@ -839,6 +847,7 @@ const en: Record<string, string> = {
   复位: 'Reset',
   显示预览图: 'Show preview',
   显示原图: 'Show original',
+  '加载原图…': 'Loading original…',
   关闭预览: 'Close preview',
   重新生成缩略图: 'Regenerate thumbnail',
   缩略图限制: 'Thumbnail limits',

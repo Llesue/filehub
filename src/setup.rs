@@ -7,6 +7,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::cmp::Ordering;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,14 @@ const DEFAULT_DATA_DIR: &str = r"C:\ProgramData\FileHub";
 const INSTALL_DIR: &str = r"C:\Program Files\FileHub";
 const TOKEN_FILE: &str = "setup-token.txt";
 const FIREWALL_RULE: &str = "FileHub";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeOutcome {
+    Upgraded,
+    UpToDate,
+    Declined,
+    Failed,
+}
 
 pub enum Outcome {
     /// Nothing left for the caller to start.
@@ -56,12 +65,12 @@ pub fn run_wizard(yes: bool, force: bool, elevated: Option<&Path>) -> anyhow::Re
         bail!("setup wizard needs an interactive console; use --yes for defaults");
     }
 
-    println!("FileHub 首次启动向导");
-    println!();
-
     if open_existing_if_running(yes, force) {
         return Ok(Outcome::Exit);
     }
+
+    println!("FileHub 首次启动向导");
+    println!();
 
     let existing_config = platform::default_config_path();
 
@@ -265,16 +274,16 @@ fn run_elevated(request_path: &Path) -> anyhow::Result<()> {
     if request.upgrade {
         // Never rewrite the config here: it may carry custom paths and
         // settings far beyond what the wizard collects.
-        upgrade_install(&request, listen)?;
+        upgrade_install(&request)?;
     } else {
         write_config(&request.config_path, &request.data_dir, listen)?;
-        let executable = install_executable()?;
+        let executable = install_executable(&Path::new(INSTALL_DIR).join("filehub.exe"))?;
         service::install_at(&executable, Some(&request.config_path), true, false)
             .context("安装 FileHub 服务失败")?;
         if listen.ip().is_unspecified() {
             add_firewall_rule(listen.port());
         }
-        wait_for_health(listen)?;
+        wait_for_health(listen, env!("CARGO_PKG_VERSION"))?;
     }
     let url = local_url(listen);
     println!();
@@ -295,6 +304,9 @@ fn run_elevated(request_path: &Path) -> anyhow::Result<()> {
         }
     }
 
+    if request.upgrade {
+        return Ok(());
+    }
     open_browser(&url);
     println!();
     println!("30 秒后自动关闭，按回车立即关闭...");
@@ -302,16 +314,17 @@ fn run_elevated(request_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn install_executable() -> anyhow::Result<PathBuf> {
+fn install_executable(target: &Path) -> anyhow::Result<PathBuf> {
     let current = std::env::current_exe().context("无法定位 FileHub 可执行文件")?;
-    let target = Path::new(INSTALL_DIR).join("filehub.exe");
-    std::fs::create_dir_all(INSTALL_DIR)
-        .with_context(|| format!("无法创建安装目录 {INSTALL_DIR}"))?;
-    if !platform::paths_equal(&current, &target) {
-        std::fs::copy(&current, &target)
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建安装目录 {}", parent.display()))?;
+    }
+    if !platform::paths_equal(&current, target) {
+        std::fs::copy(&current, target)
             .with_context(|| format!("无法复制 {} 到 {}", current.display(), target.display()))?;
     }
-    Ok(target)
+    Ok(target.to_path_buf())
 }
 
 fn write_config(config_path: &Path, data_dir: &Path, listen: SocketAddr) -> anyhow::Result<()> {
@@ -404,30 +417,85 @@ fn is_elevated() -> bool {
         .unwrap_or(false)
 }
 
-fn service_is_running() -> bool {
-    matches!(
-        service::query(),
-        Ok(Some(windows_service::service::ServiceState::Running))
-    )
+fn service_install() -> Option<service::ServiceInstall> {
+    match service::install_info() {
+        Ok(info) => info,
+        Err(error) => {
+            log_setup(&format!("service config query failed: {error:#}"));
+            None
+        }
+    }
 }
 
 /// If the installed service or another FileHub instance already serves the
 /// configured address, offer an upgrade when the binary is newer, then open it.
 pub fn open_existing_if_running(yes: bool, force: bool) -> bool {
-    let config_path = platform::default_config_path();
-    let listen = existing_listen(&config_path).unwrap_or(default_listen());
-    if service_is_running() || is_filehub(listen) {
-        maybe_upgrade(yes, force, &config_path, listen);
+    let install = service_install();
+    let config_path = install
+        .as_ref()
+        .and_then(|item| item.config_path.clone())
+        .unwrap_or_else(platform::default_config_path);
+    let listen = existing_listen(&config_path).unwrap_or_else(default_listen);
+    let service_installed = install.is_some() || matches!(service::query(), Ok(Some(_)));
+    let health_online = is_filehub(listen);
+    if !service_installed && !health_online {
+        return false;
+    }
+    log_setup(&format!(
+        "detected service={service_installed} health={health_online} config={} listen={listen}",
+        config_path.display()
+    ));
+
+    if service_installed {
+        let outcome = maybe_upgrade(yes, force, install.as_ref(), &config_path, listen);
+        if outcome == UpgradeOutcome::Failed {
+            pause();
+            return true;
+        }
+        // Declining an upgrade must not leave a stopped service behind and
+        // then open a browser that cannot connect.
+        if !is_filehub(listen) {
+            if let Err(error) = service::start_existing() {
+                eprintln!("启动 FileHub 服务失败：{error:#}");
+                log_setup(&format!("start after decline failed: {error:#}"));
+                pause();
+                return true;
+            }
+            let _ = wait_for_health_any(listen);
+        }
         let url = local_url(listen);
         println!("FileHub 已经在运行：{url}");
         open_browser(&url);
         return true;
     }
-    false
+
+    // A foreground instance is not a service. It owns the port, so installing
+    // or restarting a service would only produce a false healthy response from
+    // the old process.
+    if let Some(version) = running_version(listen)
+        && matches!(
+            crate::updates::compare_versions(env!("CARGO_PKG_VERSION"), &version),
+            Some(Ordering::Greater)
+        )
+    {
+        eprintln!(
+            "检测到前台运行的 FileHub {version}，当前程序是 {}。",
+            env!("CARGO_PKG_VERSION")
+        );
+        eprintln!(
+            "前台实例占用了 {listen}，无法原地升级。请先关闭它，再运行 setup 安装/升级服务。"
+        );
+        log_setup("foreground instance blocks upgrade");
+        pause();
+        return true;
+    }
+    let url = local_url(listen);
+    println!("FileHub 已经在运行：{url}");
+    open_browser(&url);
+    true
 }
 
-fn installed_version() -> Option<String> {
-    let executable = Path::new(INSTALL_DIR).join("filehub.exe");
+fn installed_version(executable: &Path) -> Option<String> {
     let output = Command::new(executable).arg("--version").output().ok()?;
     if !output.status.success() {
         return None;
@@ -436,35 +504,156 @@ fn installed_version() -> Option<String> {
     text.split_whitespace().last().map(str::to_owned)
 }
 
-fn maybe_upgrade(yes: bool, force: bool, config_path: &Path, listen: SocketAddr) {
-    let Some(installed) = installed_version() else {
-        return;
-    };
+fn maybe_upgrade(
+    yes: bool,
+    force: bool,
+    install: Option<&service::ServiceInstall>,
+    config_path: &Path,
+    listen: SocketAddr,
+) -> UpgradeOutcome {
     let current = env!("CARGO_PKG_VERSION");
-    match crate::updates::compare_versions(current, &installed) {
-        Some(std::cmp::Ordering::Greater) => {
-            println!("检测到已安装 {installed}，当前程序是 {current}。");
+    let target = install
+        .map(|item| item.executable.clone())
+        .unwrap_or_else(|| Path::new(INSTALL_DIR).join("filehub.exe"));
+    let installed = installed_version(&target);
+    let running = running_version(listen);
+    println!(
+        "当前程序 {current}；安装文件 {}；运行中 {}。",
+        installed.as_deref().unwrap_or("未知"),
+        running.as_deref().unwrap_or("未知")
+    );
+    log_setup(&format!(
+        "version check current={current} installed={} running={} target={}",
+        installed.as_deref().unwrap_or("unknown"),
+        running.as_deref().unwrap_or("unknown"),
+        target.display()
+    ));
+
+    // Do not overwrite a newer installed binary just because the running
+    // process is older. This can happen when an administrator double-clicks an
+    // older download after installing a newer build manually.
+    if !force
+        && let Some(installed_version) = installed.as_deref()
+        && matches!(
+            crate::updates::compare_versions(current, installed_version),
+            Some(Ordering::Less)
+        )
+    {
+        println!(
+            "安装文件 {installed_version} 高于当前程序 {current}；默认不降级（需要时加 --force）。"
+        );
+        if !is_filehub(listen) {
+            if let Err(error) = service::start_existing() {
+                eprintln!("启动现有服务失败：{error:#}");
+                log_setup(&format!("start newer installed binary failed: {error:#}"));
+                return UpgradeOutcome::Failed;
+            }
+            let _ = wait_for_health_any(listen);
         }
-        Some(std::cmp::Ordering::Less) if force => {
-            println!("已安装 {installed}，当前程序 {current}：按 --force 降级。");
-        }
-        Some(std::cmp::Ordering::Less) => {
-            println!(
-                "已安装 {installed}，高于当前程序 {current}；默认不降级（需要时加 --force）。"
-            );
-            return;
-        }
-        _ => return,
+        return UpgradeOutcome::UpToDate;
     }
-    let proceed = if yes {
-        true
-    } else {
-        ask_yes_no("升级系统服务", true).unwrap_or(false)
+
+    // The service may still be the old process even when the file on disk was
+    // already replaced by an earlier attempt. Restarting is enough in that
+    // state; comparing only the file version would return "up to date" and
+    // leave the old UI running forever.
+    if running.as_deref() == Some(current) {
+        log_setup("already running current version");
+        return UpgradeOutcome::UpToDate;
+    }
+    if installed.as_deref() == Some(current) {
+        println!("磁盘上已是 {current}，但运行中的版本不是；重启服务以应用更新。");
+        log_setup("restart to apply already-installed binary");
+        return match restart_service(listen) {
+            Ok(()) => {
+                println!("已重启到 {current}。");
+                UpgradeOutcome::Upgraded
+            }
+            Err(error) => {
+                eprintln!("重启失败：{error:#}");
+                log_setup(&format!("restart failed: {error:#}"));
+                UpgradeOutcome::Failed
+            }
+        };
+    }
+
+    let Some(target_version) = running.as_deref().or(installed.as_deref()) else {
+        println!("无法确定已安装版本（二进制可能已被删除或损坏）。");
+        log_setup("unknown installed/running version");
+        let proceed = if yes {
+            true
+        } else {
+            ask_yes_no("用当前程序重新安装系统服务", true).unwrap_or(false)
+        };
+        if !proceed {
+            return UpgradeOutcome::Declined;
+        }
+        return run_upgrade(config_path, listen);
     };
-    if !proceed {
-        return;
+
+    match crate::updates::compare_versions(current, target_version) {
+        Some(Ordering::Greater) => {
+            println!("检测到 {target_version}，当前程序是 {current}。");
+            let proceed = if yes {
+                true
+            } else {
+                ask_yes_no("升级系统服务", true).unwrap_or(false)
+            };
+            if !proceed {
+                return UpgradeOutcome::Declined;
+            }
+            run_upgrade(config_path, listen)
+        }
+        Some(Ordering::Less) if force => {
+            println!("已安装 {target_version}，当前程序 {current}：按 --force 降级。");
+            run_upgrade(config_path, listen)
+        }
+        Some(Ordering::Less) => {
+            println!(
+                "已安装 {target_version}，高于当前程序 {current}；默认不降级（需要时加 --force）。"
+            );
+            if service::query().ok().flatten().is_some()
+                && let Err(error) = service::start_existing()
+            {
+                eprintln!("启动现有服务失败：{error:#}");
+                log_setup(&format!("start existing failed: {error:#}"));
+                return UpgradeOutcome::Failed;
+            }
+            let _ = wait_for_health(listen, target_version);
+            UpgradeOutcome::UpToDate
+        }
+        Some(Ordering::Equal) => match restart_service(listen) {
+            Ok(()) => UpgradeOutcome::Upgraded,
+            Err(error) => {
+                eprintln!("启动服务失败：{error:#}");
+                log_setup(&format!("start service failed: {error:#}"));
+                UpgradeOutcome::Failed
+            }
+        },
+        None => {
+            println!("无法比较已安装版本 {target_version} 与当前程序 {current}。");
+            log_setup(&format!(
+                "uncomparable version installed={target_version} current={current}"
+            ));
+            let proceed = if yes {
+                true
+            } else {
+                ask_yes_no("用当前程序重装系统服务", true).unwrap_or(false)
+            };
+            if !proceed {
+                return UpgradeOutcome::Declined;
+            }
+            run_upgrade(config_path, listen)
+        }
     }
+}
+
+fn run_upgrade(config_path: &Path, listen: SocketAddr) -> UpgradeOutcome {
     println!("即将升级 Windows 服务，可能会请求管理员权限...");
+    log_setup(&format!(
+        "upgrade requested config={} listen={listen}",
+        config_path.display()
+    ));
     let request = ElevationRequest {
         config_path: config_path.to_path_buf(),
         data_dir: existing_data_dir(config_path).unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR)),
@@ -473,12 +662,23 @@ fn maybe_upgrade(yes: bool, force: bool, config_path: &Path, listen: SocketAddr)
     };
     match run_install_request(&request) {
         Ok(()) => {
-            println!("已升级到 {current}。");
+            println!("已升级到 {}。", env!("CARGO_PKG_VERSION"));
+            log_setup("upgrade finished");
+            UpgradeOutcome::Upgraded
         }
         Err(error) => {
             eprintln!("升级失败：{error:#}");
+            log_setup(&format!("upgrade failed: {error:#}"));
+            UpgradeOutcome::Failed
         }
     }
+}
+
+fn restart_service(listen: SocketAddr) -> anyhow::Result<()> {
+    service::stop_existing()?;
+    service::start_existing()?;
+    wait_for_health(listen, env!("CARGO_PKG_VERSION"))?;
+    Ok(())
 }
 
 fn backup_timestamp() -> u64 {
@@ -504,37 +704,90 @@ fn backup_database(data_dir: &Path, stamp: u64) -> anyhow::Result<Vec<(PathBuf, 
     Ok(backups)
 }
 
-fn upgrade_install(request: &ElevationRequest, listen: SocketAddr) -> anyhow::Result<()> {
-    let executable = Path::new(INSTALL_DIR).join("filehub.exe");
+fn upgrade_install(request: &ElevationRequest) -> anyhow::Result<()> {
+    let install = service_install();
+    let executable = install
+        .as_ref()
+        .map(|item| item.executable.clone())
+        .unwrap_or_else(|| Path::new(INSTALL_DIR).join("filehub.exe"));
+    let config_path = install
+        .as_ref()
+        .and_then(|item| item.config_path.clone())
+        .unwrap_or_else(|| request.config_path.clone());
+    let data_dir = existing_data_dir(&config_path).unwrap_or_else(|| request.data_dir.clone());
+    let listen = existing_listen(&config_path)
+        .or_else(|| request.listen.parse::<SocketAddr>().ok())
+        .unwrap_or_else(default_listen);
+    let old_version = installed_version(&executable);
+    log_setup(&format!(
+        "upgrade start executable={} config={} data={} listen={listen} old={}",
+        executable.display(),
+        config_path.display(),
+        data_dir.display(),
+        old_version.as_deref().unwrap_or("unknown")
+    ));
+
     let stamp = backup_timestamp();
     service::stop_existing().context("无法停止旧服务")?;
-    let binary_backup = PathBuf::from(format!("{}.bak-{stamp}", executable.display()));
-    std::fs::copy(&executable, &binary_backup)
-        .with_context(|| format!("无法备份 {}", executable.display()))?;
-    let db_backups = backup_database(&request.data_dir, stamp)?;
+    let binary_backup = if executable.exists() {
+        let backup = PathBuf::from(format!("{}.bak-{stamp}", executable.display()));
+        std::fs::copy(&executable, &backup)
+            .with_context(|| format!("无法备份 {}", executable.display()))?;
+        Some(backup)
+    } else {
+        None
+    };
+    let db_backups = backup_database(&data_dir, stamp)?;
+
     let outcome = (|| -> anyhow::Result<()> {
-        let installed = install_executable()?;
-        service::install_at(&installed, Some(&request.config_path), true, true)
-            .context("安装新版本服务失败")?;
-        wait_for_health(listen)?;
+        let installed = install_executable(&executable)?;
+        log_setup(&format!(
+            "installed new executable at {}",
+            installed.display()
+        ));
+        // The service is already registered with the real executable path and
+        // launch arguments. Starting it in place preserves a custom account,
+        // dependencies and the config path; deleting/recreating the service
+        // would silently reset them.
+        service::start_existing().context("启动新版本服务失败")?;
+        wait_for_health(listen, env!("CARGO_PKG_VERSION"))?;
+        if !matches!(
+            service::query(),
+            Ok(Some(windows_service::service::ServiceState::Running))
+        ) {
+            bail!("服务没有保持运行状态");
+        }
         Ok(())
     })();
+
     match outcome {
         Ok(()) => {
+            if listen.ip().is_unspecified() {
+                add_firewall_rule(listen.port());
+            }
             println!();
             println!("FileHub 已升级到 {}", env!("CARGO_PKG_VERSION"));
+            log_setup("upgrade succeeded");
             Ok(())
         }
         Err(error) => {
             eprintln!("升级失败：{error:#}");
             eprintln!("正在回滚...");
+            log_setup(&format!("upgrade failed, rolling back: {error:#}"));
             let _ = service::stop_existing();
-            let _ = std::fs::copy(&binary_backup, &executable);
+            if let Some(backup) = &binary_backup {
+                let _ = std::fs::copy(backup, &executable);
+            }
             for (original, backup) in &db_backups {
                 let _ = std::fs::copy(backup, original);
             }
-            let _ = service::install_at(&executable, Some(&request.config_path), true, true);
-            let _ = wait_for_health(listen);
+            let _ = service::start_existing();
+            if let Some(version) = old_version.as_deref() {
+                let _ = wait_for_health(listen, version);
+            } else {
+                let _ = wait_for_health_any(listen);
+            }
+            log_setup("rollback finished");
             bail!("升级失败，已回滚到旧版本")
         }
     }
@@ -566,16 +819,65 @@ fn local_url(listen: SocketAddr) -> String {
     format!("http://{host}:{}/", listen.port())
 }
 
+fn log_setup(message: &str) {
+    let dir = platform::default_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("setup.log"))
+    {
+        let _ = writeln!(file, "[{}] {message}", backup_timestamp());
+    }
+}
+
 fn port_available(listen: SocketAddr) -> bool {
     TcpListener::bind(listen).is_ok()
 }
 
-fn is_filehub(listen: SocketAddr) -> bool {
-    http_get(listen, "/healthz")
-        .is_some_and(|response| response.contains(" 200") && response.contains("filehub"))
+fn health_info(listen: SocketAddr) -> Option<(String, String)> {
+    let response = http_get(listen, "/healthz")?;
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    if !head.lines().next()?.contains(" 200") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let service = value.get("service")?.as_str()?.to_owned();
+    let version = value.get("version")?.as_str()?.to_owned();
+    Some((service, version))
 }
 
-fn wait_for_health(listen: SocketAddr) -> anyhow::Result<()> {
+fn is_filehub(listen: SocketAddr) -> bool {
+    health_info(listen).is_some_and(|(service, _)| service == "filehub")
+}
+
+fn running_version(listen: SocketAddr) -> Option<String> {
+    health_info(listen)
+        .filter(|(service, _)| service == "filehub")
+        .map(|(_, version)| version)
+}
+
+fn wait_for_health(listen: SocketAddr, expected: &str) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Some((service, version)) = health_info(listen)
+            && service == "filehub"
+        {
+            if version == expected {
+                return Ok(());
+            }
+            last = Some(version);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    bail!(
+        "FileHub 没有在 45 秒内以版本 {expected} 就绪（最后看到：{}），请查看 {INSTALL_DIR}\\filehub.log.* 或服务事件",
+        last.as_deref().unwrap_or("无响应")
+    )
+}
+
+fn wait_for_health_any(listen: SocketAddr) -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
         if is_filehub(listen) {

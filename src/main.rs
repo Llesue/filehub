@@ -218,10 +218,12 @@ fn first_run_wizard() -> FirstRun {
         return FirstRun::Continue;
     }
 
+    // A service may have been installed with a custom data directory, so the
+    // default config check must not gate the upgrade/open path.
+    if filehub::setup::open_existing_if_running(false, false) {
+        return FirstRun::Exit;
+    }
     if filehub::platform::default_config_path().exists() {
-        if filehub::setup::open_existing_if_running(false, false) {
-            return FirstRun::Exit;
-        }
         return FirstRun::Continue;
     }
 

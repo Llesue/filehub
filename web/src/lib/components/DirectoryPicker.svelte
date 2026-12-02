@@ -1,13 +1,15 @@
 <script lang="ts">
-  import { api, type Entry, type Root } from '../api';
+  import { api, type Entry, type RemoteMount, type Root } from '../api';
   import { language, t } from '../i18n';
   import FileName from './FileName.svelte';
   import Icon from './Icon.svelte';
+  import RootSelect from './RootSelect.svelte';
 
   let {
     roots,
     rootId,
     path,
+    mounts,
     showRoot = true,
     rootLabel,
     rootName,
@@ -19,6 +21,7 @@
     roots: Root[];
     rootId: number;
     path: string;
+    mounts?: Record<number, RemoteMount>;
     showRoot?: boolean;
     rootLabel?: string;
     rootName?: (root: Root) => string;
@@ -31,19 +34,27 @@
   let directories = $state<Entry[]>([]);
   let loading = $state(false);
   let error = $state('');
+  let loadSeq = 0;
 
   $effect(() => {
     const activeRoot = rootId;
     const activePath = path;
-    void load(activeRoot, activePath);
+    const seq = ++loadSeq;
+    void load(activeRoot, activePath, seq);
   });
 
-  async function load(activeRoot: number, activePath: string): Promise<void> {
-    if (!activeRoot) return;
+  async function load(activeRoot: number, activePath: string, seq: number): Promise<void> {
+    if (!activeRoot) {
+      directories = [];
+      loading = false;
+      error = '';
+      return;
+    }
     loading = true;
     error = '';
     try {
       const result = await api.list(activeRoot, activePath, 'name', 'asc', false);
+      if (seq !== loadSeq) return;
       directories = result.entries.filter(
         (entry) =>
           entry.is_dir &&
@@ -52,11 +63,12 @@
       );
       onReadOnly?.(result.read_only);
     } catch (value) {
+      if (seq !== loadSeq) return;
       error = value instanceof Error ? value.message : t($language, '目录加载失败');
       directories = [];
       onReadOnly?.(false);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
@@ -68,20 +80,20 @@
     onPathChange(path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
   }
 
-  function changeRoot(event: Event): void {
-    onRootChange(Number((event.currentTarget as HTMLSelectElement).value));
+  function changeRoot(next: number): void {
+    onRootChange(next);
   }
 </script>
 
 {#if showRoot}
-  <label class="picker-root">
-    <span>{rootLabel ?? t($language, '存储目录')}</span>
-    <select value={rootId} onchange={changeRoot}>
-      {#each roots as root (root.id)}
-        <option value={root.id}>{rootName ? rootName(root) : root.alias}</option>
-      {/each}
-    </select>
-  </label>
+  <RootSelect
+    {roots}
+    {rootId}
+    {mounts}
+    label={rootLabel ?? t($language, '存储目录')}
+    {rootName}
+    onchange={changeRoot}
+  />
 {/if}
 
 <div class="picker-path">
@@ -121,23 +133,6 @@
 </div>
 
 <style>
-  .picker-root {
-    display: grid;
-    gap: 6px;
-    color: var(--text-2);
-    font-size: var(--fs-13);
-  }
-
-  .picker-root select {
-    width: 100%;
-    height: 36px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--text);
-  }
-
   .picker-path {
     display: flex;
     min-height: 32px;

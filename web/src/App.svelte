@@ -35,7 +35,7 @@
   import Icon from './lib/components/Icon.svelte';
   import AudioPlayer from './lib/components/AudioPlayer.svelte';
   import { initLanguage, language, localeOf, rootAlias, setLanguage, t } from './lib/i18n';
-  import { showNotice, showNoticeAction } from './lib/notices';
+  import { clearNotice, notice, showNotice, showNoticeAction } from './lib/notices';
   import { showToast } from './lib/toast';
   import { branding, brandMark, loadBranding } from './lib/branding';
   import { playAudio, type AudioTrack } from './lib/audio';
@@ -75,6 +75,7 @@
   import { applyTheme, resolveTheme, type Theme, type ThemePreference } from './lib/theme';
   import { splitFileName } from './lib/filename';
   import { classifyFile } from './lib/fileKind';
+  import { avatarColor, avatarInitial } from './lib/avatar';
 
   let theme = $state<Theme>('light');
   type SortField = 'name' | 'size' | 'modified';
@@ -251,7 +252,18 @@
   let marquee = $state<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   let marqueePreview = $state<string[]>([]);
   let suppressSelectionClear = false;
-  let appView = $state<'files' | 'settings' | 'admin' | 'audit' | 'shares'>('files');
+  type AppView = 'files' | 'settings' | 'admin' | 'audit' | 'shares';
+  type AppHistoryState = {
+    filehub: true;
+    view: AppView;
+    rootId: number | null;
+    path: string;
+    seq?: number;
+  };
+  let appView = $state<AppView>('files');
+  let historyReady = false;
+  let historySeq = 0;
+  let suppressHistoryUntil = 0;
   let settingsMounted = $state(false);
   let sharesMounted = $state(false);
   let adminMounted = $state(false);
@@ -557,16 +569,6 @@
     );
   }
 
-  function avatarInitial(name: string): string {
-    return (name.trim().charAt(0) || '?').toUpperCase();
-  }
-
-  function avatarColor(name: string): string {
-    let hash = 0;
-    for (const char of name) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) % 360;
-    return `hsl(${hash} 45% 52%)`;
-  }
-
   function remoteStateBadge(root: Root): string | null {
     const mount = remoteMounts[root.id];
     // A specific mount failure (token, grant, unsupported) is more useful than
@@ -601,9 +603,7 @@
       mountDialogOpen = true;
       return;
     }
-    appView = 'files';
-    activeRootId = root.id;
-    void loadList(root.id, '');
+    switchRoot(root.id);
   }
 
   function mountKey(mount: RemoteMount): string {
@@ -780,9 +780,27 @@
         }
         return;
       }
+      if (
+        event.key === 'F2' &&
+        !typing &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        appView === 'files' &&
+        !searchActive &&
+        !fileShortcutsBlocked()
+      ) {
+        const name = renameShortcutTarget();
+        const entry = name ? entries.find((item) => item.name === name) : undefined;
+        if (entry) {
+          event.preventDefault();
+          openRename(entry);
+        }
+        return;
+      }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && editorOpen) {
         event.preventDefault();
-        void saveEditor(false, false, false);
+        void saveEditor({ closeAfter: false });
         return;
       }
       if (
@@ -915,10 +933,11 @@
       }
     });
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('popstate', onPopState);
     window.addEventListener('resize', updateVirtualRange);
     const autoSaveTimer = window.setInterval(() => {
       if (editorOpen && editorDirty && !editorSaving && !editorReadOnly) {
-        void saveEditor(true);
+        void saveEditor({ auto: true });
       }
     }, 30_000);
     const clockTimer = window.setInterval(() => (clock = Date.now()), 60_000);
@@ -942,6 +961,7 @@
     window.addEventListener('paste', handleClipboardPaste);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('popstate', onPopState);
       window.removeEventListener('resize', updateVirtualRange);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onPageShow);
@@ -1076,6 +1096,7 @@
     entries = [];
     filesLoading = true;
     filesLoadedOnce = false;
+    historyReady = false;
     ensureNotificationOwner(auth.user.id);
     connectEvents(auth.user.id);
     attachUploads(auth.user.id);
@@ -1382,6 +1403,7 @@
       roots = [];
       entries = [];
       currentPath = '';
+      historyReady = false;
       viewRootId = null;
       viewPath = '';
       currentReadOnly = false;
@@ -1392,6 +1414,179 @@
       usagePollTimer = null;
       loggingOut = false;
     }
+  }
+
+  function currentAppHistoryState(): AppHistoryState {
+    return {
+      filehub: true,
+      view: appView,
+      rootId: activeRootId,
+      path: currentPath,
+    };
+  }
+
+  function pushAppHistory(force = false): void {
+    if (!historyReady) return;
+    const next = currentAppHistoryState();
+    const previous = window.history.state as AppHistoryState | null;
+    if (
+      !force &&
+      previous?.filehub &&
+      previous.view === next.view &&
+      previous.rootId === next.rootId &&
+      previous.path === next.path
+    ) {
+      return;
+    }
+    historySeq += 1;
+    window.history.pushState({ ...next, seq: historySeq }, '');
+  }
+
+  function replaceAppHistory(): void {
+    historySeq += 1;
+    window.history.replaceState({ ...currentAppHistoryState(), seq: historySeq }, '');
+    historyReady = true;
+  }
+
+  function setAppView(next: AppView): void {
+    if (appView === next) return;
+    appView = next;
+    pushAppHistory();
+  }
+
+  function switchRoot(rootId: number): void {
+    appView = 'files';
+    activeRootId = rootId;
+    currentPath = '';
+    pushAppHistory();
+    void loadList(rootId, '');
+  }
+
+  function closeTopOverlay(skipPreview = false): boolean {
+    if ($notice) {
+      clearNotice();
+      return true;
+    }
+    if (confirmState) {
+      confirmState = null;
+      return true;
+    }
+    if (nameDialog) {
+      nameDialog = null;
+      return true;
+    }
+    if (sidebarOpen) {
+      sidebarOpen = false;
+      return true;
+    }
+    if (mountDialogOpen) {
+      mountDialogOpen = false;
+      return true;
+    }
+    if (accountOpen) {
+      accountOpen = false;
+      return true;
+    }
+    if (properties) {
+      properties = null;
+      return true;
+    }
+    if (transfer) {
+      transfer = null;
+      return true;
+    }
+    if (shareTargets) {
+      shareTargets = null;
+      return true;
+    }
+    if (shareCurrent) {
+      shareCurrent = null;
+      return true;
+    }
+    if (dirStatsOpen) {
+      dirStatsOpen = false;
+      return true;
+    }
+    if (searchModalOpen) {
+      closeSearchModal();
+      return true;
+    }
+    if (!skipPreview && preview) {
+      closePreview();
+      return true;
+    }
+    if (editorOpen) {
+      closeEditor();
+      return true;
+    }
+    if (pathMenuOpen) {
+      pathMenuOpen = false;
+      return true;
+    }
+    if (contextMenu) {
+      contextMenu = null;
+      return true;
+    }
+    if (blankMenu) {
+      blankMenu = null;
+      return true;
+    }
+    return false;
+  }
+
+  function restoreAppHistory(state: AppHistoryState): void {
+    searchActive = false;
+    searchQuery = '';
+    searchResults = [];
+    pathMenuOpen = false;
+    appView = state.view;
+    if (state.rootId !== null) {
+      activeRootId = state.rootId;
+      currentPath = state.path;
+    }
+    if (state.view === 'files' && state.rootId !== null) {
+      void loadList(state.rootId, state.path);
+    }
+  }
+
+  function onPopState(event: PopStateEvent): void {
+    const state = event.state as AppHistoryState | null;
+    if (!state?.filehub || !user) return;
+    const direction =
+      state.seq !== undefined && state.seq > historySeq ? 1 : -1;
+    // Mouse side buttons are handled by the lightbox as previous/next. Some
+    // browsers still navigate their history after the DOM event, so put the
+    // current directory entry back and ignore that navigation.
+    if (performance.now() < suppressHistoryUntil) {
+      suppressHistoryUntil = 0;
+      pushAppHistory(true);
+      return;
+    }
+    // Browsers that do not expose mouse side buttons still fire popstate. In
+    // that case use the history sequence to walk the gallery instead of
+    // navigating the directory behind the lightbox.
+    if (preview) {
+      if (closeTopOverlay(true)) {
+        pushAppHistory(true);
+        return;
+      }
+      stepPreview(direction);
+      pushAppHistory(true);
+      return;
+    }
+    // A back/forward gesture over an open overlay should close the overlay
+    // instead of navigating behind it. The browser has already moved one
+    // entry back, so replace that position with the current directory.
+    if (closeTopOverlay()) {
+      pushAppHistory(true);
+      return;
+    }
+    if (state.seq !== undefined) historySeq = state.seq;
+    restoreAppHistory(state);
+  }
+
+  function suppressMouseHistoryNavigation(): void {
+    suppressHistoryUntil = performance.now() + 1_000;
   }
 
   async function loadRoots(): Promise<void> {
@@ -1411,9 +1606,11 @@
         filesLoading = false;
         filesLoadedOnce = false;
         filesError = t($language, '当前账号还没有可访问的目录');
+        replaceAppHistory();
         return;
       }
       await loadList(next.id, '');
+      replaceAppHistory();
       void refreshRemoteCaps();
     } catch (error) {
       filesLoading = false;
@@ -2328,6 +2525,8 @@
     searchQuery = '';
     searchResults = [];
     if (activeRootId !== null) {
+      currentPath = path;
+      pushAppHistory();
       void loadList(activeRootId, path);
     }
   }
@@ -2899,6 +3098,11 @@
       : t($language, '链接');
   }
 
+  function isHiddenEntry(entry: Entry): boolean {
+    // Older peers do not send `hidden`; dotfiles are hidden everywhere.
+    return entry.hidden ?? entry.name.startsWith('.');
+  }
+
   function isBrokenLink(entry: Entry): boolean {
     return (
       entry.is_symlink &&
@@ -3221,6 +3425,91 @@
     void openEntry(entry);
   }
 
+  function closePreview(): void {
+    const entry = preview ? preview.items[preview.index] : undefined;
+    if (entry && activeRootId !== null) {
+      cancelThumbScope(activeRootId, joinPath(currentPath, entry.name), 'file');
+    }
+    preview = null;
+  }
+
+  function stepPreview(delta: number): void {
+    if (!preview) return;
+    const next = preview.index + delta;
+    if (next < 0) {
+      closePreview();
+      return;
+    }
+    if (next >= preview.items.length) return;
+    const previous = preview.items[preview.index];
+    if (previous && activeRootId !== null) {
+      cancelThumbScope(activeRootId, joinPath(currentPath, previous.name), 'file');
+    }
+    preview = { ...preview, index: next };
+  }
+
+  function sharePreviewEntry(entry: Entry): void {
+    if (activeRoot?.kind === 'remote' && !remoteShareAllowed) {
+      showToast(t($language, '上游未允许链式分享，无法创建分享'));
+      return;
+    }
+    closePreview();
+    shareTargets = [entry];
+  }
+
+  function detailsPreviewEntry(entry: Entry): void {
+    if (activeRootId === null) return;
+    const rootId = activeRootId;
+    closePreview();
+    void openProperties(rootId, joinPath(currentPath, entry.name));
+  }
+
+  function deletePreviewEntry(entry: Entry): void {
+    closePreview();
+    void requestDelete([entry]);
+  }
+
+  function canRenameEntry(entry: Entry): boolean {
+    return !currentReadOnly && remoteCan('rename') && entry.can_delete !== false;
+  }
+
+  function openRename(entry: Entry): void {
+    if (!canRenameEntry(entry)) return;
+    nameDialog = {
+      mode: 'rename',
+      entry,
+      title: t($language, '重命名'),
+      label: t($language, '新名称'),
+      initialValue: entry.name,
+    };
+  }
+
+  function renameShortcutTarget(): string | null {
+    if (selected.length > 1) return null;
+    if (selected.length === 1) return selected[0] ?? null;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return null;
+    return active.closest<HTMLElement>('[data-entry-name]')?.dataset.entryName ?? null;
+  }
+
+  function fileShortcutsBlocked(): boolean {
+    return Boolean(
+      $notice ||
+        contextMenu ||
+        nameDialog ||
+        confirmState ||
+        preview ||
+        editorOpen ||
+        transfer ||
+        shareTargets ||
+        shareCurrent ||
+        properties ||
+        dirStatsOpen ||
+        searchModalOpen ||
+        accountOpen,
+    );
+  }
+
   function runContextAction(
     action:
       | 'preview'
@@ -3282,13 +3571,7 @@
       shareTargets = targets;
     }
     if (action === 'rename' && targets.length === 1) {
-      nameDialog = {
-        mode: 'rename',
-        entry,
-        title: t($language, '重命名'),
-        label: t($language, '新名称'),
-        initialValue: entry.name,
-      };
+      openRename(entry);
     }
     if (action === 'archive-zip') {
       archiveTargets = targets;
@@ -4361,24 +4644,32 @@
     void reloadEditorEncoding(value);
   }
 
-  function contentForSave(): string {
-    if (editorLineEnding !== 'crlf') return editorContent;
-    return editorContent.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
+  function contentForSave(content = editorContent): string {
+    if (editorLineEnding !== 'crlf') return content;
+    return content.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
   }
 
-  async function saveEditor(
+  async function saveEditor({
     auto = false,
     force = false,
     closeAfter = true,
-  ): Promise<void> {
+    prompted = false,
+  }: {
+    auto?: boolean;
+    force?: boolean;
+    closeAfter?: boolean;
+    prompted?: boolean;
+  } = {}): Promise<void> {
     if (activeRootId === null || !editorOpen || editorReadOnly || currentReadOnly) return;
+    if (editorSaving) return;
+    const snapshot = editorContent;
     editorSaving = true;
     editorError = '';
     try {
       const saved = await api.saveFile(
         activeRootId,
         editorPath,
-        contentForSave(),
+        contentForSave(snapshot),
         editorEtag,
         csrf,
         editorEncoding,
@@ -4386,20 +4677,27 @@
         force,
       );
       editorEtag = saved.etag;
-      editorOriginalContent = editorContent;
-      if (!auto && closeAfter) closeEditor(true);
-      if (!auto && !closeAfter) showToast(t($language, '已保存'));
+      editorOriginalContent = snapshot;
+      if (!auto) {
+        if (editorContent !== snapshot) {
+          showToast(t($language, '已保存，保存期间有新修改，未关闭'));
+        } else if (closeAfter) {
+          closeEditor(true);
+        } else {
+          showToast(t($language, '已保存'));
+        }
+      }
       clearDirSizeCache();
       await loadList(activeRootId, currentPath);
     } catch (error) {
-      if (error instanceof ApiError && error.status === 412 && !auto) {
+      if (error instanceof ApiError && error.status === 412 && !auto && !prompted) {
         confirmState = {
           title: t($language, '文件已被修改'),
           message: t($language, '文件已被其他操作修改。要用当前内容覆盖吗？'),
           requireText: null,
           action: () => {
             confirmState = null;
-            void saveEditor(true, true);
+            void saveEditor({ force: true, closeAfter, prompted: true });
           },
         };
       } else if (error instanceof ApiError && error.status === 412) {
@@ -4415,17 +4713,21 @@
         endEditPresence();
         editorError = t($language, '目录已设为只读，无法保存');
       } else if (error instanceof ApiError && error.code === 'ENCODING_UNREPRESENTABLE') {
-        confirmState = {
-          title: t($language, '无法用当前编码保存'),
-          message: t($language, '当前编码无法表示部分字符，改为 UTF-8 保存？'),
-          requireText: null,
-          action: () => {
-            confirmState = null;
-            editorEncoding = 'utf-8';
-            editorBom = false;
-            void saveEditor();
-          },
-        };
+        if (auto) {
+          editorError = t($language, '当前编码无法表示部分字符，请切换到 UTF-8 后保存');
+        } else {
+          confirmState = {
+            title: t($language, '无法用当前编码保存'),
+            message: t($language, '当前编码无法表示部分字符，改为 UTF-8 保存？'),
+            requireText: null,
+            action: () => {
+              confirmState = null;
+              editorEncoding = 'utf-8';
+              editorBom = false;
+              void saveEditor({ closeAfter, prompted: true });
+            },
+          };
+        }
       } else {
         editorError = error instanceof Error ? error.message : t($language, '保存失败');
       }
@@ -4777,11 +5079,7 @@
               animate:flip={draggingRootId === root.id ? { duration: 0 } : rootFlip}
               draggable={!reorderingRoots}
               title={rootLabel(root.alias)}
-              onclick={() => {
-                appView = 'files';
-                activeRootId = root.id;
-                void loadList(root.id, '');
-              }}
+              onclick={() => switchRoot(root.id)}
               ondragstart={(event) => onRootDragStart(event, root, 'local')}
               ondragover={(event) => onRootDragOver(event, root, 'local')}
               ondragleave={() => {
@@ -4961,7 +5259,7 @@
             type="button"
             class:active={appView === 'shares'}
             class="nav-item"
-            onclick={() => (appView = 'shares')}
+            onclick={() => setAppView('shares')}
           >
             <Icon name="share" size={18} />
             <span class="nav-label">{t($language, '分享管理')}</span>
@@ -5262,7 +5560,7 @@
               <div class:view-hidden={appView !== 'admin'}>
                 <AdminPage
                   {csrf}
-                  onAudit={() => (appView = 'audit')}
+                  onAudit={() => setAppView('audit')}
                   onRootsChanged={() => void refreshRoots()}
                 />
               </div>
@@ -5272,7 +5570,7 @@
             {:else if appView === 'admin'}
               <!-- kept mounted above so returning to admin does not reload -->
             {:else if appView === 'audit'}
-              <AuditPage onBack={() => (appView = 'admin')} />
+              <AuditPage onBack={() => setAppView('admin')} />
             {:else if appView === 'shares'}
               <!-- kept mounted above so returning to shares does not reload -->
             {:else}
@@ -5726,6 +6024,7 @@
                           <tr
                             data-entry-name={entry.name}
                             class:selected={isSelected(entry.name)}
+                            class:hidden-entry={isHiddenEntry(entry)}
                             class:drag-source={isDragSource(entry)}
                             class:drop-target={entry.is_dir && dragOverKey === entryDragKey(entry)}
                             class:drop-invalid={entry.is_dir &&
@@ -5880,6 +6179,7 @@
                           class="file-card"
                           data-entry-name={entry.name}
                           class:selected={isSelected(entry.name)}
+                          class:hidden-entry={isHiddenEntry(entry)}
                           class:drag-source={isDragSource(entry)}
                           class:drop-target={entry.is_dir && dragOverKey === entryDragKey(entry)}
                           class:drop-invalid={entry.is_dir &&
@@ -6006,6 +6306,7 @@
                           class="file-tile"
                           data-entry-name={entry.name}
                           class:selected={isSelected(entry.name)}
+                          class:hidden-entry={isHiddenEntry(entry)}
                           class:drag-source={isDragSource(entry)}
                           class:drop-target={entry.is_dir && dragOverKey === entryDragKey(entry)}
                           class:drop-invalid={entry.is_dir &&
@@ -6194,11 +6495,11 @@
         ? api.avatarUrl(user.id, preferences.avatar_version)
         : ''}
       onSettings={() => {
-        appView = 'settings';
+        setAppView('settings');
         accountOpen = false;
       }}
       onAdmin={() => {
-        appView = 'admin';
+        setAppView('admin');
         accountOpen = false;
       }}
       onLogout={() => {
@@ -6526,9 +6827,7 @@
       onMounted={(rootId) => {
         void refreshRoots();
         if (rootId !== null) {
-          appView = 'files';
-          activeRootId = rootId;
-          void loadList(rootId, '');
+          switchRoot(rootId);
         }
       }}
       onAliasChanged={(rootId, alias) => {
@@ -6543,13 +6842,7 @@
       items={preview.items}
       index={preview.index}
       {csrf}
-      onClose={() => {
-        const entry = preview ? preview.items[preview.index] : undefined;
-        if (entry && activeRootId !== null) {
-          cancelThumbScope(activeRootId, joinPath(currentPath, entry.name), 'file');
-        }
-        preview = null;
-      }}
+      onClose={closePreview}
       onIndexChange={(index) => {
         const previous = preview ? preview.items[preview.index] : undefined;
         if (previous && activeRootId !== null) {
@@ -6559,9 +6852,15 @@
       }}
       previewEdge={systemFeatures.preview_edge ?? 2048}
       onEditSource={(entry) => {
-        preview = null;
+        closePreview();
         void openEditor(entry);
       }}
+      onShare={sharePreviewEntry}
+      onDetails={detailsPreviewEntry}
+      onDelete={deletePreviewEntry}
+      onMouseSideButton={suppressMouseHistoryNavigation}
+      canShare={activeRoot?.kind !== 'remote' || remoteShareAllowed}
+      canDelete={!currentReadOnly && remoteCan('delete')}
     />
   {/if}
 
@@ -6581,6 +6880,7 @@
       title={nameDialog.title}
       label={nameDialog.label}
       initialValue={nameDialog.initialValue}
+      selectStem={nameDialog.mode === 'rename' && nameDialog.entry?.is_dir !== true}
       confirmLabel={nameDialog.mode === 'mkdir'
         ? t($language, '创建')
         : nameDialog.mode === 'archive'
@@ -6597,6 +6897,7 @@
       mode={transfer.mode}
       count={transfer.entries.length}
       roots={transferRoots}
+      mounts={remoteMounts}
       initialRoot={transferRoots.some((root) => root.id === activeRootId)
         ? activeRootId
         : null}
@@ -6818,9 +7119,9 @@
                 type="button"
                 class="primary"
                 disabled={editorSaving}
-                title={t($language, '保存（Ctrl/⌘+S）')}
+                title={t($language, '保存并关闭（Ctrl/⌘+S 仅保存）')}
                 aria-keyshortcuts="Control+S Meta+S"
-                onclick={() => void saveEditor(false, false, false)}
+                onclick={() => void saveEditor()}
               >
                 {editorSaving ? t($language, '保存中…') : t($language, '保存')}
               </button>
@@ -7751,6 +8052,24 @@
 
   .file-table tbody tr.selected {
     background: var(--accent-soft);
+  }
+
+  .file-table tbody tr.hidden-entry,
+  .file-card.hidden-entry,
+  .file-tile.hidden-entry {
+    opacity: 0.55;
+  }
+
+  .file-table tbody tr.hidden-entry:hover,
+  .file-card.hidden-entry:hover,
+  .file-tile.hidden-entry:hover {
+    opacity: 0.82;
+  }
+
+  .file-table tbody tr.hidden-entry.selected,
+  .file-card.hidden-entry.selected,
+  .file-tile.hidden-entry.selected {
+    opacity: 0.72;
   }
 
   .file-table tbody tr.drag-source,
