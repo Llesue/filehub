@@ -540,6 +540,15 @@ async fn run_once(
                                     .unwrap_or(true);
                                 let code = value.get("code").and_then(Value::as_str);
                                 let message = value.get("message").and_then(Value::as_str);
+                                let current = state
+                                    .db
+                                    .federation_mount_any(mount.id)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let changed = current
+                                    .as_ref()
+                                    .is_none_or(|current| current.last_error_code.is_none() != online);
                                 let _ = state
                                     .db
                                     .federation_update_mount_state(
@@ -549,15 +558,19 @@ async fn run_once(
                                         if online { None } else { code },
                                     )
                                     .await;
-                                state.events.publish(
-                                    "roots.changed",
-                                    Some(mount.user_id),
-                                    serde_json::json!({
-                                        "user_id": mount.user_id,
-                                        "root_id": mount.root_id,
-                                        "online": online,
-                                    }),
-                                );
+                                // The upstream repeats this notification on every
+                                // health tick; only notify the UI on a transition.
+                                if changed {
+                                    state.events.publish(
+                                        "roots.changed",
+                                        Some(mount.user_id),
+                                        serde_json::json!({
+                                            "user_id": mount.user_id,
+                                            "root_id": mount.root_id,
+                                            "online": online,
+                                        }),
+                                    );
+                                }
                             }
                             "shutdown" => return Ok(()),
                             _ => {}

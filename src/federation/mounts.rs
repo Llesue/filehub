@@ -326,7 +326,7 @@ pub async fn remote_root_online(state: &Arc<AppState>, user_id: i64, root_id: i6
     let probe = async {
         let (client, mount) = client_for_root(state, user_id, root_id).await.ok()?;
         let grants = client.grants().await.ok()?;
-        Some(has_grant(&grants, mount.grant_id))
+        Some(grant_usable(&grants, mount.grant_id))
     };
     tokio::time::timeout(timeout, probe)
         .await
@@ -1047,6 +1047,22 @@ pub(crate) async fn health_loop(state: Arc<AppState>) {
     }
 }
 
+fn grant_root_offline(value: &Value, grant_id: i64) -> bool {
+    value
+        .get("grants")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("id").and_then(Value::as_i64) == Some(grant_id)
+                    && item.get("root_online").and_then(Value::as_bool) == Some(false)
+            })
+        })
+}
+
+fn grant_usable(value: &Value, grant_id: i64) -> bool {
+    has_grant(value, grant_id) && !grant_root_offline(value, grant_id)
+}
+
 fn has_grant(value: &Value, grant_id: i64) -> bool {
     value
         .get("grants")
@@ -1094,6 +1110,19 @@ async fn check_mount_endpoint(
     match tokio::time::timeout(std::time::Duration::from_secs(10), client.grants()).await {
         Ok(Ok(value)) => {
             if has_grant(&value, mount.grant_id) {
+                // The peer still lists the grant, but a chained grant can be
+                // unusable because its own upstream is offline. Trust the
+                // peer's root state instead of marking the mount online and
+                // immediately flipping it back on the next probe.
+                if grant_root_offline(&value, mount.grant_id) {
+                    return EndpointCheck {
+                        url: url.to_owned(),
+                        grants: None,
+                        code: "UPSTREAM_OFFLINE".to_owned(),
+                        message: "the upstream directory is offline".to_owned(),
+                        latency_ms: started.elapsed().as_millis() as i64,
+                    };
+                }
                 EndpointCheck {
                     url: url.to_owned(),
                     grants: Some(value),
@@ -1588,6 +1617,7 @@ pub async fn list(
             Some("TOKEN_REVOKED" | "TOKEN_EXPIRED") => "token_invalid",
             Some("GRANT_REVOKED") => "grant_revoked",
             Some("REMOTE_ROOT_UNSUPPORTED") => "unsupported",
+            Some("UPSTREAM_OFFLINE") => "upstream_offline",
             Some(_) => "offline",
             None if mount.last_error.is_some() => "offline",
             None => "online",

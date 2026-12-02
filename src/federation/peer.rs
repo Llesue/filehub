@@ -798,23 +798,37 @@ pub async fn grants(
             .iter()
             .map(|value| (*value).to_owned())
             .collect();
+        let mut root_online = true;
+        let mut root_error: Option<String> = None;
         if let Some(root) = root
             && root.is_remote()
-            && let Ok(Some(mount)) = state
+        {
+            match state
                 .db
                 .federation_mount_by_root(root.id, auth.token.user_id)
                 .await
-        {
-            let upstream: Vec<String> =
-                serde_json::from_str(&mount.capabilities).unwrap_or_default();
-            if !upstream.is_empty() {
-                capabilities.retain(|value| upstream.contains(value));
+            {
+                Ok(Some(mount)) => {
+                    let upstream: Vec<String> =
+                        serde_json::from_str(&mount.capabilities).unwrap_or_default();
+                    if !upstream.is_empty() {
+                        capabilities.retain(|value| upstream.contains(value));
+                    }
+                    root_online = mount.last_error_code.is_none();
+                    root_error = mount.last_error_code;
+                }
+                _ => {
+                    root_online = false;
+                    root_error = Some("MOUNT_MISSING".to_owned());
+                }
             }
         }
         items.push(json!({
             "id": grant.id,
             "label": grant.label,
             "mode": grant.mode,
+            "root_online": root_online,
+            "root_error": root_error,
             "owner_name": owner.as_ref().map(|user| user.username.clone()).unwrap_or_default(),
             "avatar_version": preferences.avatar_version,
             "allow_chain_share": grant.allow_chain_share,

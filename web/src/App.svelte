@@ -657,6 +657,8 @@
         return t($language, '授权已撤销');
       case 'unsupported':
         return t($language, '对端不支持');
+      case 'upstream_offline':
+        return t($language, '上游离线');
     }
   }
   let pathSegments = $derived(currentPath.split('/').filter(Boolean));

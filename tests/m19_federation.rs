@@ -3630,7 +3630,7 @@ async fn disabling_chain_revokes_downstream_mounts() {
     assert_eq!(grant["revoked"], true);
 }
 
-async fn wait_mount_state(app: &Instance, mount_id: i64, state: &str) -> bool {
+async fn wait_mount_not_online(app: &Instance, mount_id: i64) -> bool {
     for _ in 0..80 {
         let list = send(
             &app.router,
@@ -3646,7 +3646,7 @@ async fn wait_mount_state(app: &Instance, mount_id: i64, state: &str) -> bool {
                 .as_array()
                 .and_then(|mounts| mounts.iter().find(|item| item["id"] == mount_id))
                 .and_then(|item| item["state"].as_str());
-            if current == Some(state) {
+            if current.is_some_and(|state| state != "online") {
                 return true;
             }
         }
@@ -3765,7 +3765,26 @@ async fn upstream_offline_reaches_downstream_mount() {
     let tested = json_body(tested).await;
     assert_eq!(tested["ok"], false);
     assert!(
-        wait_mount_state(&a, mount_a, "offline").await,
+        wait_mount_not_online(&a, mount_a).await,
         "A should learn that B's upstream is offline"
+    );
+    // Re-probing A must not flip it back online just because B still lists the
+    // grant: B now reports root_online=false for the chained grant.
+    let retested = send_json(
+        &a.router,
+        Method::POST,
+        &format!("/api/v1/remote/mounts/{mount_a}/test"),
+        Some(&a.cookie),
+        Some(&a.csrf),
+        json!({}),
+    )
+    .await;
+    assert_eq!(retested.status(), StatusCode::OK);
+    let retested = json_body(retested).await;
+    assert_eq!(retested["ok"], false);
+    assert_eq!(retested["code"], "UPSTREAM_OFFLINE");
+    assert!(
+        wait_mount_not_online(&a, mount_a).await,
+        "A must stay offline instead of flapping online"
     );
 }

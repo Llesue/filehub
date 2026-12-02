@@ -92,7 +92,7 @@ export interface RemoteMount {
   token_expires_at?: number | null;
   peer_version?: string;
   thumb_cache_bytes?: number;
-  state: 'online' | 'offline' | 'token_invalid' | 'grant_revoked' | 'unsupported';
+  state: 'online' | 'offline' | 'token_invalid' | 'grant_revoked' | 'unsupported' | 'upstream_offline';
   last_ok_at: number | null;
   last_error: string | null;
   last_error_code?: string | null;
