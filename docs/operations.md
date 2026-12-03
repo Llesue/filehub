@@ -49,6 +49,101 @@ sudo setfacl -R -d -m u:filehub:rwX /mnt/media/photos
 
 **Windows**：无法可靠探测目录 ACL 写权限，列表只反映应用层只读；写失败时统一返回 `403 PERMISSION_DENIED`。以 LocalSystem 运行时同样只挂载必要的数据目录。
 
+## Docker
+
+官方镜像只封装 Release 里的静态 musl 二进制，不在镜像内编译 Rust。每次推送正式版标签时会自动构建并推送 `linux/amd64` 和 `linux/arm64` 多架构镜像；`vX.Y.Z-alpha.N` 等预发布标签不构建镜像：
+
+```bash
+docker run -d --name filehub \
+  -p 8080:8080 \
+  -v filehub-data:/data \
+  ghcr.io/llesue/filehub:latest
+```
+
+生产环境应固定具体版本（例如 `ghcr.io/llesue/filehub:vX.Y.Z`），不要长期跟踪 `latest`。
+
+首次发布后，GHCR 包默认是 private；需要允许匿名拉取时，在仓库的 Packages 设置里把 `filehub` 改为 public，否则未登录的 `docker pull` 会返回 401。
+
+容器内约定：
+
+- 监听 `0.0.0.0:8080`，对外只暴露给反向代理或需要的网段。
+- `/data` 是唯一需要持久化的目录，包含 `filehub.db`、`users/`、`cache/` 和首次启动的 `setup-token.txt`。
+- 进程以 `1000:1000` 运行；镜像里的 `/data` 权限是 `0700`。
+- 配置固定为 `/etc/filehub/config.json`（默认指向 `/data`）。要改 `trusted_proxies` 等部署级配置时，挂载自己的 config 覆盖它。
+- 首次启动用 `docker logs filehub` 里的 setup token 创建管理员；自动化部署可以通过 `FILEHUB_SETUP_TOKEN` 指定。
+- 镜像没有 shell、curl 等工具。排障用日志、管理页和 `docker cp`，不要依赖 `docker exec sh`。
+
+### 数据目录权限
+
+命名卷最简单，首次创建时会继承镜像里的 `1000:1000` 和 `0700`：
+
+```bash
+-v filehub-data:/data
+```
+
+bind mount 必须自己准备目录，Docker 不会把镜像里的属主带到宿主机：
+
+```bash
+sudo install -d -o 1000 -g 1000 -m 700 /srv/filehub
+docker run -d --name filehub -p 8080:8080 -v /srv/filehub:/data ghcr.io/llesue/filehub:latest
+```
+
+宿主机用户不是 1000 时，可以用 `--user "$(id -u):$(id -g)"`，并保证 `/data` 属于该用户；不要为了方便用 root 运行。
+
+### 外部路径
+
+管理页里的“外部路径”只认容器内路径，宿主机目录必须先挂载：
+
+```bash
+-v /mnt/media:/mnt/media:ro
+```
+
+然后在管理页添加 `/mnt/media`，再分配给用户。只读挂载会显示为只读；需要写入时改成读写挂载，并确保宿主机目录对 UID 1000 可写，优先用属组或 ACL：
+
+```bash
+sudo setfacl -R -m u:1000:rwX /mnt/media
+sudo setfacl -R -d -m u:1000:rwX /mnt/media
+```
+
+要管理很多目录时，可以挂载一个父目录（例如 `-v /mnt:/mnt:ro`），再在管理页按子目录添加，避免每加一个目录就重建容器。不要挂载 `/`、`/etc`、`/root` 或 Docker socket。Docker 的 `-v` 在宿主机路径不存在时会静默创建空目录，重要路径建议先用 `--mount type=bind,source=...,target=...` 或提前 `mkdir` 确认。
+
+### Compose
+
+[`docker/compose.yaml`](../docker/compose.yaml) 是可直接改用的示例，默认包含只读根文件系统、`/tmp` tmpfs、`CAP_DROP=ALL`、`no-new-privileges` 和 30 秒停止宽限期。启动：
+
+```bash
+docker compose -f docker/compose.yaml up -d
+```
+
+升级：
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+启动时会自动执行数据库迁移；升级前先停止容器并备份 `/data`。SQLite 使用 WAL，运行中不能只复制 `filehub.db`；推荐停容器后整体复制，或在宿主机用 `sqlite3 /srv/filehub/filehub.db ".backup ..."`。
+
+### 反向代理
+
+FileHub 运行在容器里时，反向代理看到的来源地址通常不是 `127.0.0.1`，而是 Docker bridge 网关（例如 `172.17.0.1`）或代理容器所在网段。把实际来源网段加入 `security.trusted_proxies`，否则审计日志和限速会把所有请求当成代理地址。只填代理到 FileHub 这一段使用的地址，不要信任公网网段。HTTPS 部署同时把 `security.cookie_secure` 设为 `true`。
+
+### ffmpeg
+
+官方镜像不包含 `ffmpeg`，视频缩略图和音频转码默认禁用。需要时基于官方镜像派生：
+
+```dockerfile
+FROM ghcr.io/llesue/filehub:vX.Y.Z
+COPY --from=mwader/static-ffmpeg:9.1 /ffmpeg /usr/local/bin/ffmpeg
+COPY --from=mwader/static-ffmpeg:9.1 /ffprobe /usr/local/bin/ffprobe
+```
+
+镜像里的 `PATH` 已包含 `/usr/local/bin`，启动时会自动检测。`ffmpeg` 和 `ffprobe` 必须来自静态构建，宿主机的动态链接版本不能直接在 scratch 镜像里运行。分发派生镜像时需自行遵守 FFmpeg 及其编解码库的许可证。
+
+### 健康检查
+
+镜像内没有可用的 shell 或 curl，默认不声明 Docker `HEALTHCHECK`；编排层直接探测 `GET /healthz`，返回的 JSON 中 `service` 为 `filehub`。`docker stop` 会触发 SIGTERM，FileHub 会取消后台任务、执行 WAL checkpoint 后退出，建议给大文件任务留出 30 秒以上的停止宽限期。
+
 ## 服务管理（Linux）
 
 `systemd` 是 Linux 上唯一的 supervisor：FileHub 进程始终前台运行，`filehub service` 只是 `systemctl` 的薄封装，不会自己 fork、daemon 化或写 PID 文件。

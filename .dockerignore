@@ -1,0 +1,7 @@
+# The Docker build only packages the static binary prepared in
+# docker-context/. Keep the context small and independent of local build
+# artifacts.
+*
+!LICENSE
+!docker/**
+!docker-context/**

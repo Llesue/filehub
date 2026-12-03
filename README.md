@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) | English
 
-FileHub is a self-hosted file manager built around a single executable. It gives you a browser-based file browser, resumable uploads, sharing, search, thumbnails, and a small administration console without Docker, Node, or a separate database server at runtime.
+FileHub is a self-hosted file manager built around a single executable. It gives you a browser-based file browser, resumable uploads, sharing, search, thumbnails, and a small administration console without Node or a separate database server at runtime. An optional container image is available if you prefer Docker.
 
 The web UI is a Svelte 5 SPA embedded into the Rust binary. Data lives in SQLite (compiled in with `rusqlite`) and the filesystem. A release build is one static Linux binary; Windows builds use the same codebase and produce a separate `filehub.exe`.
 
@@ -101,6 +101,31 @@ The generated unit applies the hardening below.
 `filehub service install` writes `ExecStart=/usr/local/bin/filehub --config /etc/filehub/config.json`, `Restart=on-failure`, and `ReadWritePaths` covering `db_path`, `users_root`, and `cache_dir`. `NoNewPrivileges` and an empty `CapabilityBoundingSet` prevent privilege and capability escalation, `PrivateTmp` isolates `/tmp`, `ProtectSystem=strict` makes the filesystem read-only, `ReadWritePaths` restores write access only for the data paths, `UMask=0077` keeps new files private, and `RestrictAddressFamilies` limits the service to IP and Unix sockets. If you move `users_root`, `cache_dir`, or `db_path` outside `/home/filehub`, add those paths to `ReadWritePaths` (use the parent directory for `db_path`). Do not set `ProtectHome=yes`: it hides `/home` and makes `/home/filehub` inaccessible to the service.
 
 The default address is `http://<host>:8080/`. On first start, FileHub prints a setup token to the log (or uses `FILEHUB_SETUP_TOKEN`). Open the UI and use that token to create the first administrator.
+
+### Docker
+
+Stable releases publish multi-arch images to GHCR containing the same static musl binary as the release archives; prerelease tags such as `vX.Y.Z-alpha.N` do not build images:
+
+```bash
+docker run -d --name filehub \
+  -p 8080:8080 \
+  -v filehub-data:/data \
+  ghcr.io/llesue/filehub:latest
+```
+
+Pin a `vX.Y.Z` tag for reproducible deployments. The container runs as UID/GID 1000 and keeps the database, user homes, and thumbnail cache under `/data`. A named volume gets the right ownership automatically. For a bind mount, create the directory first:
+
+```bash
+sudo install -d -o 1000 -g 1000 -m 700 /srv/filehub
+```
+
+On first start, open the UI and use the setup token from `docker logs filehub` (or set `FILEHUB_SETUP_TOKEN`). Host directories must be mounted into the container before they can be registered in the admin console, and the path there is the container path:
+
+```bash
+-v /mnt/media:/mnt/media:ro
+```
+
+See [`docker/compose.yaml`](docker/compose.yaml) for a Compose example with a read-only root filesystem and dropped capabilities. The image does not bundle `ffmpeg`, so video thumbnails and audio transcoding are disabled; to enable them, derive an image and copy static `ffmpeg` and `ffprobe` into `/usr/local/bin`. Upgrade by pulling the new tag and recreating the container; migrations run on startup. Back up `/data` first.
 
 ### Windows
 

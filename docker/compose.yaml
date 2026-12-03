@@ -1,0 +1,28 @@
+# Example Compose deployment. Copy this file or run it directly:
+#   docker compose -f docker/compose.yaml up -d
+
+services:
+  filehub:
+    image: ghcr.io/llesue/filehub:latest
+    container_name: filehub
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - filehub-data:/data
+      # Host directories must be mounted before they can be registered in
+      # Admin -> Users & external paths. Use the container path there.
+      # - /mnt/media:/mnt/media:ro
+    # environment:
+    #   FILEHUB_SETUP_TOKEN: "replace-with-a-long-random-value"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 30s
+
+volumes:
+  filehub-data:

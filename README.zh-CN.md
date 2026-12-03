@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-FileHub 是一个单可执行文件的自托管文件管理器。它在浏览器里提供文件浏览、断点续传、分享、搜索、缩略图和管理后台，运行时不需要 Docker、Node 或独立数据库服务。
+FileHub 是一个单可执行文件的自托管文件管理器。它在浏览器里提供文件浏览、断点续传、分享、搜索、缩略图和管理后台，运行时不需要 Node 或独立数据库服务；如果偏好 Docker，也提供官方镜像。
 
 前端是嵌入 Rust 二进制的 Svelte 5 SPA，元数据存放在 SQLite，文件仍然在文件系统里。Linux 发布物是单个静态 musl 二进制；Windows 使用同一套代码，单独产出 `filehub.exe`。
 
@@ -116,6 +116,31 @@ WantedBy=multi-user.target
 `NoNewPrivileges` 和空的 `CapabilityBoundingSet` 阻止提权和 capability 提升，`PrivateTmp` 隔离 `/tmp`，`ProtectSystem=strict` 让整个文件系统只读，`ReadWritePaths` 只放开 `/home/filehub` 的写权限，`UMask=0077` 保证新文件仅属主可读写，`RestrictAddressFamilies` 只允许 IP 和 Unix socket。如果 `users_root`、`cache_dir` 或 `db_path` 不在 `/home/filehub` 下，需要把对应路径加入 `ReadWritePaths`（`db_path` 用其父目录）。不要设置 `ProtectHome=yes`：它会隐藏 `/home`，导致服务无法访问 `/home/filehub`。
 
 默认监听 `http://<host>:8080/`。首次启动会在日志里打印 setup token（也可通过 `FILEHUB_SETUP_TOKEN` 指定），打开页面后用它创建第一个管理员。
+
+### Docker
+
+正式版发布时会在 GHCR 推送多架构镜像，内容与 Release 里的 musl 静态二进制一致；`vX.Y.Z-alpha.N` 等预发布标签不构建镜像：
+
+```bash
+docker run -d --name filehub \
+  -p 8080:8080 \
+  -v filehub-data:/data \
+  ghcr.io/llesue/filehub:latest
+```
+
+需要可复现部署时把 `latest` 换成具体的 `vX.Y.Z` 标签。容器以 UID/GID 1000 运行，数据库、用户目录和缩略图缓存都放在 `/data`；命名卷会自动继承正确属主。用 bind mount 时先创建目录：
+
+```bash
+sudo install -d -o 1000 -g 1000 -m 700 /srv/filehub
+```
+
+首次启动打开网页，用 `docker logs filehub` 里的 setup token 创建管理员，也可以设置 `FILEHUB_SETUP_TOKEN`。宿主机目录必须先挂进容器，才能在管理页注册为外部路径；管理页里填的是容器内路径：
+
+```bash
+-v /mnt/media:/mnt/media:ro
+```
+
+[`docker/compose.yaml`](docker/compose.yaml) 是带只读根文件系统和 capability 收敛的 Compose 示例。官方镜像不包含 `ffmpeg`，视频缩略图和音频转码默认不可用；需要时基于官方镜像派生，把静态 `ffmpeg` 和 `ffprobe` 复制到 `/usr/local/bin`。升级方式是拉取新标签并重建容器，数据库迁移会在启动时自动执行；升级前先备份 `/data`。
 
 ### Windows
 

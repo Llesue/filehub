@@ -1,0 +1,6 @@
+{
+  "listen": "0.0.0.0:8080",
+  "db_path": "/data/filehub.db",
+  "users_root": "/data/users",
+  "cache_dir": "/data/cache"
+}

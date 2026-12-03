@@ -158,10 +158,107 @@ jobs:
           name: windows-x86_64
           path: dist/*
 
+  docker:
+    name: Docker image
+    # Stable tags and branch pushes only. Prerelease tags such as
+    # v0.3.0-alpha.5 do not build or publish images.
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') || !contains(github.ref_name, '-') }}
+    needs: [linux-x86_64, linux-aarch64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Stage binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p docker-context
+          cp dist/filehub-*-x86_64-unknown-linux-musl docker-context/filehub-amd64
+          cp dist/filehub-*-aarch64-unknown-linux-musl docker-context/filehub-arm64
+          chmod 0755 docker-context/filehub-*
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/llesue/filehub
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=ref,event=branch
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+
+      - name: Build amd64 image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: filehub:ci
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Smoke test image
+        shell: bash
+        run: |
+          set -euo pipefail
+          data="$RUNNER_TEMP/filehub-data"
+          install -d -m 0700 "$data"
+          sudo chown 1000:1000 "$data"
+          docker run -d --name filehub-ci \
+            -p 18080:8080 \
+            -v "$data:/data" \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m,mode=1777 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            filehub:ci
+          trap 'docker rm -f filehub-ci >/dev/null 2>&1 || true; sudo chown -R "$(id -u):$(id -g)" "$data" || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/healthz -o "$RUNNER_TEMP/health.json"; then
+              break
+            fi
+            sleep 1
+          done
+          grep -q '"service":"filehub"' "$RUNNER_TEMP/health.json"
+          docker stop -t 20 filehub-ci
+          test "$(docker inspect -f '{{.State.ExitCode}}' filehub-ci)" = "0"
+
+      - name: Build and push multi-arch image
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+
   publish:
     name: Publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [linux-x86_64, linux-aarch64, windows-x86_64]
+    # A stable tag waits for the Docker image; a prerelease has no Docker job.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.linux-x86_64.result == 'success' && needs.linux-aarch64.result == 'success' && needs.windows-x86_64.result == 'success' && (needs.docker.result == 'success' || needs.docker.result == 'skipped') }}
+    needs: [linux-x86_64, linux-aarch64, windows-x86_64, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write
