@@ -762,7 +762,7 @@ async fn mkdir_reports_existing_directories_and_file_conflicts() {
 async fn zip_form_accepts_repeated_paths_and_csrf() {
     let app = setup_app().await;
     let body = format!(
-        "root={}&csrf={}&paths=hello.txt&paths=sub%2Fnested.txt",
+        "root={}&csrf={}&paths=hello.txt&paths=sub%2Fnested.txt&name=album.zip",
         app.root_id, app.csrf
     );
     let response = app
@@ -780,6 +780,13 @@ async fn zip_form_accepts_repeated_paths_and_csrf() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let disposition = response
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(disposition.contains("album"), "{disposition}");
     let bytes = to_bytes(response.into_body(), 10 * 1024 * 1024)
         .await
         .unwrap();

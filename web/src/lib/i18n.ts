@@ -234,6 +234,7 @@ const en: Record<string, string> = {
   请先选择存储目录: 'Choose a storage directory first',
   复制到: 'Copy to',
   移动到: 'Move to',
+  保留修改时间: 'Preserve modified time',
   重命名: 'Rename',
   取消: 'Cancel',
   切换到浅色模式: 'Switch to light mode',
@@ -1037,6 +1038,8 @@ const en: Record<string, string> = {
   日志: 'Logs',
   日志保留天数: 'Log retention days',
   目录大小按逻辑大小: 'Use logical directory sizes',
+  '逻辑大小 {logical}，实际占用约 {actual}；包含 {count} 个硬链接文件。':
+    'Logical size {logical}, about {actual} on disk; {count} hard-linked files.',
   '建议 4–6，视频多时降低': 'Recommended 4–6; lower it when transcoding video',
   '建议 1–2': 'Recommended 1–2',
   '需要 ffmpeg': 'Requires ffmpeg',

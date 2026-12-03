@@ -73,6 +73,11 @@ async fn start() -> Instance {
                 "federation.allow_plaintext_lan".to_owned(),
                 "true".to_owned(),
             ),
+            // The integration suite runs in a debug build; WebRTC's DTLS/SCTP
+            // path is much slower there and would turn a 17 MB fixture into a
+            // timeout. The browser-free WebSocket tunnel covers the same code
+            // path deterministically.
+            ("federation.webrtc".to_owned(), "false".to_owned()),
         ])
         .await
         .unwrap();
@@ -372,6 +377,157 @@ async fn roots_mark_unreachable_remote_offline_and_list_returns_503() {
     assert_eq!(list.status(), StatusCode::SERVICE_UNAVAILABLE);
     let list = json_body(list).await;
     assert_eq!(list["error"]["code"], "REMOTE_OFFLINE");
+}
+
+#[tokio::test]
+async fn chained_mount_gets_a_direct_delegated_session() {
+    let a = start().await;
+    let b = start().await;
+    let c = start().await;
+
+    std::fs::create_dir_all(a._dir.path().join("users/admin/chain")).unwrap();
+    std::fs::write(
+        a._dir.path().join("users/admin/chain/hello.txt"),
+        b"direct chain body",
+    )
+    .unwrap();
+
+    let grant_a = send_json(
+        &a.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&a.cookie),
+        Some(&a.csrf),
+        json!({
+            "root": a.root_id,
+            "path": "chain",
+            "label": "chain",
+            "mode": "rw",
+            "allow_chain_share": true,
+        }),
+    )
+    .await;
+    assert_eq!(grant_a.status(), StatusCode::OK);
+    let grant_a = json_body(grant_a).await;
+    let grant_a_id = grant_a["id"].as_i64().unwrap();
+
+    let token_a = send_json(
+        &a.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&a.cookie),
+        Some(&a.csrf),
+        json!({"name": "to-b", "grant_ids": [grant_a_id]}),
+    )
+    .await;
+    assert_eq!(token_a.status(), StatusCode::OK);
+    let token_a = json_body(token_a).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mount_b = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"urls": [a.base], "token": token_a, "grant_id": grant_a_id, "alias": "a"}),
+    )
+    .await;
+    assert_eq!(mount_b.status(), StatusCode::OK);
+    let mount_b = json_body(mount_b).await;
+    let b_remote_root = mount_b["root_id"].as_i64().unwrap();
+
+    let grant_b = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({
+            "root": b_remote_root,
+            "path": "",
+            "label": "chain",
+            "mode": "rw",
+            "allow_chain_share": true,
+        }),
+    )
+    .await;
+    assert_eq!(grant_b.status(), StatusCode::OK, "B chained grant failed");
+    let grant_b = json_body(grant_b).await;
+    let grant_b_id = grant_b["id"].as_i64().unwrap();
+
+    let token_b = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"name": "to-c", "grant_ids": [grant_b_id]}),
+    )
+    .await;
+    assert_eq!(token_b.status(), StatusCode::OK);
+    let token_b = json_body(token_b).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mount_c = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"urls": [b.base], "token": token_b, "grant_id": grant_b_id, "alias": "chain"}),
+    )
+    .await;
+    assert_eq!(mount_c.status(), StatusCode::OK);
+    let mount_c = json_body(mount_c).await;
+    let c_remote_root = mount_c["root_id"].as_i64().unwrap();
+
+    let copy = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/fs/transfer-jobs",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({
+            "source_root": c_remote_root,
+            "paths": ["hello.txt"],
+            "dest_root": c.root_id,
+            "dest_path": "",
+            "move_items": false,
+            "preserve_mtime": true,
+        }),
+    )
+    .await;
+    assert_eq!(copy.status(), StatusCode::OK, "chained copy submit failed");
+    let copy = json_body(copy).await;
+    wait_job(&c, copy["job_id"].as_str().unwrap()).await;
+    assert_eq!(
+        std::fs::read(c._dir.path().join("users/admin/hello.txt")).unwrap(),
+        b"direct chain body"
+    );
+
+    let c_instance = c.state.db.federation_instance_id().await.unwrap();
+    let tokens = send(
+        &a.router,
+        Method::GET,
+        "/api/v1/remote/tokens",
+        Some(&a.cookie),
+        None,
+    )
+    .await;
+    let tokens = json_body(tokens).await;
+    assert!(
+        tokens["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|token| token["name"] == format!("direct:{c_instance}")),
+        "upstream should issue a delegated direct token: {tokens}"
+    );
 }
 
 #[tokio::test]

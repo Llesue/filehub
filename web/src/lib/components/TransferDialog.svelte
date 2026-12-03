@@ -23,13 +23,14 @@
     mounts?: Record<number, RemoteMount>;
     initialRoot: number | null;
     initialPath: string;
-    onConfirm: (rootId: number, path: string) => void;
+    onConfirm: (rootId: number, path: string, preserveMtime: boolean) => void;
     onClose: () => void;
   } = $props();
 
   let rootId = $state(0);
   let path = $state('');
   let targetReadOnly = $state(false);
+  let preserveMtime = $state(true);
   let overlayPressed = false;
 
   onMount(() => {
@@ -39,7 +40,7 @@
 
   function submit(event: SubmitEvent): void {
     event.preventDefault();
-    if (rootId && !targetReadOnly) onConfirm(rootId, path);
+    if (rootId && !targetReadOnly) onConfirm(rootId, path, preserveMtime);
   }
 </script>
 
@@ -85,6 +86,10 @@
       {#if targetReadOnly}
         <p class="readonly-hint">{t($language, '目标目录不可写')}</p>
       {/if}
+      <label class="option">
+        <input type="checkbox" bind:checked={preserveMtime} />
+        <span>{t($language, '保留修改时间')}</span>
+      </label>
       <div class="dialog-actions">
         <button type="button" class="ghost" onclick={onClose}>{t($language, '取消')}</button>
         <button type="submit" disabled={targetReadOnly}
@@ -133,6 +138,22 @@
     margin: 0;
     color: var(--danger);
     font-size: var(--fs-13);
+  }
+
+  .option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-2);
+    font-size: var(--fs-13);
+    cursor: pointer;
+  }
+
+  .option input {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--accent);
   }
 
   .dialog-actions {

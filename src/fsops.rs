@@ -1017,8 +1017,23 @@ pub fn rename_path(source: &Path, target: &Path) -> Result<(), AppError> {
 }
 
 pub fn copy_path(source: &Path, target: &Path) -> Result<(), AppError> {
+    copy_path_with_options(source, target, false)
+}
+
+pub fn copy_path_with_options(
+    source: &Path,
+    target: &Path,
+    preserve_mtime: bool,
+) -> Result<(), AppError> {
     let cancel = CancellationToken::new();
-    copy_path_with_progress(source, target, &cancel, 0, &mut |_, _, _| {})
+    copy_path_with_progress(
+        source,
+        target,
+        &cancel,
+        0,
+        preserve_mtime,
+        &mut |_, _, _| {},
+    )
 }
 
 pub fn copy_path_with_progress(
@@ -1026,6 +1041,7 @@ pub fn copy_path_with_progress(
     target: &Path,
     cancel: &CancellationToken,
     total_bytes: u64,
+    preserve_mtime: bool,
     progress: &mut dyn FnMut(u64, u64, u64),
 ) -> Result<(), AppError> {
     let metadata = std::fs::symlink_metadata(source).map_err(io_error)?;
@@ -1037,7 +1053,14 @@ pub fn copy_path_with_progress(
     if target.exists() {
         return Err(AppError::conflict("copy target already exists"));
     }
-    let result = copy_tree(source, target, cancel, total_bytes, progress);
+    let result = copy_tree(
+        source,
+        target,
+        cancel,
+        total_bytes,
+        preserve_mtime,
+        progress,
+    );
     if result.is_err() {
         remove_path_quiet(target);
     }
@@ -1049,11 +1072,13 @@ fn copy_tree(
     target: &Path,
     cancel: &CancellationToken,
     total_bytes: u64,
+    preserve_mtime: bool,
     progress: &mut dyn FnMut(u64, u64, u64),
 ) -> Result<(), AppError> {
     let mut buffer = vec![0_u8; 8 * 1024 * 1024];
     let mut bytes_done = 0_u64;
     let mut files_done = 0_u64;
+    let mut directories: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
     let mut stack = vec![(source.to_path_buf(), target.to_path_buf())];
 
     while let Some((source_path, target_path)) = stack.pop() {
@@ -1066,6 +1091,7 @@ fn copy_tree(
         }
         if metadata.is_dir() {
             std::fs::create_dir(&target_path).map_err(io_error)?;
+            directories.push((target_path.clone(), metadata.modified().ok()));
             for entry in std::fs::read_dir(&source_path).map_err(io_error)? {
                 let entry = entry.map_err(io_error)?;
                 if entry
@@ -1082,6 +1108,7 @@ fn copy_tree(
                 &source_path,
                 &target_path,
                 &metadata,
+                preserve_mtime,
                 cancel,
                 &mut buffer,
                 &mut bytes_done,
@@ -1094,7 +1121,60 @@ fn copy_tree(
             return Err(AppError::invalid_path("unsupported file type"));
         }
     }
+    if preserve_mtime {
+        // Pre-order was recorded while creating directories; reversing it
+        // restores children before their parents, so writing a child does not
+        // bump the parent's mtime afterwards.
+        for (path, modified) in directories.into_iter().rev() {
+            if let Some(modified) = modified {
+                apply_mtime(&path, modified);
+            }
+        }
+    }
     Ok(())
+}
+
+/// Set a path's modification time without failing the enclosing copy.
+///
+/// The caller has already produced the data; losing the timestamp is a
+/// degraded result, not a reason to delete a successfully copied tree.
+fn apply_mtime(path: &Path, modified: std::time::SystemTime) {
+    let result = (|| -> std::io::Result<()> {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?
+        };
+        #[cfg(not(windows))]
+        let file = File::open(path)?;
+        file.set_times(FileTimes::new().set_modified(modified))
+    })();
+    if let Err(error) = result {
+        tracing::warn!(path = %path.display(), %error, "could not preserve modified time");
+    }
+}
+
+/// Set a path's modification time, treating failure as an error. Used by the
+/// federation endpoint where the caller explicitly asked for the timestamp.
+pub fn set_mtime(path: &Path, modified: std::time::SystemTime) -> Result<(), AppError> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .map_err(io_error)?
+    };
+    #[cfg(not(windows))]
+    let file = File::open(path).map_err(io_error)?;
+    file.set_times(FileTimes::new().set_modified(modified))
+        .map_err(io_error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1102,6 +1182,7 @@ fn copy_file_cancellable(
     source: &Path,
     target: &Path,
     metadata: &std::fs::Metadata,
+    preserve_mtime: bool,
     cancel: &CancellationToken,
     buffer: &mut [u8],
     bytes_done: &mut u64,
@@ -1130,6 +1211,9 @@ fn copy_file_cancellable(
     }
     output.sync_all().map_err(io_error)?;
     std::fs::set_permissions(target, metadata.permissions()).map_err(io_error)?;
+    if preserve_mtime && let Ok(modified) = metadata.modified() {
+        apply_mtime(target, modified);
+    }
     Ok(())
 }
 
@@ -1144,6 +1228,7 @@ pub fn copy_path_parallel(
     cancel: &CancellationToken,
     total_bytes: u64,
     workers: usize,
+    preserve_mtime: bool,
     progress: &mut dyn FnMut(u64, u64, u64),
 ) -> Result<(), AppError> {
     let metadata = std::fs::symlink_metadata(source).map_err(io_error)?;
@@ -1156,8 +1241,13 @@ pub fn copy_path_parallel(
         return Err(AppError::conflict("copy target already exists"));
     }
 
-    let mut directories = Vec::new();
-    let mut files: Vec<(PathBuf, PathBuf, std::fs::Permissions)> = Vec::new();
+    let mut directories: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
+    let mut files: Vec<(
+        PathBuf,
+        PathBuf,
+        std::fs::Permissions,
+        Option<std::time::SystemTime>,
+    )> = Vec::new();
     let mut stack = vec![(source.to_path_buf(), target.to_path_buf())];
     while let Some((source_path, target_path)) = stack.pop() {
         if cancel.is_cancelled() {
@@ -1168,7 +1258,7 @@ pub fn copy_path_parallel(
             continue;
         }
         if metadata.is_dir() {
-            directories.push(target_path.clone());
+            directories.push((target_path.clone(), metadata.modified().ok()));
             for entry in std::fs::read_dir(&source_path).map_err(io_error)? {
                 let entry = entry.map_err(io_error)?;
                 if entry
@@ -1181,20 +1271,26 @@ pub fn copy_path_parallel(
                 stack.push((entry.path(), target_path.join(entry.file_name())));
             }
         } else if metadata.is_file() {
-            files.push((source_path, target_path, metadata.permissions()));
+            files.push((
+                source_path,
+                target_path,
+                metadata.permissions(),
+                metadata.modified().ok(),
+            ));
         } else {
             remove_path_quiet(target);
             return Err(AppError::invalid_path("unsupported file type"));
         }
     }
 
-    for directory in &directories {
+    for (directory, _) in &directories {
         if let Err(error) = std::fs::create_dir(directory) {
             remove_path_quiet(target);
             return Err(io_error(error));
         }
     }
     if files.is_empty() {
+        apply_directory_mtimes(&directories, preserve_mtime);
         progress(0, total_bytes, 0);
         return Ok(());
     }
@@ -1227,7 +1323,7 @@ pub fn copy_path_parallel(
                     if index >= files.len() {
                         break;
                     }
-                    let (source_path, target_path, permissions) = &files[index];
+                    let (source_path, target_path, permissions, modified) = &files[index];
                     let mut report_bytes = |delta: u64| {
                         bytes_done.fetch_add(delta, Ordering::Relaxed);
                         let _ = sender.send(());
@@ -1236,6 +1332,8 @@ pub fn copy_path_parallel(
                         source_path,
                         target_path,
                         permissions,
+                        *modified,
+                        preserve_mtime,
                         cancel,
                         &mut buffer,
                         &mut report_bytes,
@@ -1282,6 +1380,7 @@ pub fn copy_path_parallel(
         remove_path_quiet(target);
         return Err(error);
     }
+    apply_directory_mtimes(&directories, preserve_mtime);
     progress(
         bytes_done.load(Ordering::Relaxed),
         total_bytes,
@@ -1290,10 +1389,27 @@ pub fn copy_path_parallel(
     Ok(())
 }
 
+fn apply_directory_mtimes(
+    directories: &[(PathBuf, Option<std::time::SystemTime>)],
+    preserve_mtime: bool,
+) {
+    if !preserve_mtime {
+        return;
+    }
+    for (path, modified) in directories.iter().rev() {
+        if let Some(modified) = modified {
+            apply_mtime(path, *modified);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn copy_file_worker(
     source: &Path,
     target: &Path,
     permissions: &std::fs::Permissions,
+    modified: Option<std::time::SystemTime>,
+    preserve_mtime: bool,
     cancel: &CancellationToken,
     buffer: &mut [u8],
     report_bytes: &mut dyn FnMut(u64),
@@ -1327,6 +1443,9 @@ fn copy_file_worker(
     }
     output.sync_all().map_err(io_error)?;
     std::fs::set_permissions(target, permissions.clone()).map_err(io_error)?;
+    if preserve_mtime && let Some(modified) = modified {
+        apply_mtime(target, modified);
+    }
     Ok(copied)
 }
 
@@ -1336,6 +1455,7 @@ pub fn move_path_parallel(
     cancel: &CancellationToken,
     total_bytes: u64,
     workers: usize,
+    preserve_mtime: bool,
     progress: &mut dyn FnMut(u64, u64, u64),
 ) -> Result<(), AppError> {
     let metadata = std::fs::symlink_metadata(source).map_err(io_error)?;
@@ -1353,7 +1473,15 @@ pub fn move_path_parallel(
                     "moving symbolic links across filesystems is not supported",
                 ));
             }
-            copy_path_parallel(source, target, cancel, total_bytes, workers, progress)?;
+            copy_path_parallel(
+                source,
+                target,
+                cancel,
+                total_bytes,
+                workers,
+                preserve_mtime,
+                progress,
+            )?;
             if cancel.is_cancelled() {
                 remove_path_quiet(target);
                 return Err(AppError::Cancelled);
@@ -1380,6 +1508,8 @@ pub fn move_path_with_progress(
     total_bytes: u64,
     progress: &mut dyn FnMut(u64, u64, u64),
 ) -> Result<(), AppError> {
+    // A move always keeps modification times; the cross-device path copies
+    // before deleting the source, so it must opt into preservation explicitly.
     let metadata = std::fs::symlink_metadata(source).map_err(io_error)?;
     if cancel.is_cancelled() {
         return Err(AppError::Cancelled);
@@ -1395,7 +1525,7 @@ pub fn move_path_with_progress(
                     "moving symbolic links across filesystems is not supported",
                 ));
             }
-            copy_path_with_progress(source, target, cancel, total_bytes, progress)?;
+            copy_path_with_progress(source, target, cancel, total_bytes, true, progress)?;
             if cancel.is_cancelled() {
                 remove_path_quiet(target);
                 return Err(AppError::Cancelled);
@@ -1492,15 +1622,8 @@ pub fn path_size_limited(path: &Path, max_entries: usize) -> u64 {
 }
 
 #[cfg(unix)]
-fn disk_size_for_file(
-    metadata: &std::fs::Metadata,
-    use_logical: bool,
-    seen: &mut HashSet<(u64, u64)>,
-) -> u64 {
+fn actual_size_for_file(metadata: &std::fs::Metadata, seen: &mut HashSet<(u64, u64)>) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    if use_logical {
-        return metadata.len();
-    }
     let identity = (metadata.dev(), metadata.ino());
     if metadata.nlink() > 1 && !seen.insert(identity) {
         return 0;
@@ -1509,14 +1632,7 @@ fn disk_size_for_file(
 }
 
 #[cfg(not(unix))]
-fn disk_size_for_file(
-    metadata: &std::fs::Metadata,
-    use_logical: bool,
-    _seen: &mut HashSet<(u64, u64)>,
-) -> u64 {
-    if use_logical {
-        return metadata.len();
-    }
+fn actual_size_for_file(metadata: &std::fs::Metadata, _seen: &mut HashSet<(u64, u64)>) -> u64 {
     let size = metadata.len();
     if size == 0 {
         0
@@ -1525,9 +1641,22 @@ fn disk_size_for_file(
     }
 }
 
+#[cfg(unix)]
+fn has_hardlink(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn has_hardlink(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
 #[derive(Debug, Clone)]
 pub struct DirSizeResult {
     pub total: u64,
+    pub actual: u64,
+    pub hardlink_files: u64,
     pub partial: bool,
     pub error: Option<String>,
     pub directories: u64,
@@ -1537,6 +1666,8 @@ struct SizeFrame {
     path: PathBuf,
     mtime_ns: i64,
     total: u64,
+    actual: u64,
+    hardlink_files: u64,
     partial: bool,
     error: Option<String>,
     children: Vec<PathBuf>,
@@ -1566,6 +1697,8 @@ fn build_size_frame(
         path,
         mtime_ns,
         total: 0,
+        actual: 0,
+        hardlink_files: 0,
         partial: false,
         error: None,
         children: Vec::new(),
@@ -1613,11 +1746,16 @@ fn build_size_frame(
         } else if file_type.is_file() {
             match entry.metadata() {
                 Ok(metadata) => {
-                    frame.total = frame.total.saturating_add(disk_size_for_file(
-                        &metadata,
-                        use_logical,
-                        seen,
-                    ));
+                    let logical = metadata.len();
+                    let actual = actual_size_for_file(&metadata, seen);
+                    frame.total =
+                        frame
+                            .total
+                            .saturating_add(if use_logical { logical } else { actual });
+                    frame.actual = frame.actual.saturating_add(actual);
+                    if has_hardlink(&metadata) {
+                        frame.hardlink_files = frame.hardlink_files.saturating_add(1);
+                    }
                 }
                 Err(error) => {
                     frame.partial = true;
@@ -1634,6 +1772,8 @@ fn build_size_frame(
 /// The callback is invoked for every directory after its subtree has been
 /// fully measured, so callers can persist nested results and answer later
 /// navigation without rescanning.
+type DirSizeCallback<'a> = dyn FnMut(&Path, u64, u64, u64, i64, bool) + 'a;
+
 pub fn dir_size_scan(
     root: &Path,
     ignore: &[String],
@@ -1641,7 +1781,7 @@ pub fn dir_size_scan(
     use_logical: bool,
     budget: Duration,
     max_entries: u64,
-    on_dir: &mut dyn FnMut(&Path, u64, i64, bool),
+    on_dir: &mut DirSizeCallback<'_>,
 ) -> Result<DirSizeResult, AppError> {
     let mut seen = HashSet::new();
     let mut stack = vec![build_size_frame(
@@ -1664,8 +1804,12 @@ pub fn dir_size_scan(
             partial = true;
             first_error.get_or_insert_with(|| "directory size budget reached".to_owned());
             let total = stack.iter().map(|frame| frame.total).sum();
+            let actual = stack.iter().map(|frame| frame.actual).sum();
+            let hardlink_files = stack.iter().map(|frame| frame.hardlink_files).sum();
             return Ok(DirSizeResult {
                 total,
+                actual,
+                hardlink_files,
                 partial,
                 error: first_error,
                 directories,
@@ -1699,9 +1843,18 @@ pub fn dir_size_scan(
         if !use_logical {
             done.total = done.total.max(4096);
         }
-        on_dir(&done.path, done.total, done.mtime_ns, done.partial);
+        on_dir(
+            &done.path,
+            done.total,
+            done.actual,
+            done.hardlink_files,
+            done.mtime_ns,
+            done.partial,
+        );
         if let Some(parent) = stack.last_mut() {
             parent.total = parent.total.saturating_add(done.total);
+            parent.actual = parent.actual.saturating_add(done.actual);
+            parent.hardlink_files = parent.hardlink_files.saturating_add(done.hardlink_files);
             parent.partial |= done.partial;
             if let Some(error) = done.error {
                 parent.error.get_or_insert(error);
@@ -1713,6 +1866,8 @@ pub fn dir_size_scan(
             }
             return Ok(DirSizeResult {
                 total: done.total,
+                actual: done.actual,
+                hardlink_files: done.hardlink_files,
                 partial,
                 error: first_error,
                 directories,
@@ -1722,6 +1877,8 @@ pub fn dir_size_scan(
 
     Ok(DirSizeResult {
         total: 0,
+        actual: 0,
+        hardlink_files: 0,
         partial,
         error: first_error,
         directories,
@@ -1752,10 +1909,64 @@ pub fn path_size_cancellable(
         true,
         Duration::from_secs(60),
         200_000,
-        &mut |_, _, _, _| {},
+        &mut |_, _, _, _, _, _| {},
     )?;
     on_bytes(result.total);
     Ok(result.total)
+}
+
+#[cfg(test)]
+mod copy_mtime_tests {
+    use super::*;
+
+    fn modified_secs(path: &Path) -> u64 {
+        std::fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn set_modified(path: &Path, secs: u64) {
+        set_mtime(path, UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
+    fn parallel_copy_preserves_file_and_directory_times() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let child = source.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let payload = child.join("payload.bin");
+        std::fs::write(&payload, vec![9_u8; 4096]).unwrap();
+        set_modified(&payload, 1_600_000_001);
+        set_modified(&child, 1_600_000_002);
+        set_modified(&source, 1_600_000_003);
+
+        let target = root.path().join("target");
+        let cancel = CancellationToken::new();
+        copy_path_parallel(&source, &target, &cancel, 4096, 2, true, &mut |_, _, _| {}).unwrap();
+
+        assert_eq!(
+            modified_secs(&target.join("child/payload.bin")),
+            1_600_000_001
+        );
+        assert_eq!(modified_secs(&target.join("child")), 1_600_000_002);
+        assert_eq!(modified_secs(&target), 1_600_000_003);
+    }
+
+    #[test]
+    fn copy_can_leave_current_times() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.txt");
+        std::fs::write(&source, b"payload").unwrap();
+        set_modified(&source, 1_600_000_100);
+        let target = root.path().join("target.txt");
+        copy_path_with_options(&source, &target, false).unwrap();
+        assert!(modified_secs(&target) > 1_600_000_100);
+    }
 }
 
 #[cfg(test)]
@@ -1780,7 +1991,7 @@ mod dir_size_tests {
             true,
             Duration::from_secs(60),
             10_000,
-            &mut |_, _, _, _| {},
+            &mut |_, _, _, _, _, _| {},
         )
         .unwrap();
         assert!(!full.partial);
@@ -1793,10 +2004,37 @@ mod dir_size_tests {
             true,
             Duration::from_secs(60),
             3,
-            &mut |_, _, _, _| {},
+            &mut |_, _, _, _, _, _| {},
         )
         .unwrap();
         assert!(capped.partial, "capped scan must be flagged partial");
         assert!(capped.total <= full.total);
+    }
+
+    #[test]
+    fn dir_size_reports_logical_and_actual_for_hardlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let payload = first.join("payload.bin");
+        std::fs::write(&payload, vec![3_u8; 8192]).unwrap();
+        std::fs::hard_link(&payload, second.join("payload.bin")).unwrap();
+
+        let cancel = CancellationToken::new();
+        let scan = dir_size_scan(
+            dir.path(),
+            &[],
+            &cancel,
+            true,
+            Duration::from_secs(60),
+            10_000,
+            &mut |_, _, _, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(scan.total, 16_384);
+        assert_eq!(scan.actual, 8192);
+        assert_eq!(scan.hardlink_files, 2);
     }
 }

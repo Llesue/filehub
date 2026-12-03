@@ -651,3 +651,43 @@ pub async fn rotate_token(
     crate::federation::presence::notify_token(&state, id, "token.rotated", json!({ "token": id }));
     Ok(Json(json!({ "id": id, "token": raw, "prefix": prefix })))
 }
+
+/// Admin-only data-transport observability: counters, idle pooled sessions
+/// and roots currently skipped because of a recent direct-path failure.
+pub async fn transport(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    auth::require_admin(&current)?;
+    let stats = state.transport_stats.lock();
+    let pool: Vec<Value> = state
+        .data_pool
+        .lock()
+        .iter()
+        .map(|((user_id, root_id), entry)| {
+            json!({
+                "user": user_id,
+                "root": root_id,
+                "kind": entry.session.kind().as_str(),
+                "idle_seconds": entry.idle_since.elapsed().as_secs(),
+            })
+        })
+        .collect();
+    let failures: Vec<Value> = state
+        .data_direct_failures
+        .lock()
+        .iter()
+        .map(|(root_id, at)| {
+            json!({
+                "root": root_id,
+                "age_seconds": at.elapsed().as_secs(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "stats": &*stats,
+        "pool": pool,
+        "direct_failures": failures,
+    })))
+}

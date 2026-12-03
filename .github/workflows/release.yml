@@ -264,6 +264,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -305,17 +307,30 @@ jobs:
           if not entries:
               raise SystemExit(f"CHANGELOG entry for v{version} not found")
           notes = "\n\n---\n\n".join(entries)
-          previous = (
-              f"v{version.rsplit('.', 1)[0]}."
-              f"{int(version.rsplit('.', 1)[1]) - 1}"
-          )
-          print(
-              f"{notes}\n\n**Full Changelog**: "
-              f"https://github.com/Llesue/filehub/compare/{previous}...v{version}"
-          )
+          import os
+          import subprocess
+          ref = os.environ.get("GITHUB_REF_NAME", f"v{version}")
+          previous = ""
+          try:
+              previous = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", f"{ref}^"],
+                  text=True,
+                  stderr=subprocess.DEVNULL,
+              ).strip()
+          except subprocess.CalledProcessError:
+              previous = ""
+          if previous:
+              print(
+                  f"{notes}\n\n**Full Changelog**: "
+                  f"https://github.com/Llesue/filehub/compare/{previous}...{ref}"
+              )
+          else:
+              print(notes)
           PY
 
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           body_path: release-notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}

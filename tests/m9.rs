@@ -783,7 +783,7 @@ async fn dir_size_serves_stale_value_while_refreshing() {
     let real_path = app.home.join("d1").to_string_lossy().to_string();
     app.state
         .db
-        .set_directory_size(&real_path, "ready", 12, 1, None)
+        .set_directory_size(&real_path, "ready", 12, 12, 0, 1, None)
         .await
         .unwrap();
 
@@ -827,7 +827,7 @@ async fn directory_size_failures_keep_the_last_value() {
     let path = "/tmp/filehub-size-stale-fixture";
     app.state
         .db
-        .set_directory_size(path, "ready", 42, 1, None)
+        .set_directory_size(path, "ready", 42, 42, 0, 1, None)
         .await
         .unwrap();
 
@@ -841,8 +841,8 @@ async fn directory_size_failures_keep_the_last_value() {
         .unwrap();
     assert_eq!(state.0, "running");
     assert_eq!(state.1, 42);
-    assert_eq!(state.2, 2);
-    assert!(state.5, "running refresh must keep has_value");
+    assert_eq!(state.4, 2);
+    assert!(state.7, "running refresh must keep has_value");
 
     app.state
         .db
@@ -858,7 +858,7 @@ async fn directory_size_failures_keep_the_last_value() {
         .unwrap();
     assert_eq!(state.0, "error");
     assert_eq!(state.1, 42);
-    assert!(state.5, "failed refresh must keep has_value");
+    assert!(state.7, "failed refresh must keep has_value");
 }
 
 #[tokio::test]

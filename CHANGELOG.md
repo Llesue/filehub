@@ -1,5 +1,105 @@
 # Changelog
 
+## v0.3.0-beta.1 - 2026-12-04
+
+### Added
+
+- Instance-to-instance data transport with a WebSocket tunnel and a WebRTC data channel; transfers prefer WebRTC, fall back to the WebSocket tunnel, and keep HTTP as the final fallback.
+- A–C chained direct sessions with short-lived delegated sub-grants; delegated tokens die with the parent token or grant and are pruned after their TTL.
+- WebRTC path-quality probing and mid-transfer stall detection; slow or stalled direct transfers switch to the WebSocket tunnel and resume from the stored offset.
+- Browser-to-instance WebRTC downloads and uploads for local roots, including server-side upload resume when the same file is selected again.
+- A 30-second data-transport connection pool, a negative cache for failed direct paths, and the admin `GET /api/v1/admin/transport` endpoint.
+- Copy and move preserve modification times by default, with an option in the transfer dialog to disable it.
+- Directory sizes report logical size and actual disk usage together, including hard-link deduplication.
+- Official multi-arch container images on GHCR for stable releases, with a Compose sample; prereleases do not publish images.
+
+### Changed
+
+- Browser uploads use a single Upload button; a single local file of 8 MiB or more automatically tries WebRTC, while multi-file, folder, smaller, remote or unsupported cases use HTTP, and failures fall back without a second picker.
+- Remote transfers reuse one data session per peer for the whole job; older peers keep using HTTP without a protocol error.
+
+### Fixed
+
+- Right-click download on a single folder now streams a ZIP named after the folder instead of returning `path is not a file`.
+- Peer downloads without a `Content-Length` no longer produce an empty file.
+- Directory size cache rows keep actual block usage and hard-link counts.
+
+## v0.3.0-alpha.6 - 2026-12-04
+
+### Changed
+
+- Browser uploads use a single Upload button. A single local file of 8 MiB or more automatically tries WebRTC; multi-file, folder, smaller, remote or unsupported cases use HTTP, and any WebRTC failure falls back without a second file picker.
+
+### Fixed
+
+- Right-click download on a single folder now streams a ZIP instead of returning `path is not a file`. The menu labels it Download (ZIP) and hides it when the account has ZIP disabled.
+
+## v0.3.0-alpha.5 - 2026-12-03
+
+### Added
+
+- Official multi-arch container images on GHCR. Stable release tags publish `linux/amd64` and `linux/arm64` images built from the same static binaries as the release archives; a Compose sample is included. Prereleases do not build images.
+- Browser-to-instance WebRTC downloads and uploads. Chromium-based browsers can download local-root files over a direct data channel (8 MiB and above, with a save picker) and upload files through a WebRTC button in the toolbar. Failures fall back to HTTP without a second prompt.
+- Browser uploads resume from the server-side offset when the same file is selected again; the upload id is kept in local storage until completion.
+- Data-transport connection pool: healthy sessions are reused for 30 seconds across jobs, so consecutive transfers do not pay a new ICE/WebSocket handshake.
+- Direct-path negative cache: after a failed or too-slow WebRTC attempt, the root skips RTC for `federation.direct_failure_seconds` (default 600) and uses WS directly.
+- Admin transport endpoint `GET /api/v1/admin/transport` with RTC attempts, probe results, stalls, fallback counts, pooled sessions and cached direct failures.
+
+### Changed
+
+- Browser WebRTC transfers are limited to local roots; remote roots keep the existing HTTP path so the instance does not become a second relay layer.
+
+## v0.3.0-alpha.4 - 2026-12-03
+
+### Added
+
+- Mid-transfer WebRTC stall detection. A stream aborts when it makes no progress for `federation.transfer_stall_seconds` (default 15) or its rolling goodput falls below `federation.transfer_min_kbps` (default 128 KiB/s).
+- Stalled downloads resume over the WebSocket tunnel from the exact byte offset already written. Stalled uploads resume the same remote upload session at the offset the server actually stored.
+- Remote-to-remote copies without a resumable path fall back to the existing HTTP transfer path on a stall instead of failing the job.
+
+### Changed
+
+- A peer that ignores a download `Range` request is now handled by draining the prefix on the serving side, so resume still starts at the requested offset.
+
+## v0.3.0-alpha.3 - 2026-12-03
+
+### Added
+
+- WebRTC path quality probing. Jobs of 8 MiB or more transfer a small sample over the established data channel and measure goodput; if it is below `federation.webrtc_min_mbps` (default 1 MiB/s) the job falls back to the WebSocket tunnel instead of accepting a throttled UDP path.
+- `federation.webrtc_probe` and `federation.webrtc_min_mbps` configuration keys. Small jobs below 1 MiB skip the ICE handshake and use the WebSocket tunnel directly.
+
+### Changed
+
+- WebRTC remains enabled for jobs of 1 MiB and above; the probe only samples jobs large enough to amortize the extra bytes.
+
+## v0.3.0-alpha.2 - 2026-12-03
+
+### Added
+
+- Chained mounts can now go direct from the downstream instance to the origin. The middle instance asks the origin for a short-lived sub-grant and token restricted to the chained path, mode, and parent token; the downstream instance uses that only for the data plane.
+- Delegated tokens die with the parent token or grant and are pruned after their TTL. Revoking the upstream grant or token stops new direct sessions before the TTL expires.
+
+### Fixed
+
+- Peer downloads without a `Content-Length` (for example a gzip-compressed proxied response) no longer produce an empty file; the data protocol now treats the size as unknown and streams until the end frame.
+
+## v0.3.0-alpha.1 - 2026-12-03
+
+### Added
+
+- Instance-to-instance data transport with a dedicated WebSocket tunnel and a WebRTC data channel. Transfers try the direct WebRTC channel, fall back to the WebSocket tunnel, and keep the existing HTTP streaming path as the final fallback.
+- Copy and move preserve modification times by default. The transfer dialog exposes a "Preserve modified time" option, and directory timestamps are restored after their children.
+- Directory sizes report logical size and actual disk usage together, including hard-link deduplication. Hovering a directory size shows the actual usage and hard-link file count when they differ.
+
+### Changed
+
+- Federation mounts advertise `data-ws` and `webrtc` capabilities; older peers keep using HTTP without a protocol error.
+- Remote transfers reuse one data session per peer for the whole job instead of opening a new connection per file.
+
+### Fixed
+
+- Directory size cache rows now keep the actual block usage and hard-link count alongside the configured logical/disk total.
+
 ## v0.2.14 - 2026-12-02
 
 ### Added

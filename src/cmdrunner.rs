@@ -1221,6 +1221,8 @@ async fn cross_root_transfer(
             dest_root: dest_root_id,
             dest_path: Some(dest.relative.clone()),
             move_items,
+            // `mv` keeps timestamps; a plain `cp` behaves like the shell.
+            preserve_mtime: move_items,
         },
     )
     .await?;

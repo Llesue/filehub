@@ -40,6 +40,7 @@
   import { branding, brandMark, loadBranding } from './lib/branding';
   import { playAudio, type AudioTrack } from './lib/audio';
   import { uploadManager } from './lib/uploads.svelte';
+  import { downloadViaWebRtc, uploadViaWebRtc } from './lib/webrtcDownload';
   import { resolveViewPreference, type FileView } from './lib/viewPref';
   import { connectEvents, disconnectEvents, realtimeActive, realtimeEvent } from './lib/events';
   import {
@@ -142,7 +143,19 @@
   let clock = $state(Date.now());
   let entries = $state<Entry[]>([]);
   let selected = $state<string[]>([]);
-  let dirSizes = $state<Record<string, { size: number; stale: boolean; partial: boolean } | null>>({});
+  let dirSizes = $state<
+    Record<
+      string,
+      {
+        size: number;
+        stale: boolean;
+        partial: boolean;
+        actualSize: number | null;
+        hardlinkFiles: number;
+        mode: 'logical' | 'disk' | null;
+      } | null
+    >
+  >({});
   let dirSizeErrors = $state<Record<string, string | null>>({});
   let selectionAnchor = $state<string | null>(null);
   let filesLoading = $state(true);
@@ -174,6 +187,9 @@
 
   let fileInput = $state<HTMLInputElement | null>(null);
   let folderInput = $state<HTMLInputElement | null>(null);
+  const webRtcUploadSupported =
+    typeof window !== 'undefined' && typeof RTCPeerConnection === 'function';
+  const rtcMinBytes = 8 * 1024 * 1024;
   const shareToken = (() => {
     const match = window.location.pathname.match(/^\/s\/([^/]+)/);
     const token = match?.[1];
@@ -2129,7 +2145,17 @@
   function keepDirSizeValue(key: string): void {
     const current = dirSizes[key];
     if (current) {
-      dirSizes = { ...dirSizes, [key]: { size: current.size, stale: true, partial: current.partial } };
+      dirSizes = {
+        ...dirSizes,
+        [key]: {
+          size: current.size,
+          stale: true,
+          partial: current.partial,
+          actualSize: current.actualSize,
+          hardlinkFiles: current.hardlinkFiles,
+          mode: current.mode,
+        },
+      };
     } else {
       dirSizes = { ...dirSizes, [key]: null };
     }
@@ -2149,7 +2175,17 @@
       if (generation !== dirSizeGeneration) return;
       if (result.status === 'ready' && result.size !== null) {
         const stale = Boolean(result.stale);
-        dirSizes = { ...dirSizes, [key]: { size: result.size, stale, partial: Boolean(result.partial) } };
+        dirSizes = {
+          ...dirSizes,
+          [key]: {
+            size: result.size,
+            stale,
+            partial: Boolean(result.partial),
+            actualSize: result.actual_size ?? null,
+            hardlinkFiles: result.hardlink_files ?? 0,
+            mode: result.mode ?? null,
+          },
+        };
         dirSizeErrors = { ...dirSizeErrors, [key]: result.error ?? null };
         resortEntriesBySize();
         if (!stale || !result.refreshing) {
@@ -2261,6 +2297,25 @@
       return t($language, '目录过大，显示的是已统计到的下限');
     }
     return entrySizeStale(entry) ? t($language, '显示的是上次统计结果，正在后台更新…') : '';
+  }
+
+  function entrySizeDetails(entry: Entry): string {
+    if (!entry.is_dir || activeRootId === null) return '';
+    const value = dirSizes[`${activeRootId}:${joinPath(currentPath, entry.name)}`];
+    if (!value || value.actualSize === null || value.hardlinkFiles <= 0) return '';
+    return t(
+      $language,
+      '逻辑大小 {logical}，实际占用约 {actual}；包含 {count} 个硬链接文件。',
+      {
+        logical: formatSize(value.size),
+        actual: formatSize(value.actualSize),
+        count: value.hardlinkFiles,
+      },
+    );
+  }
+
+  function entrySizeTitle(entry: Entry): string {
+    return [entrySizeError(entry), entrySizeDetails(entry)].filter(Boolean).join('\n');
   }
 
   function handleContentScroll(event: Event): void {
@@ -3167,7 +3222,7 @@
       t($language, '无法在浏览器中预览「{name}」。', { name: entry.name }),
       t($language, '无法预览'),
       t($language, '下载文件'),
-      () => downloadEntry(entry),
+      () => void downloadEntry(entry),
       'info',
     );
   }
@@ -3377,7 +3432,7 @@
             message,
             t($language, '无法预览'),
             t($language, '下载文件'),
-            () => downloadEntry(entry),
+            () => void downloadEntry(entry),
             'info',
           );
           return;
@@ -3548,7 +3603,7 @@
     }
     if (action === 'download') {
       if (targets.length > 1) void downloadZipEntries(targets);
-      else downloadEntry(entry);
+      else void downloadEntry(entry);
     }
     if (action === 'edit-source' && isSvgName(entry.name)) {
       void openEditor(entry);
@@ -3917,7 +3972,11 @@
     }
   }
 
-  async function submitTransfer(destRoot: number, destPath: string): Promise<void> {
+  async function submitTransfer(
+    destRoot: number,
+    destPath: string,
+    preserveMtime: boolean,
+  ): Promise<void> {
     const pending = transfer;
     transfer = null;
     if (!pending || activeRootId === null) return;
@@ -3941,6 +4000,7 @@
         destRoot,
         destPath,
         csrf,
+        preserveMtime,
       );
       const result = await waitForTransferJob(job.job_id);
       const failed = result?.failed ?? 0;
@@ -4011,9 +4071,28 @@
     return /\.(md|markdown)$/i.test(name);
   }
 
-  function downloadEntry(entry: Entry): void {
+  async function downloadEntry(entry: Entry): Promise<void> {
     if (activeRootId === null) return;
-    window.location.href = api.downloadUrl(activeRootId, joinPath(currentPath, entry.name));
+    if (entry.is_dir) {
+      await downloadZipEntries([entry]);
+      return;
+    }
+    const rootId = activeRootId;
+    const path = joinPath(currentPath, entry.name);
+    const root = roots.find((item) => item.id === rootId);
+    if (root?.kind !== 'remote' && entry.size >= rtcMinBytes) {
+      const handled = await downloadViaWebRtc({
+        rootId,
+        path,
+        name: entry.name,
+        size: entry.size,
+        csrf,
+        fallbackUrl: api.downloadUrl(rootId, path),
+        title: t($language, '下载文件'),
+      });
+      if (handled) return;
+    }
+    window.location.href = api.downloadUrl(rootId, path);
   }
 
   function isSelected(name: string): boolean {
@@ -4165,12 +4244,50 @@
     fileInput?.click();
   }
 
+  async function uploadCandidates(
+    candidates: { file: File; relativePath: string }[],
+    rootId: number,
+    path: string,
+  ): Promise<void> {
+    if (candidates.length === 1) {
+      const candidate = candidates[0];
+      const root = roots.find((item) => item.id === rootId);
+      if (
+        candidate &&
+        webRtcUploadSupported &&
+        root &&
+        root.kind !== 'remote' &&
+        candidate.relativePath === candidate.file.name &&
+        candidate.file.size >= rtcMinBytes
+      ) {
+        const used = await uploadViaWebRtc({
+          rootId,
+          path,
+          file: candidate.file,
+          csrf,
+          title: t($language, '上传文件'),
+        });
+        if (used) {
+          if (activeRootId === rootId && currentPath === path) {
+            await loadList(rootId, path);
+          }
+          return;
+        }
+      }
+    }
+    filesError = '';
+    uploadManager.enqueue(candidates, rootId, path);
+  }
+
   async function handleFiles(event: Event): Promise<void> {
     const input = event.currentTarget as HTMLInputElement;
     const files = Array.from(input.files ?? []);
     input.value = '';
-    const queued = () =>
-      enqueueUploads(files.map((file) => ({ file, relativePath: file.name })));
+    if (activeRootId === null) return;
+    const rootId = activeRootId;
+    const path = currentPath;
+    const candidates = files.map((file) => ({ file, relativePath: file.name }));
+    const queued = () => void uploadCandidates(candidates, rootId, path);
     const existing = new Set(
       entries.filter((entry) => !entry.is_dir).map((entry) => entry.name),
     );
@@ -4274,8 +4391,11 @@
       showToast(readOnlyMessage());
       return;
     }
+    if (activeRootId === null) return;
+    const rootId = activeRootId;
+    const path = currentPath;
     const candidates = await collectDroppedFiles(event.dataTransfer);
-    enqueueUploads(candidates);
+    await uploadCandidates(candidates, rootId, path);
   }
 
   function handleFileDragOver(event: DragEvent, entry: Entry): void {
@@ -4542,7 +4662,7 @@
             : t($language, '不是 UTF-8 文本，无法编辑'),
           t($language, '无法编辑'),
           t($language, '下载文件'),
-          () => downloadEntry(entry),
+          () => void downloadEntry(entry),
           'info',
         );
         return;
@@ -4740,7 +4860,7 @@
     await downloadZipEntries(entries.filter((entry) => selected.includes(entry.name)));
   }
 
-  function submitZipForm(paths: string[]): void {
+  function submitZipForm(paths: string[], filename?: string): void {
     if (activeRootId === null || paths.length === 0) return;
     const frameName = 'filehub-zip-download';
     if (!document.querySelector(`iframe[name="${frameName}"]`)) {
@@ -4764,6 +4884,7 @@
     add('root', String(activeRootId));
     add('csrf', csrf);
     for (const path of paths) add('paths', path);
+    if (filename) add('name', filename);
     document.body.appendChild(form);
     form.submit();
     form.remove();
@@ -4771,7 +4892,12 @@
 
   async function downloadZipEntries(items: Entry[]): Promise<void> {
     if (activeRootId === null || items.length === 0) return;
-    submitZipForm(items.map((entry) => joinPath(currentPath, entry.name)));
+    const single = items.length === 1 ? items[0] : null;
+    const filename = single && single.is_dir ? single.name : undefined;
+    submitZipForm(
+      items.map((entry) => joinPath(currentPath, entry.name)),
+      filename,
+    );
   }
 
   function formatSize(size: number): string {
@@ -6106,7 +6232,7 @@
                             <td
                               class="size"
                               class:size-stale={entrySizeStale(entry)}
-                              title={entrySizeError(entry)}>{entrySize(entry)}</td
+                              title={entrySizeTitle(entry)}>{entrySize(entry)}</td
                             >
                             <td class="modified" title={absoluteDate(entry.modified)}
                               >{formatRelativeDate(entry.modified)}</td
@@ -6281,8 +6407,9 @@
                           </span>
                           <span class="card-meta">
                             <span title={absoluteDate(entry.modified)}
-                              ><span class:size-stale={entrySizeStale(entry)}
-                                >{entrySize(entry)}</span
+                              ><span
+                                class:size-stale={entrySizeStale(entry)}
+                                title={entrySizeTitle(entry)}>{entrySize(entry)}</span
                               >
                               · {formatRelativeDate(entry.modified)}</span
                             >
@@ -6409,8 +6536,9 @@
                             </span>
                             <span class="tile-meta">
                               <span title={absoluteDate(entry.modified)}
-                                ><span class:size-stale={entrySizeStale(entry)}
-                                  >{entrySize(entry)}</span
+                                ><span
+                                  class:size-stale={entrySizeStale(entry)}
+                                  title={entrySizeTitle(entry)}>{entrySize(entry)}</span
                                 >
                                 · {formatRelativeDate(entry.modified)}</span
                               >
@@ -6544,9 +6672,9 @@
           >{t($language, '详情')}</button
         >
       {/if}
-      {#if menuReadable && (menuTargets.length === 1 || capabilities.zip)}
+      {#if menuReadable && (capabilities.zip || (menuTargets.length === 1 && !contextMenu.entry.is_dir))}
         <button type="button" role="menuitem" onclick={() => runContextAction('download')}
-          >{menuTargets.length > 1
+          >{menuTargets.length > 1 || contextMenu.entry.is_dir
             ? t($language, '下载（ZIP）')
             : t($language, '下载')}</button
         >
@@ -6902,7 +7030,8 @@
         ? activeRootId
         : null}
       initialPath={currentPath}
-      onConfirm={(rootId, path) => void submitTransfer(rootId, path)}
+      onConfirm={(rootId, path, preserveMtime) =>
+        void submitTransfer(rootId, path, preserveMtime)}
       onClose={() => (transfer = null)}
     />
   {/if}

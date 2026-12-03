@@ -350,9 +350,9 @@ async fn delete_returns_before_subtree_cache_cleanup() {
         .to_string_lossy()
         .to_string();
     let mut rows = Vec::new();
-    rows.push((victim_path.clone(), 5, 0, None));
-    rows.push((child_path.clone(), 5, 0, None));
-    rows.push((deep_path.clone(), 5, 0, None));
+    rows.push((victim_path.clone(), 5, 5, 0, 0, None));
+    rows.push((child_path.clone(), 5, 5, 0, 0, None));
+    rows.push((deep_path.clone(), 5, 5, 0, 0, None));
     for index in 0..5000 {
         rows.push((
             victim
@@ -360,6 +360,8 @@ async fn delete_returns_before_subtree_cache_cleanup() {
                 .to_string_lossy()
                 .to_string(),
             1,
+            1,
+            0,
             0,
             None,
         ));

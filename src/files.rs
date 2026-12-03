@@ -1104,6 +1104,8 @@ pub(crate) async fn serve_file(
 pub struct ZipRequest {
     root: i64,
     paths: Vec<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 pub async fn zip(
@@ -1113,7 +1115,14 @@ pub async fn zip(
 ) -> Result<Response, AppError> {
     let current = auth::current_user(&state, &headers).await?;
     crate::capabilities::require_zip(&state, &current.user).await?;
-    zip_for_paths(&state, &current.user, request.root, request.paths).await
+    zip_for_paths(
+        &state,
+        &current.user,
+        request.root,
+        request.paths,
+        request.name.as_deref(),
+    )
+    .await
 }
 
 async fn zip_for_paths(
@@ -1121,17 +1130,26 @@ async fn zip_for_paths(
     user: &crate::db::User,
     root_id: i64,
     paths: Vec<String>,
+    name: Option<&str>,
 ) -> Result<Response, AppError> {
     if paths.is_empty() || paths.len() > 1000 {
         return Err(AppError::bad_request("select between 1 and 1000 paths"));
     }
+    let filename = zip_download_name(name);
     let root = load_root(state, user.id, root_id).await?;
     if root.is_remote() {
-        return match crate::federation::proxy::zip_stream(state, user.id, &root, &paths, None).await
+        return match crate::federation::proxy::zip_stream(
+            state,
+            user.id,
+            &root,
+            &paths,
+            Some(filename.as_str()),
+        )
+        .await
         {
             Ok(response) => Ok(response),
             Err(AppError::RemoteUnsupported) => {
-                crate::federation::proxy::zip_files(state, user.id, &root, paths).await
+                crate::federation::proxy::zip_files(state, user.id, &root, paths, &filename).await
             }
             Err(error) => Err(error),
         };
@@ -1148,12 +1166,30 @@ async fn zip_for_paths(
             .map_err(|err| {
                 AppError::internal(anyhow::anyhow!("zip preparation failed: {err}"))
             })??;
-    zip_response(state, entries, "filehub.zip")
+    zip_response(state, entries, &filename)
+}
+
+/// Keep the caller-provided download name to a single sane file name. The
+/// value is only used in `Content-Disposition`, but rejecting separators and
+/// absurd lengths keeps the header predictable for every client.
+fn zip_download_name(name: Option<&str>) -> String {
+    let base = name
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.len() <= 200)
+        .and_then(|name| name.rsplit(['/', '\\']).next())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("filehub.zip");
+    if base.to_ascii_lowercase().ends_with(".zip") {
+        base.to_owned()
+    } else {
+        format!("{base}.zip")
+    }
 }
 
 struct ZipForm {
     root: i64,
     paths: Vec<String>,
+    name: Option<String>,
     csrf: Option<String>,
 }
 
@@ -1167,6 +1203,7 @@ fn parse_zip_form(body: &[u8]) -> Result<ZipForm, AppError> {
     let text = std::str::from_utf8(body).map_err(|_| AppError::bad_request("invalid form body"))?;
     let mut root: Option<i64> = None;
     let mut paths = Vec::new();
+    let mut name = None;
     let mut csrf = None;
     for pair in text.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -1180,6 +1217,7 @@ fn parse_zip_form(body: &[u8]) -> Result<ZipForm, AppError> {
                 )
             }
             "paths" => paths.push(value),
+            "name" if !value.is_empty() => name = Some(value),
             "csrf" if !value.is_empty() => csrf = Some(value),
             _ => {}
         }
@@ -1187,6 +1225,7 @@ fn parse_zip_form(body: &[u8]) -> Result<ZipForm, AppError> {
     Ok(ZipForm {
         root: root.ok_or_else(|| AppError::bad_request("missing root"))?,
         paths,
+        name,
         csrf,
     })
 }
@@ -1202,7 +1241,14 @@ pub async fn zip_form(
     let request = parse_zip_form(&body)?;
     auth::require_csrf_value(&current, request.csrf.as_deref())?;
     crate::capabilities::require_zip(&state, &current.user).await?;
-    zip_for_paths(&state, &current.user, request.root, request.paths).await
+    zip_for_paths(
+        &state,
+        &current.user,
+        request.root,
+        request.paths,
+        request.name.as_deref(),
+    )
+    .await
 }
 
 fn zip_options(name: &str) -> SimpleFileOptions {
@@ -1738,17 +1784,17 @@ async fn run_zip_job(
 
 #[derive(Debug, Deserialize)]
 pub struct CreateUploadRequest {
-    root: i64,
-    path: Option<String>,
-    filename: String,
-    total_size: i64,
-    chunk_size: Option<i64>,
+    pub(crate) root: i64,
+    pub(crate) path: Option<String>,
+    pub(crate) filename: String,
+    pub(crate) total_size: i64,
+    pub(crate) chunk_size: Option<i64>,
     /// Source file modified time as Unix seconds. Omitted keeps server time.
-    mtime: Option<i64>,
+    pub(crate) mtime: Option<i64>,
     /// Expected lowercase SHA-256 of the completed file.
-    sha256: Option<String>,
+    pub(crate) sha256: Option<String>,
     /// auto | required | none. Defaults to auto.
-    verify: Option<String>,
+    pub(crate) verify: Option<String>,
 }
 
 pub(crate) fn validate_upload_mtime(value: Option<i64>) -> Result<Option<i64>, AppError> {
@@ -2830,6 +2876,9 @@ pub async fn dir_size(
             return Ok(Json(json!({
                 "status": "ready",
                 "size": cached.bytes,
+                "actual_size": cached.actual_bytes,
+                "hardlink_files": cached.hardlink_files,
+                "mode": null,
                 "indexed": false,
                 "partial": cached.truncated,
                 "stale": false,
@@ -2845,6 +2894,9 @@ pub async fn dir_size(
                 return Ok(Json(json!({
                     "status": "error",
                     "size": null,
+                    "actual_size": null,
+                    "hardlink_files": 0,
+                    "mode": null,
                     "indexed": false,
                     "partial": false,
                     "stale": false,
@@ -2855,6 +2907,14 @@ pub async fn dir_size(
             Err(error) => return Err(error.into_app()),
         };
         let bytes = value.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let actual_bytes = value
+            .get("actual_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(bytes);
+        let hardlink_files = value
+            .get("hardlink_files")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let truncated = value
             .get("truncated")
             .and_then(Value::as_bool)
@@ -2869,6 +2929,8 @@ pub async fn dir_size(
                 crate::state::RemoteDirSize {
                     computed_at: unix_now(),
                     bytes,
+                    actual_bytes,
+                    hardlink_files,
                     truncated,
                 },
             );
@@ -2876,6 +2938,9 @@ pub async fn dir_size(
         return Ok(Json(json!({
             "status": "ready",
             "size": bytes,
+            "actual_size": actual_bytes,
+            "hardlink_files": hardlink_files,
+            "mode": null,
             "indexed": false,
             "partial": truncated,
             "stale": false,
@@ -2893,6 +2958,7 @@ pub async fn dir_size(
     .await
     .map_err(|err| AppError::internal(anyhow::anyhow!("dir size metadata task failed: {err}")))??;
     let settings = state.settings();
+    let use_logical = settings.settings.jobs.dir_size_use_logical;
     let ttl = settings.settings.jobs.dir_size_ttl_seconds as i64;
     let retry = settings.settings.jobs.dir_size_error_retry_seconds as i64;
     let now = unix_now();
@@ -2913,6 +2979,9 @@ pub async fn dir_size(
             return Ok(Json(json!({
                 "status": "ready",
                 "size": size,
+                "actual_size": null,
+                "hardlink_files": 0,
+                "mode": if use_logical { "logical" } else { "disk" },
                 "indexed": true,
                 "partial": false,
                 "stale": false,
@@ -2925,7 +2994,17 @@ pub async fn dir_size(
         }
     }
 
-    if let Some((status, size, cached_mtime, error, updated_at, has_value)) = cached_state {
+    if let Some((
+        status,
+        size,
+        actual_size,
+        hardlink_files,
+        cached_mtime,
+        error,
+        updated_at,
+        has_value,
+    )) = cached_state
+    {
         let mtime_matches = cached_mtime == mtime;
         let fresh = status == "ready" && mtime_matches;
         let ttl_expired = now.saturating_sub(updated_at) > ttl;
@@ -2935,6 +3014,9 @@ pub async fn dir_size(
             return Ok(Json(json!({
                 "status": "ready",
                 "size": size.max(0) as u64,
+                "actual_size": actual_size.max(0) as u64,
+                "hardlink_files": hardlink_files.max(0) as u64,
+                "mode": if use_logical { "logical" } else { "disk" },
                 "indexed": false,
                 "partial": error.is_some(),
                 "stale": true,
@@ -2946,6 +3028,9 @@ pub async fn dir_size(
             return Ok(Json(json!({
                 "status": "ready",
                 "size": size.max(0) as u64,
+                "actual_size": actual_size.max(0) as u64,
+                "hardlink_files": hardlink_files.max(0) as u64,
+                "mode": if use_logical { "logical" } else { "disk" },
                 "indexed": false,
                 "partial": error.is_some(),
                 "stale": false,
@@ -2966,6 +3051,9 @@ pub async fn dir_size(
             return Ok(Json(json!({
                 "status": "ready",
                 "size": size.max(0) as u64,
+                "actual_size": actual_size.max(0) as u64,
+                "hardlink_files": hardlink_files.max(0) as u64,
+                "mode": if use_logical { "logical" } else { "disk" },
                 "indexed": false,
                 "partial": error.is_some(),
                 "stale": true,
@@ -2977,6 +3065,8 @@ pub async fn dir_size(
             return Ok(Json(json!({
                 "status": "error",
                 "size": null,
+                "actual_size": null,
+                "hardlink_files": 0,
                 "indexed": false,
                 "partial": false,
                 "stale": false,
@@ -2997,6 +3087,9 @@ pub async fn dir_size(
         return Ok(Json(json!({
             "status": "ready",
             "size": size,
+            "actual_size": null,
+            "hardlink_files": 0,
+            "mode": if use_logical { "logical" } else { "disk" },
             "indexed": true,
             "partial": partial,
             "stale": true,
@@ -3014,6 +3107,8 @@ pub async fn dir_size(
     Ok(Json(json!({
         "status": status,
         "size": null,
+        "actual_size": null,
+        "hardlink_files": 0,
         "indexed": false,
         "partial": false,
         "stale": false,
@@ -3090,7 +3185,9 @@ async fn enqueue_dir_size(
                     .await;
                 let cancel = ctx.token();
                 let (sender, mut receiver) =
-                    tokio::sync::mpsc::channel::<(String, i64, i64, Option<String>)>(1024);
+                    tokio::sync::mpsc::channel::<(String, i64, i64, i64, i64, Option<String>)>(
+                        1024,
+                    );
                 let scan_cancel = cancel.clone();
                 let scan_path = job_path;
                 let scan = tokio::task::spawn_blocking(move || {
@@ -3101,19 +3198,22 @@ async fn enqueue_dir_size(
                         use_logical,
                         Duration::from_secs(60),
                         200_000,
-                        &mut |path, total, mtime, partial| {
+                        &mut |path, total, actual, hardlinks, mtime, partial| {
                             let error = partial
                                 .then(|| "some entries could not be read".to_owned());
                             let _ = sender.blocking_send((
                                 path.to_string_lossy().to_string(),
                                 total.min(i64::MAX as u64) as i64,
+                                actual.min(i64::MAX as u64) as i64,
+                                hardlinks.min(i64::MAX as u64) as i64,
                                 mtime,
                                 error,
                             ));
                         },
                     )
                 });
-                let mut batch: Vec<(String, i64, i64, Option<String>)> = Vec::with_capacity(256);
+                let mut batch: Vec<(String, i64, i64, i64, i64, Option<String>)> =
+                    Vec::with_capacity(256);
                 let mut directories = 0_usize;
                 while let Some(row) = receiver.recv().await {
                     batch.push(row);
@@ -3143,6 +3243,8 @@ async fn enqueue_dir_size(
                                 &job_real_path,
                                 "ready",
                                 scan.total.min(i64::MAX as u64) as i64,
+                                scan.actual.min(i64::MAX as u64) as i64,
+                                scan.hardlink_files.min(i64::MAX as u64) as i64,
                                 mtime_ns,
                                 scan.error.as_deref(),
                             )
@@ -3150,6 +3252,8 @@ async fn enqueue_dir_size(
                         Ok(JobOutcome::done(
                             json!({
                                 "size": scan.total,
+                                "actual_size": scan.actual,
+                                "hardlink_files": scan.hardlink_files,
                                 "partial": scan.partial,
                                 "error": scan.error,
                             }),
@@ -3377,12 +3481,18 @@ pub async fn rename(
     Ok(Json(json!({ "path": target.relative })))
 }
 
+fn default_preserve_mtime() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub struct TransferRequest {
     source_root: i64,
     paths: Vec<String>,
     dest_root: i64,
     dest_path: Option<String>,
+    #[serde(default = "default_preserve_mtime")]
+    preserve_mtime: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3392,6 +3502,8 @@ pub(crate) struct TransferJobPayload {
     pub(crate) dest_root: i64,
     pub(crate) dest_path: Option<String>,
     pub(crate) move_items: bool,
+    #[serde(default = "default_preserve_mtime")]
+    pub(crate) preserve_mtime: bool,
 }
 
 pub async fn copy(
@@ -3408,6 +3520,7 @@ pub async fn copy(
             dest_root: request.dest_root,
             dest_path: request.dest_path,
             move_items: false,
+            preserve_mtime: request.preserve_mtime,
         },
     )
     .await
@@ -3427,6 +3540,7 @@ pub async fn move_items(
             dest_root: request.dest_root,
             dest_path: request.dest_path,
             move_items: true,
+            preserve_mtime: request.preserve_mtime,
         },
     )
     .await
@@ -3439,6 +3553,8 @@ pub struct TransferJobRequest {
     dest_root: i64,
     dest_path: Option<String>,
     move_items: Option<bool>,
+    #[serde(default = "default_preserve_mtime")]
+    preserve_mtime: bool,
 }
 
 pub async fn transfer_job(
@@ -3455,6 +3571,7 @@ pub async fn transfer_job(
             dest_root: request.dest_root,
             dest_path: request.dest_path,
             move_items: request.move_items.unwrap_or(false),
+            preserve_mtime: request.preserve_mtime,
         },
     )
     .await
@@ -3620,6 +3737,7 @@ async fn execute_remote_transfer(
             "paths": [path],
             "dest": &dest,
             "overwrite": false,
+            "preserve_mtime": payload.preserve_mtime,
         });
         let cancel = ctx.token();
         let result = tokio::select! {
@@ -3769,6 +3887,7 @@ async fn execute_transfer_job(
         let job_cancel = ctx.token();
         let base_done = bytes_done_total;
         let move_items = payload.move_items;
+        let preserve_mtime = payload.preserve_mtime;
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<u64>(32);
         let progress_ctx = ctx.clone();
         let progress_task = tokio::spawn(async move {
@@ -3796,6 +3915,7 @@ async fn execute_transfer_job(
                     &job_cancel,
                     expected,
                     transfer_workers,
+                    preserve_mtime,
                     &mut progress,
                 )
             } else {
@@ -3805,6 +3925,7 @@ async fn execute_transfer_job(
                     &job_cancel,
                     expected,
                     transfer_workers,
+                    preserve_mtime,
                     &mut progress,
                 )
             }

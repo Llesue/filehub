@@ -99,6 +99,15 @@ const MIGRATIONS: &[(i64, &str)] = &[
         48,
         include_str!("../migrations/0048_share_remote_upload.sql"),
     ),
+    (
+        49,
+        include_str!("../migrations/0049_directory_size_actual.sql"),
+    ),
+    (50, include_str!("../migrations/0050_delegated_tokens.sql")),
+    (
+        51,
+        include_str!("../migrations/0051_federation_grant_path_not_unique.sql"),
+    ),
 ];
 
 pub fn unix_now() -> i64 {
@@ -2436,15 +2445,17 @@ impl Db {
         .await
     }
 
+    #[allow(clippy::type_complexity)]
     pub async fn directory_size_state(
         &self,
         real_path: &str,
-    ) -> anyhow::Result<Option<(String, i64, i64, Option<String>, i64, bool)>> {
+    ) -> anyhow::Result<Option<(String, i64, i64, i64, i64, Option<String>, i64, bool)>> {
         let real_path = real_path.to_owned();
         self.call(move |connection| {
             connection
                 .query_row(
-                    "SELECT status, size_bytes, mtime_ns, error, updated_at, has_value \
+                    "SELECT status, size_bytes, actual_bytes, hardlink_files, mtime_ns, \
+                            error, updated_at, has_value \
                      FROM directory_sizes WHERE real_path = ?1",
                     params![real_path],
                     |row| {
@@ -2454,7 +2465,9 @@ impl Db {
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
-                            row.get::<_, i64>(5)? != 0,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get::<_, i64>(7)? != 0,
                         ))
                     },
                 )
@@ -2463,11 +2476,14 @@ impl Db {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_directory_size(
         &self,
         real_path: &str,
         status: &str,
         size_bytes: i64,
+        actual_bytes: i64,
+        hardlink_files: i64,
         mtime_ns: i64,
         error: Option<&str>,
     ) -> anyhow::Result<()> {
@@ -2479,17 +2495,21 @@ impl Db {
         self.call(move |connection| {
             connection.execute(
                 "INSERT INTO directory_sizes \
-                 (real_path, size_bytes, mtime_ns, status, error, updated_at, has_value) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 (real_path, size_bytes, actual_bytes, hardlink_files, mtime_ns, status, error, \
+                  updated_at, has_value) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
                  ON CONFLICT(real_path) DO UPDATE SET \
-                   size_bytes = excluded.size_bytes, mtime_ns = excluded.mtime_ns, \
-                   status = excluded.status, error = excluded.error, \
-                   updated_at = excluded.updated_at, \
+                   size_bytes = excluded.size_bytes, actual_bytes = excluded.actual_bytes, \
+                   hardlink_files = excluded.hardlink_files, \
+                   mtime_ns = excluded.mtime_ns, status = excluded.status, \
+                   error = excluded.error, updated_at = excluded.updated_at, \
                    has_value = CASE WHEN excluded.has_value = 1 \
                                     THEN 1 ELSE directory_sizes.has_value END",
                 params![
                     real_path,
                     size_bytes,
+                    actual_bytes,
+                    hardlink_files,
                     mtime_ns,
                     status,
                     error,
@@ -2563,9 +2583,10 @@ impl Db {
         .await
     }
 
+    #[allow(clippy::type_complexity)]
     pub async fn set_directory_sizes_batch(
         &self,
-        rows: Vec<(String, i64, i64, Option<String>)>,
+        rows: Vec<(String, i64, i64, i64, i64, Option<String>)>,
     ) -> anyhow::Result<()> {
         let _permit = self.write_lock.lock().await;
         if rows.is_empty() {
@@ -2577,15 +2598,27 @@ impl Db {
             {
                 let mut statement = transaction.prepare(
                     "INSERT INTO directory_sizes \
-                     (real_path, size_bytes, mtime_ns, status, error, updated_at, has_value) \
-                     VALUES (?1, ?2, ?3, 'ready', ?4, ?5, 1) \
+                     (real_path, size_bytes, actual_bytes, hardlink_files, mtime_ns, status, \
+                      error, updated_at, has_value) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'ready', ?6, ?7, 1) \
                      ON CONFLICT(real_path) DO UPDATE SET \
-                       size_bytes = excluded.size_bytes, mtime_ns = excluded.mtime_ns, \
-                       status = 'ready', error = excluded.error, \
-                       updated_at = excluded.updated_at, has_value = 1",
+                       size_bytes = excluded.size_bytes, \
+                       actual_bytes = excluded.actual_bytes, \
+                       hardlink_files = excluded.hardlink_files, \
+                       mtime_ns = excluded.mtime_ns, status = 'ready', \
+                       error = excluded.error, updated_at = excluded.updated_at, has_value = 1",
                 )?;
-                for (real_path, size_bytes, mtime_ns, error) in &rows {
-                    statement.execute(params![real_path, size_bytes, mtime_ns, error, now])?;
+                for (real_path, size_bytes, actual_bytes, hardlink_files, mtime_ns, error) in &rows
+                {
+                    statement.execute(params![
+                        real_path,
+                        size_bytes,
+                        actual_bytes,
+                        hardlink_files,
+                        mtime_ns,
+                        error,
+                        now,
+                    ])?;
                 }
             }
             transaction.commit()?;
@@ -4553,7 +4586,7 @@ mod tests {
             "/data/del2/x",
             "/data/delx",
         ] {
-            db.set_directory_size(path, "ready", 1, 0, None)
+            db.set_directory_size(path, "ready", 1, 1, 0, 0, None)
                 .await
                 .unwrap();
         }

@@ -16,6 +16,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use crate::auth;
 use crate::db::{Root, unix_now};
 use crate::error::AppError;
+use crate::federation::data::DataLink;
 use crate::federation::db::{FederationGrant, FederationToken};
 use crate::fsops;
 use crate::pathresolver;
@@ -46,6 +47,10 @@ pub const CAPABILITIES: &[&str] = &[
     "audio-info",
     "chained-sharing",
     "zip-stream",
+    "data-ws",
+    "webrtc",
+    "delegate",
+    "direct-session",
 ];
 
 struct PeerAuth {
@@ -94,6 +99,25 @@ async fn authenticate(state: &Arc<AppState>, headers: &HeaderMap) -> Result<Peer
         .is_some_and(|expires| expires <= unix_now())
     {
         return Err(AppError::TokenExpired);
+    }
+    if let (Some(parent_token), Some(parent_grant)) =
+        (token.delegated_from_token, token.delegated_from_grant)
+    {
+        // A delegated token dies with the token that introduced it or with
+        // the grant it was derived from, even before its own TTL.
+        let parent_alive = state
+            .db
+            .federation_token_alive(parent_token)
+            .await
+            .unwrap_or(false);
+        let grant_revoked = state
+            .db
+            .federation_grant_revoked(parent_grant, token.user_id)
+            .await
+            .unwrap_or(true);
+        if !parent_alive || grant_revoked {
+            return Err(AppError::TokenRevoked);
+        }
     }
     if !state
         .public_rate
@@ -342,6 +366,584 @@ async fn presence_session(
         }
     }
 }
+
+#[derive(Debug, Deserialize)]
+pub struct DataQuery {
+    grant: i64,
+}
+
+async fn data_socket(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DataQuery>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, AppError> {
+    let auth = authenticate(&state, &headers).await?;
+    if !auth
+        .grants
+        .iter()
+        .any(|grant| grant.id == query.grant && !grant.revoked)
+    {
+        return Err(AppError::Forbidden);
+    }
+    let user_id = auth.token.user_id;
+    let token_id = auth.token.id;
+    Ok(upgrade.on_upgrade(move |socket| async move {
+        data_session(state, socket, headers, query.grant, user_id, token_id).await;
+    }))
+}
+
+async fn data_session(
+    state: Arc<AppState>,
+    socket: WebSocket,
+    headers: HeaderMap,
+    grant: i64,
+    user_id: i64,
+    token_id: i64,
+) {
+    tracing::info!(grant, user = user_id, "peer data websocket connected");
+    let mut link = crate::federation::data::ServerWsLink::new(socket);
+    serve_data(state, &mut link, headers, grant, user_id, token_id).await;
+}
+
+async fn rtc_socket(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DataQuery>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, AppError> {
+    let auth = authenticate(&state, &headers).await?;
+    if !auth
+        .grants
+        .iter()
+        .any(|grant| grant.id == query.grant && !grant.revoked)
+    {
+        return Err(AppError::Forbidden);
+    }
+    let user_id = auth.token.user_id;
+    let token_id = auth.token.id;
+    let stun = state.settings().settings.federation.stun_servers.clone();
+    let enabled = state.settings().settings.federation.webrtc;
+    Ok(upgrade.on_upgrade(move |socket| async move {
+        let mut link = crate::federation::data::ServerWsLink::new(socket);
+        if !enabled {
+            let _ = link
+                .send_text(json!({"type":"error","code":"REMOTE_UNSUPPORTED","message":"webrtc is disabled"}).to_string())
+                .await;
+            return;
+        }
+        rtc_session(
+            state,
+            &mut link,
+            headers,
+            query.grant,
+            user_id,
+            token_id,
+            &stun,
+        )
+        .await;
+    }))
+}
+
+async fn rtc_session(
+    state: Arc<AppState>,
+    signal: &mut dyn crate::federation::data::DataLink,
+    headers: HeaderMap,
+    grant: i64,
+    user_id: i64,
+    token_id: i64,
+    stun: &[String],
+) {
+    let mut peer = match crate::federation::webrtc::RtcPeer::new(stun).await {
+        Ok(peer) => peer,
+        Err(error) => {
+            data_error(signal, &error).await;
+            return;
+        }
+    };
+    let offer = loop {
+        match signal.recv().await {
+            crate::federation::data::LinkMessage::Text(text) => {
+                let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                if value.get("type").and_then(Value::as_str) == Some("offer") {
+                    break value.get("sdp").cloned().unwrap_or(Value::Null);
+                }
+                if value.get("type").and_then(Value::as_str) == Some("error") {
+                    return;
+                }
+            }
+            crate::federation::data::LinkMessage::Binary(_) => continue,
+            crate::federation::data::LinkMessage::Closed => return,
+        }
+    };
+    let answer = match peer.accept_offer(&offer).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            data_error(signal, &error).await;
+            return;
+        }
+    };
+    if signal
+        .send_text(json!({ "type": "answer", "sdp": answer }).to_string())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut data = match peer.next_channel().await {
+        Ok(mut link) => {
+            if link.wait_open().await.is_err() {
+                return;
+            }
+            link
+        }
+        Err(error) => {
+            tracing::warn!(%error, "webrtc data channel did not open");
+            return;
+        }
+    };
+    tracing::info!(grant, user = user_id, "peer webrtc data channel connected");
+    serve_data(state, &mut data, headers, grant, user_id, token_id).await;
+    peer.close().await;
+}
+
+async fn data_error(link: &mut dyn crate::federation::data::DataLink, error: &AppError) {
+    let _ = link
+        .send_text(
+            json!({
+                "type": "error",
+                "code": error.code(),
+                "message": error.to_string(),
+            })
+            .to_string(),
+        )
+        .await;
+}
+
+/// Run the data protocol on any message link (WebSocket or WebRTC data
+/// channel). The caller owns authentication and closes the link afterwards.
+pub async fn serve_data(
+    state: Arc<AppState>,
+    link: &mut dyn crate::federation::data::DataLink,
+    headers: HeaderMap,
+    grant: i64,
+    user_id: i64,
+    token_id: i64,
+) {
+    let mut active_upload: Option<String> = None;
+    loop {
+        let message = match tokio::time::timeout(Duration::from_secs(60), link.recv()).await {
+            Ok(crate::federation::data::LinkMessage::Text(text)) => text,
+            Ok(crate::federation::data::LinkMessage::Binary(_)) => continue,
+            Ok(crate::federation::data::LinkMessage::Closed) | Err(_) => break,
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&message) else {
+            let _ = link
+                .send_text(
+                    json!({"type":"error","code":"BAD_REQUEST","message":"invalid data frame"})
+                        .to_string(),
+                )
+                .await;
+            break;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("read") => {
+                if let Err(error) = data_read(&state, link, &headers, grant, &value).await {
+                    data_error(link, &error).await;
+                    break;
+                }
+                continue;
+            }
+            Some("write") => {
+                if let Err(error) = data_write(
+                    &state,
+                    link,
+                    &headers,
+                    grant,
+                    user_id,
+                    token_id,
+                    &value,
+                    &mut active_upload,
+                )
+                .await
+                {
+                    data_error(link, &error).await;
+                    break;
+                }
+                continue;
+            }
+            Some("probe_download") => {
+                let bytes = value
+                    .get("bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(PROBE_MAX_BYTES);
+                if let Err(error) = data_probe_download(link, bytes).await {
+                    data_error(link, &error).await;
+                    break;
+                }
+                continue;
+            }
+            Some("probe_upload") => {
+                let bytes = value
+                    .get("bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(PROBE_MAX_BYTES);
+                if let Err(error) = data_probe_upload(link, bytes).await {
+                    data_error(link, &error).await;
+                    break;
+                }
+                continue;
+            }
+            Some("ping") => {
+                if link
+                    .send_text("{\"type\":\"pong\"}".to_owned())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            _ => {
+                let _ = link
+                    .send_text(
+                        json!({"type":"error","code":"BAD_REQUEST","message":"unknown data frame"})
+                            .to_string(),
+                    )
+                    .await;
+                break;
+            }
+        }
+    }
+    if let Some(id) = active_upload {
+        let _ = cancel_upload(State(state), headers, AxumPath(id)).await;
+    }
+}
+
+async fn data_read(
+    state: &Arc<AppState>,
+    link: &mut dyn crate::federation::data::DataLink,
+    headers: &HeaderMap,
+    grant: i64,
+    value: &Value,
+) -> Result<(), AppError> {
+    let path = value
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::bad_request("missing data path"))?;
+    let offset = value.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let mut request_headers = headers.clone();
+    if offset > 0 {
+        request_headers.insert(
+            header::RANGE,
+            axum::http::HeaderValue::from_str(&format!("bytes={offset}-"))
+                .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?,
+        );
+    }
+    let response = download(
+        State(Arc::clone(state)),
+        request_headers,
+        Query(DownloadQuery {
+            grant,
+            path: Some(path.to_owned()),
+            inline: Some("0".to_owned()),
+        }),
+    )
+    .await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AppError::internal(anyhow::anyhow!(
+            "peer download failed with {status}"
+        )));
+    }
+    let mut size = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let mut body = response.into_body().into_data_stream();
+    let mut pending: Option<axum::body::Bytes> = None;
+    if offset > 0 && status == StatusCode::OK {
+        // The peer ignored Range. Drain the prefix so the stream starts at the
+        // requested offset, and report only the remaining bytes.
+        let mut remaining = offset;
+        while remaining > 0 {
+            let Some(chunk) = body.next().await else {
+                return Err(AppError::internal(anyhow::anyhow!(
+                    "download ended before resume offset"
+                )));
+            };
+            let chunk = chunk.map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
+            if (chunk.len() as u64) <= remaining {
+                remaining -= chunk.len() as u64;
+            } else {
+                let extra = chunk.slice(remaining as usize..);
+                remaining = 0;
+                pending = Some(extra);
+            }
+        }
+        size = size.map(|size| size.saturating_sub(offset));
+    }
+    link.send_text(
+        json!({ "type": "open", "size": size.map(Value::from).unwrap_or(Value::Null) }).to_string(),
+    )
+    .await?;
+    if let Some(chunk) = pending {
+        for part in chunk.chunks(CHUNK) {
+            if link
+                .send_binary(axum::body::Bytes::copy_from_slice(part))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
+        for part in chunk.chunks(CHUNK) {
+            if link
+                .send_binary(axum::body::Bytes::copy_from_slice(part))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+    let _ = link.send_text("{\"type\":\"end\"}".to_owned()).await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn data_write(
+    state: &Arc<AppState>,
+    link: &mut dyn crate::federation::data::DataLink,
+    headers: &HeaderMap,
+    grant: i64,
+    user_id: i64,
+    token_id: i64,
+    value: &Value,
+    active_upload: &mut Option<String>,
+) -> Result<(), AppError> {
+    let dir = value
+        .get("dir")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let filename = value
+        .get("filename")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::bad_request("missing data filename"))?
+        .to_owned();
+    let total_size = value
+        .get("total_size")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| AppError::bad_request("missing data size"))?;
+    let mtime = value.get("mtime").and_then(Value::as_i64);
+    let mut request_headers = headers.clone();
+    request_headers.insert(
+        IDEMPOTENCY_HEADER,
+        axum::http::HeaderValue::from_str(&format!("fh_{}", auth::random_token(16)))
+            .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?,
+    );
+    let requested_id = value.get("upload_id").and_then(Value::as_str);
+    let requested_offset = value.get("offset").and_then(Value::as_i64).unwrap_or(0);
+    if requested_offset < 0 || requested_offset > total_size {
+        return Err(AppError::bad_request("invalid upload offset"));
+    }
+
+    let (upload_id, start_offset) = if let Some(upload_id) = requested_id {
+        let upload = state
+            .db
+            .find_upload(upload_id, user_id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::NotFound)?;
+        if upload.token_id != Some(token_id)
+            || upload.total_size != total_size
+            || upload.filename != filename
+            || upload.dir_path != dir
+            || upload.remote_upload_id.is_some()
+        {
+            return Err(AppError::NotFound);
+        }
+        let temp = std::path::PathBuf::from(&upload.temp_path);
+        let current = tokio::fs::metadata(&temp)
+            .await
+            .map(|metadata| metadata.len() as i64)
+            .unwrap_or(0);
+        if current > total_size {
+            return Err(AppError::bad_request("upload is larger than declared"));
+        }
+        (upload_id.to_owned(), current)
+    } else {
+        let response = create_upload(
+            State(Arc::clone(state)),
+            request_headers.clone(),
+            Json(CreateUploadRequest {
+                grant,
+                dir: Some(dir.clone()),
+                filename: filename.clone(),
+                total_size,
+                chunk_size: None,
+                mtime,
+                if_match: None,
+                if_none_match: None,
+                stream: Some(true),
+            }),
+        )
+        .await?;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
+        if !status.is_success() {
+            return Err(AppError::internal(anyhow::anyhow!(
+                "peer upload creation failed"
+            )));
+        }
+        let created: Value = serde_json::from_slice(&body)
+            .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
+        if created.get("streaming").and_then(Value::as_bool) != Some(true) {
+            return Err(AppError::RemoteUnsupported);
+        }
+        let upload_id = created
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::internal(anyhow::anyhow!("peer returned no upload id")))?
+            .to_owned();
+        (upload_id, 0_i64)
+    };
+    let upload = state
+        .db
+        .find_upload(&upload_id, user_id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    *active_upload = Some(upload_id.clone());
+    link.send_text(json!({ "type": "ready", "offset": start_offset, "id": upload_id }).to_string())
+        .await?;
+    let temp = std::path::PathBuf::from(&upload.temp_path);
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .truncate(start_offset == 0)
+        .open(&temp)
+        .await
+        .map_err(fsops::io_error)?;
+    if start_offset > 0 {
+        file.seek(std::io::SeekFrom::Start(start_offset as u64))
+            .await
+            .map_err(fsops::io_error)?;
+    }
+    let mut written = start_offset;
+    loop {
+        match link.recv().await {
+            crate::federation::data::LinkMessage::Binary(chunk) => {
+                if chunk.len() > 2 * 1024 * 1024 {
+                    return Err(AppError::bad_request("peer data chunk is too large"));
+                }
+                written = written.saturating_add(chunk.len() as i64);
+                if written > total_size {
+                    return Err(AppError::bad_request("upload exceeds declared size"));
+                }
+                use tokio::io::AsyncWriteExt;
+                file.write_all(&chunk).await.map_err(fsops::io_error)?;
+                let _ = state
+                    .db
+                    .set_upload_received(&upload_id, user_id, written)
+                    .await;
+            }
+            crate::federation::data::LinkMessage::Text(text) => {
+                let control: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                if control.get("type").and_then(Value::as_str) == Some("end") {
+                    break;
+                }
+            }
+            crate::federation::data::LinkMessage::Closed => {
+                // Keep the partial upload session alive so the client can
+                // resume it over the WebSocket tunnel. The TTL owns cleanup.
+                *active_upload = None;
+                return Ok(());
+            }
+        }
+    }
+    use tokio::io::AsyncWriteExt;
+    file.flush().await.map_err(fsops::io_error)?;
+    file.sync_all().await.map_err(fsops::io_error)?;
+    drop(file);
+    if written != total_size {
+        return Err(AppError::bad_request("peer upload ended early"));
+    }
+    let result = complete_upload(
+        State(Arc::clone(state)),
+        request_headers,
+        AxumPath(upload_id.clone()),
+    )
+    .await?;
+    let _ = link
+        .send_text(
+            json!({
+                "type": "complete",
+                "path": result.0.get("path").cloned().unwrap_or(Value::Null),
+            })
+            .to_string(),
+        )
+        .await;
+    *active_upload = None;
+    Ok(())
+}
+
+async fn data_probe_download(
+    link: &mut dyn crate::federation::data::DataLink,
+    bytes: u64,
+) -> Result<(), AppError> {
+    let mut remaining = bytes;
+    while remaining > 0 {
+        let take = remaining.min(CHUNK as u64) as usize;
+        let chunk = if take == CHUNK {
+            axum::body::Bytes::from_static(&PROBE_ZERO)
+        } else {
+            axum::body::Bytes::copy_from_slice(&PROBE_ZERO[..take])
+        };
+        link.send_binary(chunk).await?;
+        remaining -= take as u64;
+    }
+    link.send_text(json!({ "type": "probe_done", "bytes": bytes }).to_string())
+        .await?;
+    Ok(())
+}
+
+async fn data_probe_upload(
+    link: &mut dyn crate::federation::data::DataLink,
+    bytes: u64,
+) -> Result<(), AppError> {
+    let mut remaining = bytes;
+    while remaining > 0 {
+        match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
+            Ok(crate::federation::data::LinkMessage::Binary(data)) => {
+                remaining = remaining.saturating_sub(data.len() as u64);
+            }
+            Ok(crate::federation::data::LinkMessage::Text(text)) => {
+                let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                if value.get("type").and_then(Value::as_str) == Some("error") {
+                    return Err(AppError::RemoteOffline);
+                }
+            }
+            Ok(crate::federation::data::LinkMessage::Closed) | Err(_) => {
+                return Err(AppError::RemoteOffline);
+            }
+        }
+    }
+    link.send_text(json!({ "type": "probe_done", "bytes": bytes }).to_string())
+        .await?;
+    Ok(())
+}
+
+const CHUNK: usize = 16 * 1024;
+const PROBE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const PROBE_ZERO: [u8; CHUNK] = [0_u8; CHUNK];
 
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 
@@ -617,6 +1219,10 @@ pub fn router() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/info", get(info))
         .route("/presence", get(presence))
+        .route("/data", get(data_socket))
+        .route("/rtc", get(rtc_socket))
+        .route("/delegate", post(delegate))
+        .route("/direct-session", post(direct_session))
         .route("/grants", get(grants))
         .route("/avatar", get(avatar))
         .route("/list", get(list))
@@ -637,6 +1243,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/uploads/{id}/complete", post(complete_upload))
         .route("/mkdir", post(mkdir))
         .route("/touch", post(touch))
+        .route("/set-mtime", post(set_mtime))
         .route("/rename", post(rename))
         .route("/copy", post(copy))
         .route("/move", post(move_items))
@@ -773,6 +1380,192 @@ pub async fn avatar(
         .header(header::CACHE_CONTROL, "private, max-age=300")
         .body(axum::body::Body::from(bytes))
         .map_err(|error| AppError::internal(anyhow::anyhow!(error)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DelegateRequest {
+    grant: i64,
+    path: Option<String>,
+    peer_instance: String,
+    ttl_seconds: Option<i64>,
+    mode: Option<String>,
+}
+
+/// Mint a short-lived sub-grant and token for the instance that a chained
+/// peer introduced. The new grant is restricted to `path`, inherits the
+/// parent mode (the requested mode can only narrow it), and dies with the
+/// parent token/grant.
+async fn delegate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<DelegateRequest>,
+) -> Result<Json<Value>, AppError> {
+    let auth = authenticate(&state, &headers).await?;
+    let grant = auth.grant(&state, request.grant).await?.clone();
+    if !grant.allow_chain_share {
+        return Err(AppError::ChainSharingDisabled);
+    }
+    let peer_instance = request.peer_instance.trim();
+    if peer_instance.is_empty() || peer_instance.len() > 128 {
+        return Err(AppError::bad_request("invalid peer instance id"));
+    }
+    let own_instance = state
+        .db
+        .federation_instance_id()
+        .await
+        .map_err(AppError::internal)?;
+    if peer_instance == own_instance {
+        return Err(AppError::ChainLoop);
+    }
+    let root = state
+        .db
+        .find_root(grant.root_id, grant.user_id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::GrantRevoked)?;
+    if root.is_remote() {
+        return Err(AppError::RemoteUnsupported);
+    }
+    let path = normalize_relative(request.path.as_deref().unwrap_or_default())?;
+    let read_only = grant.mode != "rw" || request.mode.as_deref() == Some("ro");
+    let resolved = resolve_grant(&state, &grant, &path, !read_only).await?;
+    let mut chain = serde_json::from_str::<Vec<String>>(&grant.chain_path).unwrap_or_default();
+    if chain.iter().any(|id| id == peer_instance) {
+        return Err(AppError::ChainLoop);
+    }
+    chain.push(peer_instance.to_owned());
+    let depth = grant.chain_depth.saturating_add(1);
+    let max = state.settings().settings.federation.max_chain_depth as i64;
+    if depth > 32 || (max > 0 && depth > max) {
+        return Err(AppError::ChainDepthExceeded);
+    }
+    let chain_json = serde_json::to_string(&chain).map_err(AppError::internal)?;
+    let mode = if read_only { "ro" } else { "rw" };
+    let label: String = format!("direct:{peer_instance}")
+        .chars()
+        .take(100)
+        .collect();
+    let grant_id = state
+        .db
+        .federation_create_chained_grant(
+            grant.user_id,
+            grant.root_id,
+            &resolved.absolute.to_string_lossy(),
+            &label,
+            mode,
+            false,
+            depth,
+            &chain_json,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to create delegated grant");
+            AppError::internal(error)
+        })?;
+    let ttl = request.ttl_seconds.unwrap_or(3600).clamp(60, 7200);
+    let expires_at = unix_now().saturating_add(ttl);
+    let raw = format!("fhfed_{}", auth::random_token(32));
+    let hash = auth::sha256_hex(&raw);
+    let prefix: String = raw.chars().take(10).collect();
+    let token_id = state
+        .db
+        .federation_create_delegated_token(
+            grant.user_id,
+            &label,
+            &hash,
+            &prefix,
+            expires_at,
+            grant_id,
+            auth.token.id,
+            grant.id,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to create delegated token");
+            AppError::internal(error)
+        })?;
+    let _ = state.db.federation_prune_delegated().await;
+    tracing::info!(
+        parent_grant = grant.id,
+        grant = grant_id,
+        token = token_id,
+        peer = %peer_instance,
+        "delegated direct grant issued"
+    );
+    Ok(Json(json!({
+        "token": raw,
+        "grant": grant_id,
+        "expires_at": expires_at,
+        "mode": mode,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DirectSessionRequest {
+    grant: i64,
+    peer_instance: String,
+}
+
+/// Middle-hop endpoint: the downstream peer asks for a direct token to the
+/// upstream instance. The middle instance uses its own mount token to mint a
+/// narrower grant upstream and returns that only to the caller.
+async fn direct_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<DirectSessionRequest>,
+) -> Result<Json<Value>, AppError> {
+    let auth = authenticate(&state, &headers).await?;
+    let grant = auth.grant(&state, request.grant).await?.clone();
+    if grant.chain_depth <= 0 {
+        return Err(AppError::bad_request("grant is not chained"));
+    }
+    let root = state
+        .db
+        .find_root(grant.root_id, grant.user_id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::GrantRevoked)?;
+    if !root.is_remote() {
+        return Err(AppError::bad_request("grant is not remote"));
+    }
+    let mount = state
+        .db
+        .federation_mount_by_root(root.id, grant.user_id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::GrantRevoked)?;
+    if !mount.allow_chain_share {
+        return Err(AppError::ChainSharingDisabled);
+    }
+    let base = grant_base(&grant.real_path, &root.real_path).ok_or(AppError::GrantRevoked)?;
+    let (client, _) =
+        crate::federation::mounts::client_for_root(&state, grant.user_id, root.id).await?;
+    let value = match client
+        .delegate(
+            mount.grant_id,
+            &base,
+            request.peer_instance.trim(),
+            3600,
+            &grant.mode,
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(
+                code = %error.code,
+                message = %error.message,
+                "upstream delegation failed"
+            );
+            return Err(error.into_app());
+        }
+    };
+    Ok(Json(json!({
+        "url": mount.base_url,
+        "token": value.get("token").cloned().unwrap_or(Value::Null),
+        "grant": value.get("grant").cloned().unwrap_or(Value::Null),
+        "expires_at": value.get("expires_at").cloned().unwrap_or(Value::Null),
+    })))
 }
 
 pub async fn grants(
@@ -1136,13 +1929,15 @@ pub async fn dir_size(
             true,
             DIR_SIZE_BUDGET,
             DIR_SIZE_MAX_ENTRIES,
-            &mut |_: &std::path::Path, _: u64, _: i64, _: bool| {},
+            &mut |_: &std::path::Path, _: u64, _: u64, _: u64, _: i64, _: bool| {},
         )
     })
     .await
     .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
     Ok(Json(json!({
         "bytes": usage.total,
+        "actual_bytes": usage.actual,
+        "hardlink_files": usage.hardlink_files,
         "files": usage.directories,
         "truncated": usage.partial,
     })))
@@ -1449,6 +2244,66 @@ pub async fn touch(
             .await;
             result?;
             Ok((StatusCode::CREATED, Json(json!({ "path": relative }))).into_response())
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct SetMtimeRequest {
+    grant: i64,
+    path: String,
+    mtime: i64,
+}
+
+pub async fn set_mtime(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<SetMtimeRequest>,
+) -> Result<Response, AppError> {
+    let auth = authenticate(&state, &headers).await?;
+    let grant = auth.grant(&state, request.grant).await?.clone();
+    if grant.mode != "rw" {
+        return Err(AppError::Forbidden);
+    }
+    let token_id = auth.token.id;
+    if request.mtime < 0 {
+        return Err(AppError::bad_request(
+            "mtime must be a non-negative Unix timestamp",
+        ));
+    }
+    let idempotency_path = request.path.clone();
+    idempotent(
+        &state,
+        token_id,
+        &headers,
+        "set-mtime",
+        Some(&idempotency_path),
+        &request_hash(&request)?,
+        || async {
+            if let Some(remote) = remote_grant(&state, &grant, true).await? {
+                let full = remote_path(&remote, &request.path)?;
+                let Json(value) = crate::federation::proxy::set_mtime(
+                    &state,
+                    grant.user_id,
+                    &remote.root,
+                    &full,
+                    request.mtime,
+                )
+                .await?;
+                return Ok(Json(value).into_response());
+            }
+            let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
+            let absolute = resolved.absolute.clone();
+            if request.mtime > 0 {
+                let modified = std::time::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(request.mtime as u64))
+                    .ok_or_else(|| AppError::bad_request("mtime is out of range"))?;
+                tokio::task::spawn_blocking(move || crate::fsops::set_mtime(&absolute, modified))
+                    .await
+                    .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
+            }
+            Ok(Json(json!({ "path": request.path })).into_response())
         },
     )
     .await
@@ -2852,6 +3707,12 @@ pub struct TransferRequest {
     paths: Vec<String>,
     dest: String,
     overwrite: Option<bool>,
+    #[serde(default = "default_true")]
+    preserve_mtime: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub async fn copy(
@@ -2930,6 +3791,7 @@ async fn transfer(
                 &mapped,
                 &dest,
                 overwrite,
+                request.preserve_mtime,
             )
             .await?
         } else {
@@ -2940,6 +3802,7 @@ async fn transfer(
                 &mapped,
                 &dest,
                 overwrite,
+                request.preserve_mtime,
             )
             .await?
         };
@@ -3008,11 +3871,12 @@ async fn transfer(
         }
         let source_path = source.absolute.clone();
         let target_path = target.clone();
+        let preserve_mtime = request.preserve_mtime;
         let result = tokio::task::spawn_blocking(move || {
             if move_items {
                 fsops::move_path(&source_path, &target_path)
             } else {
-                fsops::copy_path(&source_path, &target_path)
+                fsops::copy_path_with_options(&source_path, &target_path, preserve_mtime)
             }
         })
         .await

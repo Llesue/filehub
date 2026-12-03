@@ -531,6 +531,7 @@ pub async fn copy(
     paths: &[String],
     dest: &str,
     overwrite: bool,
+    preserve_mtime: bool,
 ) -> Result<Json<Value>, AppError> {
     let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let value = client
@@ -542,6 +543,7 @@ pub async fn copy(
                 "paths": paths,
                 "dest": dest,
                 "overwrite": overwrite,
+                "preserve_mtime": preserve_mtime,
             }),
         )
         .await
@@ -559,6 +561,7 @@ pub async fn move_items(
     paths: &[String],
     dest: &str,
     overwrite: bool,
+    preserve_mtime: bool,
 ) -> Result<Json<Value>, AppError> {
     let (client, mount) = client_for_write(state, user_id, root.id).await?;
     let value = client
@@ -570,12 +573,28 @@ pub async fn move_items(
                 "paths": paths,
                 "dest": dest,
                 "overwrite": overwrite,
+                "preserve_mtime": preserve_mtime,
             }),
         )
         .await
         .map_err(|error| error.into_app())?;
     invalidate_root(state, root.id);
     audit_remote(state, user_id, "move", Some(dest), None).await;
+    Ok(Json(value))
+}
+
+pub async fn set_mtime(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root: &Root,
+    path: &str,
+    mtime: i64,
+) -> Result<Json<Value>, AppError> {
+    let (client, mount) = client_for_write(state, user_id, root.id).await?;
+    let value = client
+        .set_mtime(mount.grant_id, path, mtime)
+        .await
+        .map_err(|error| error.into_app())?;
     Ok(Json(value))
 }
 
@@ -1305,6 +1324,7 @@ pub async fn zip_files(
     user_id: i64,
     root: &Root,
     paths: Vec<String>,
+    filename: &str,
 ) -> Result<Response, AppError> {
     use tokio_util::io::{ReaderStream, SyncIoBridge};
 
@@ -1392,7 +1412,10 @@ pub async fn zip_files(
         .header(header::CONTENT_TYPE, "application/zip")
         .header(
             header::CONTENT_DISPOSITION,
-            "attachment; filename*=UTF-8''filehub.zip",
+            format!(
+                "attachment; filename*=UTF-8''{}",
+                percent_encoding::utf8_percent_encode(filename, percent_encoding::NON_ALPHANUMERIC)
+            ),
         )
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from_stream(ReaderStream::with_capacity(

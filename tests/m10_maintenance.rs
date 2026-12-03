@@ -294,7 +294,7 @@ async fn switching_dir_size_mode_clears_cached_sizes() {
     let app = setup_app().await;
     app.state
         .db
-        .set_directory_size("/tmp/filehub-size-fixture", "ready", 512, 1, None)
+        .set_directory_size("/tmp/filehub-size-fixture", "ready", 512, 512, 0, 1, None)
         .await
         .unwrap();
     assert!(

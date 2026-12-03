@@ -35,12 +35,339 @@ const UPLOAD_CONCURRENCY: usize = 3;
 const CHAINED_UPLOAD_CONCURRENCY: usize = 6;
 const COPY_BUFFER: usize = 256 * 1024;
 
+/// Below this job size a WebRTC handshake costs more than it can save.
+const MIN_RTC_JOB_BYTES: u64 = 1024 * 1024;
+/// Probe only when the job is large enough to amortize the sample.
+const PROBE_MIN_JOB_BYTES: u64 = 8 * 1024 * 1024;
+const PROBE_MIN_BYTES: u64 = 512 * 1024;
+const PROBE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn data_ws_enabled(state: &Arc<AppState>, mount: &crate::federation::db::FederationMount) -> bool {
+    if !state.settings().settings.federation.data_ws {
+        return false;
+    }
+    serde_json::from_str::<Vec<String>>(&mount.capabilities)
+        .unwrap_or_default()
+        .iter()
+        .any(|capability| capability == crate::federation::data::CAPABILITY)
+}
+
+fn has_capability(mount: &crate::federation::db::FederationMount, capability: &str) -> bool {
+    serde_json::from_str::<Vec<String>>(&mount.capabilities)
+        .unwrap_or_default()
+        .iter()
+        .any(|item| item == capability)
+}
+
+/// Lazily-opened data connections for one transfer job. Reusing the session
+/// avoids a new ICE/WebSocket handshake for every file.
+struct DataSessions {
+    state: Arc<AppState>,
+    user_id: i64,
+    instance_id: String,
+    job_bytes: u64,
+    cache: std::collections::HashMap<i64, Option<crate::federation::data::DataSession>>,
+    force_ws: std::collections::HashSet<i64>,
+}
+
+impl DataSessions {
+    fn new(state: Arc<AppState>, user_id: i64, instance_id: String, job_bytes: u64) -> Self {
+        Self {
+            state,
+            user_id,
+            instance_id,
+            job_bytes,
+            cache: std::collections::HashMap::new(),
+            force_ws: std::collections::HashSet::new(),
+        }
+    }
+
+    async fn ensure(&mut self, root: &Root, for_write: bool) -> bool {
+        if !root.is_remote() {
+            return false;
+        }
+        if let Some(value) = self.cache.get(&root.id) {
+            return value.is_some();
+        }
+        let settings = self.state.settings();
+        if !settings.settings.federation.data_ws && !settings.settings.federation.webrtc {
+            self.cache.insert(root.id, None);
+            return false;
+        }
+        let Ok((client, mount)) =
+            crate::federation::mounts::client_for_root(&self.state, self.user_id, root.id).await
+        else {
+            self.cache.insert(root.id, None);
+            return false;
+        };
+        let Some(mut token) = client.token().map(str::to_owned) else {
+            self.cache.insert(root.id, None);
+            return false;
+        };
+        let mut base = client.base_url().to_owned();
+        let mut grant = mount.grant_id;
+        let mut direct = false;
+        if mount.chain_depth > 0 && has_capability(&mount, "direct-session") {
+            match client
+                .direct_session(mount.grant_id, &self.instance_id)
+                .await
+            {
+                Ok(value) => {
+                    if let (Some(url), Some(direct_token), Some(direct_grant)) = (
+                        value.get("url").and_then(Value::as_str),
+                        value.get("token").and_then(Value::as_str),
+                        value.get("grant").and_then(Value::as_i64),
+                    ) && !url.is_empty()
+                        && !direct_token.is_empty()
+                    {
+                        base = url.to_owned();
+                        token = direct_token.to_owned();
+                        grant = direct_grant;
+                        direct = true;
+                        tracing::info!(
+                            mount = mount.id,
+                            peer = %base,
+                            "using delegated direct session"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(mount = mount.id, code = %error.code, message = %error.message, "direct session unavailable");
+                }
+            }
+        }
+        if for_write && (mount.mode != "rw" || root.read_only) {
+            self.cache.insert(root.id, None);
+            return false;
+        }
+        if for_write && mount.chain_depth > 0 && !direct {
+            // A chained write without a delegated direct token still needs the
+            // proven HTTP path.
+            self.cache.insert(root.id, None);
+            return false;
+        }
+        if let Some(entry) = self.state.data_pool.lock().remove(&(self.user_id, root.id))
+            && entry.idle_since.elapsed() <= crate::federation::data::POOL_IDLE
+        {
+            let mut session = entry.session;
+            session.set_limits(
+                settings.settings.federation.transfer_stall_seconds,
+                settings.settings.federation.transfer_min_kbps,
+            );
+            self.cache.insert(root.id, Some(session));
+            self.stat(|stats| stats.reused_sessions += 1);
+            tracing::debug!(mount = mount.id, "reusing pooled data session");
+            return true;
+        }
+
+        let direct_blocked = settings.settings.federation.direct_failure_seconds > 0
+            && self
+                .state
+                .data_direct_failures
+                .lock()
+                .get(&root.id)
+                .is_some_and(|at| {
+                    at.elapsed()
+                        < std::time::Duration::from_secs(
+                            settings.settings.federation.direct_failure_seconds,
+                        )
+                });
+        let mut session = None;
+        // A single small file does not justify an ICE/DTLS handshake; use the
+        // WebSocket tunnel and keep WebRTC for jobs where it can amortize.
+        let mut rtc_attempted = false;
+        if settings.settings.federation.webrtc
+            && self.job_bytes >= MIN_RTC_JOB_BYTES
+            && !self.force_ws.contains(&root.id)
+            && !direct_blocked
+            && has_capability(&mount, crate::federation::webrtc::CAPABILITY)
+        {
+            rtc_attempted = true;
+            self.stat(|stats| stats.rtc_attempts += 1);
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                crate::federation::webrtc::connect(
+                    &base,
+                    &token,
+                    grant,
+                    &settings.settings.federation.stun_servers,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(Some(link))) => {
+                    tracing::info!(mount = mount.id, "using webrtc data channel");
+                    self.stat(|stats| stats.rtc_connected += 1);
+                    session = Some(crate::federation::data::DataSession::from_link(link, grant));
+                }
+                Ok(Ok(None)) => {
+                    tracing::debug!(mount = mount.id, "webrtc negotiation unavailable");
+                    self.note_direct_failure(root.id);
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(mount = mount.id, %error, "webrtc negotiation failed");
+                    self.note_direct_failure(root.id);
+                }
+                Err(_) => {
+                    tracing::warn!(mount = mount.id, "webrtc negotiation timed out");
+                    self.note_direct_failure(root.id);
+                }
+            }
+        }
+        if let Some(rtc) = session.as_mut() {
+            rtc.set_limits(
+                settings.settings.federation.transfer_stall_seconds,
+                settings.settings.federation.transfer_min_kbps,
+            );
+        }
+        let mut keep_rtc = true;
+        if settings.settings.federation.webrtc_probe
+            && self.job_bytes >= PROBE_MIN_JOB_BYTES
+            && let Some(rtc) = session.as_mut()
+        {
+            let probe_bytes = (self.job_bytes / 16)
+                .clamp(PROBE_MIN_BYTES, PROBE_MAX_BYTES)
+                .min(self.job_bytes);
+            let kind = rtc.kind().as_str();
+            let started = Instant::now();
+            let measured = if for_write {
+                rtc.probe_upload(probe_bytes).await
+            } else {
+                rtc.probe_download(probe_bytes).await
+            };
+            match measured {
+                Ok(mbps) => {
+                    self.stat(|stats| stats.probe_passed += 1);
+                    self.note_direct_success(root.id);
+                    tracing::info!(
+                        mount = mount.id,
+                        kind,
+                        probe_bytes,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        mbps = format!("{mbps:.2}"),
+                        "webrtc path probe"
+                    );
+                    if mbps < settings.settings.federation.webrtc_min_mbps {
+                        tracing::warn!(
+                            mount = mount.id,
+                            mbps = format!("{mbps:.2}"),
+                            min = settings.settings.federation.webrtc_min_mbps,
+                            "webrtc path is slower than the threshold; falling back"
+                        );
+                        self.stat(|stats| stats.probe_slow += 1);
+                        self.note_direct_failure(root.id);
+                        keep_rtc = false;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(mount = mount.id, %error, "webrtc path probe failed; falling back");
+                    self.stat(|stats| stats.probe_failed += 1);
+                    self.note_direct_failure(root.id);
+                    keep_rtc = false;
+                }
+            }
+        }
+        if !keep_rtc {
+            session = None;
+        }
+        if session.is_none()
+            && settings.settings.federation.data_ws
+            && has_capability(&mount, crate::federation::data::CAPABILITY)
+        {
+            match crate::federation::data::DataSession::connect_ws(&base, &token, grant).await {
+                Ok(mut value) => {
+                    value.set_limits(
+                        settings.settings.federation.transfer_stall_seconds,
+                        settings.settings.federation.transfer_min_kbps,
+                    );
+                    session = Some(value);
+                    if rtc_attempted {
+                        self.stat(|stats| stats.ws_fallbacks += 1);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(mount = mount.id, %error, "data websocket connect failed");
+                }
+            }
+        }
+        self.cache.insert(root.id, session);
+        self.cache.get(&root.id).is_some_and(Option::is_some)
+    }
+
+    fn take(&mut self, root_id: i64) -> Option<crate::federation::data::DataSession> {
+        self.cache.get_mut(&root_id).and_then(Option::take)
+    }
+
+    fn restore(&mut self, root_id: i64, session: crate::federation::data::DataSession) {
+        self.cache.insert(root_id, Some(session));
+    }
+
+    fn stat(&self, update: impl FnOnce(&mut crate::state::TransportStats)) {
+        update(&mut self.state.transport_stats.lock());
+    }
+
+    fn note_direct_failure(&self, root_id: i64) {
+        self.state
+            .data_direct_failures
+            .lock()
+            .insert(root_id, Instant::now());
+    }
+
+    fn note_direct_success(&self, root_id: i64) {
+        self.state.data_direct_failures.lock().remove(&root_id);
+    }
+
+    /// Drop the RTC path for this root and reconnect over the WebSocket
+    /// tunnel. Returns false when the peer has no usable WS transport.
+    fn disable_rtc(&mut self, root_id: i64) {
+        self.cache.remove(&root_id);
+        self.force_ws.insert(root_id);
+    }
+
+    async fn fallback_ws(&mut self, root: &Root, for_write: bool) -> bool {
+        self.disable_rtc(root.id);
+        self.ensure(root, for_write).await
+    }
+
+    fn note_stall(&self, root_id: i64) {
+        self.stat(|stats| stats.midstream_stalls += 1);
+        self.note_direct_failure(root_id);
+    }
+
+    fn note_http_fallback(&self) {
+        self.stat(|stats| stats.http_fallbacks += 1);
+    }
+}
+
+impl Drop for DataSessions {
+    fn drop(&mut self) {
+        let mut pool = self.state.data_pool.lock();
+        for (root_id, slot) in self.cache.drain() {
+            let Some(session) = slot else {
+                continue;
+            };
+            let key = (self.user_id, root_id);
+            if pool.len() >= 16 || pool.contains_key(&key) {
+                continue;
+            }
+            pool.insert(
+                key,
+                crate::state::PooledDataSession {
+                    session,
+                    idle_since: Instant::now(),
+                },
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     relative: String,
     source: String,
     is_dir: bool,
     size: u64,
+    modified: i64,
 }
 
 fn join(base: &str, name: &str) -> String {
@@ -74,12 +401,19 @@ fn collect_local(
         return Err(AppError::too_large("transfer contains too many entries"));
     }
     let metadata = std::fs::symlink_metadata(absolute).map_err(crate::fsops::io_error)?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default();
     if metadata.is_dir() {
         entries.push(Entry {
             relative: relative.to_owned(),
             source: source.to_owned(),
             is_dir: true,
             size: 0,
+            modified,
         });
         let mut children = std::fs::read_dir(absolute)
             .map_err(crate::fsops::io_error)?
@@ -107,6 +441,7 @@ fn collect_local(
             source: source.to_owned(),
             is_dir: false,
             size: metadata.len(),
+            modified,
         });
     }
     Ok(())
@@ -131,12 +466,17 @@ async fn collect_remote(
         .await
         .map_err(|error| error.into_app())?;
     let is_dir = stat.get("is_dir").and_then(Value::as_bool) == Some(true);
+    let modified = stat
+        .get("modified")
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
     if !is_dir {
         entries.push(Entry {
             relative: relative.to_owned(),
             source: path.to_owned(),
             is_dir: false,
             size: stat.get("size").and_then(Value::as_u64).unwrap_or(0),
+            modified,
         });
         return Ok(());
     }
@@ -145,6 +485,7 @@ async fn collect_remote(
         source: path.to_owned(),
         is_dir: true,
         size: 0,
+        modified,
     });
     let mut cursor: Option<String> = None;
     loop {
@@ -180,6 +521,10 @@ async fn collect_remote(
                     source: child_path,
                     is_dir: false,
                     size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
+                    modified: item
+                        .get("modified")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -306,6 +651,31 @@ struct LocalWriter {
     temp: PathBuf,
     target: PathBuf,
     written: u64,
+    modified: Option<i64>,
+}
+
+impl tokio::io::AsyncWrite for LocalWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.file), context, data)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.file), context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.file), context)
+    }
 }
 
 impl LocalWriter {
@@ -322,6 +692,12 @@ impl LocalWriter {
         let written = self.written;
         self.file.sync_all().await.map_err(crate::fsops::io_error)?;
         drop(self.file);
+        if let Some(modified) = self.modified
+            && let Some(modified) = std::time::UNIX_EPOCH
+                .checked_add(std::time::Duration::from_secs(modified.max(0) as u64))
+        {
+            crate::fsops::set_mtime(&self.temp, modified)?;
+        }
         let _ = tokio::fs::remove_file(&self.target).await;
         tokio::fs::rename(&self.temp, &self.target)
             .await
@@ -399,6 +775,32 @@ async fn open_stream_source(
 ) -> Result<Box<dyn AsyncRead + Unpin + Send>, AppError> {
     if source_root.is_remote() {
         let (client, mount) = client_for_root(state, user_id, source_root.id).await?;
+        if data_ws_enabled(state, &mount)
+            && let Some(token) = client.token()
+        {
+            match crate::federation::data::download(
+                client.base_url(),
+                token,
+                mount.grant_id,
+                source_relative,
+                offset,
+            )
+            .await
+            {
+                Ok((_size, reader)) => {
+                    tracing::info!(mount = mount.id, path = %source_relative, "using data websocket for download");
+                    return Ok(reader);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        mount = mount.id,
+                        path = %source_relative,
+                        %error,
+                        "data websocket download failed; falling back to http"
+                    );
+                }
+            }
+        }
         let mut headers = HeaderMap::new();
         if offset > 0 {
             headers.insert(
@@ -455,6 +857,8 @@ async fn stream_upload(
     source_relative: &str,
     dest_relative: &str,
     size: u64,
+    modified: i64,
+    preserve_mtime: bool,
     base: u64,
     total_bytes: u64,
     done: usize,
@@ -465,6 +869,57 @@ async fn stream_upload(
     let (parent, filename) = dest_relative
         .rsplit_once('/')
         .unwrap_or(("", dest_relative));
+    if mount.chain_depth == 0
+        && data_ws_enabled(state, &mount)
+        && let Some(token) = client.token()
+    {
+        match open_stream_source(state, user_id, source_root, source_relative, 0).await {
+            Ok(reader) => {
+                let mut last_report = Instant::now();
+                let mut report = |sent: u64| {
+                    if sent == size
+                        || last_report.elapsed() >= std::time::Duration::from_millis(250)
+                    {
+                        ctx.report(done, total, base.saturating_add(sent), total_bytes);
+                        last_report = Instant::now();
+                    }
+                };
+                match crate::federation::data::upload(
+                    client.base_url(),
+                    token,
+                    mount.grant_id,
+                    parent,
+                    filename,
+                    size,
+                    preserve_mtime.then_some(modified),
+                    reader,
+                    &mut report,
+                )
+                .await
+                {
+                    Ok(stored) => {
+                        tracing::info!(
+                            mount = mount.id,
+                            path = %dest_relative,
+                            "using data websocket for upload"
+                        );
+                        return Ok(stored);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            mount = mount.id,
+                            path = %dest_relative,
+                            %error,
+                            "data websocket upload failed; falling back to http"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not reopen source for data websocket upload");
+            }
+        }
+    }
     let created = client
         .create_stream_upload(
             mount.grant_id,
@@ -473,7 +928,7 @@ async fn stream_upload(
             size as i64,
             None,
             None,
-            None,
+            preserve_mtime.then_some(modified),
         )
         .await
         .map_err(|error| error.into_app())?;
@@ -539,6 +994,281 @@ async fn stream_upload(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn copy_one_data(
+    state: &Arc<AppState>,
+    user_id: i64,
+    source_root: &Root,
+    dest_root: &Root,
+    source_relative: &str,
+    dest_relative: &str,
+    size: u64,
+    modified: i64,
+    preserve_mtime: bool,
+    copied: &mut u64,
+    total_bytes: u64,
+    done: usize,
+    total: usize,
+    ctx: &JobContext,
+    sessions: &mut DataSessions,
+) -> Result<Option<()>, AppError> {
+    if dest_root.is_remote() {
+        if !sessions.ensure(dest_root, true).await {
+            return Ok(None);
+        }
+        let (parent, filename) = dest_relative
+            .rsplit_once('/')
+            .unwrap_or(("", dest_relative));
+        let mtime = preserve_mtime.then_some(modified);
+        let base = *copied;
+        let cancel = ctx.token();
+        if source_root.is_remote() {
+            if !sessions.ensure(source_root, false).await {
+                return Ok(None);
+            }
+            let Some(mut source_session) = sessions.take(source_root.id) else {
+                return Ok(None);
+            };
+            let Some(mut dest_session) = sessions.take(dest_root.id) else {
+                return Ok(None);
+            };
+            let (mut reader, mut writer) = tokio::io::duplex(512 * 1024);
+            let mut last = 0_u64;
+            let mut ignore = |_| {};
+            let download =
+                source_session.download_to(source_relative, 0, &mut writer, &cancel, &mut ignore);
+            let mut report = |sent: u64| {
+                if sent.saturating_sub(last) >= 4 * 1024 * 1024 || sent == size {
+                    last = sent;
+                    ctx.report(done, total, base.saturating_add(sent), total_bytes);
+                }
+            };
+            let upload = dest_session.upload_from(
+                parent,
+                filename,
+                size,
+                mtime,
+                None,
+                &mut reader,
+                &cancel,
+                &mut report,
+            );
+            let (down, up) = tokio::join!(download, upload);
+            match (down, up) {
+                (Ok(_), Ok(total)) => {
+                    if source_session.kind() == crate::federation::data::DataKind::WebRtc {
+                        sessions.note_direct_success(source_root.id);
+                    }
+                    if dest_session.kind() == crate::federation::data::DataKind::WebRtc {
+                        sessions.note_direct_success(dest_root.id);
+                    }
+                    sessions.restore(source_root.id, source_session);
+                    sessions.restore(dest_root.id, dest_session);
+                    *copied = base.saturating_add(total);
+                    return Ok(Some(()));
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    sessions.disable_rtc(source_root.id);
+                    sessions.disable_rtc(dest_root.id);
+                    if matches!(
+                        &error,
+                        crate::federation::data::SessionError::App(AppError::Cancelled)
+                    ) {
+                        return Err(AppError::Cancelled);
+                    }
+                    sessions.note_http_fallback();
+                    tracing::warn!(
+                        source = %source_relative,
+                        error = ?error,
+                        "remote-to-remote data session stopped; falling back to http"
+                    );
+                    return Ok(None);
+                }
+            }
+        } else {
+            let resolved =
+                crate::authz::resolve(state, user_id, source_root.id, source_relative, false)
+                    .await?;
+            let mut file = tokio::fs::File::open(&resolved.absolute)
+                .await
+                .map_err(crate::fsops::io_error)?;
+            let Some(mut session) = sessions.take(dest_root.id) else {
+                return Ok(None);
+            };
+            let mut offset = 0_u64;
+            let mut resume: Option<String> = None;
+            let mut last = 0_u64;
+            loop {
+                let mut report = |sent: u64| {
+                    if sent.saturating_sub(last) >= 4 * 1024 * 1024 || sent == size {
+                        last = sent;
+                        ctx.report(done, total, base.saturating_add(sent), total_bytes);
+                    }
+                };
+                let result = session
+                    .upload_from_seekable(
+                        parent,
+                        filename,
+                        size,
+                        mtime,
+                        resume.as_deref().map(|id| (id, offset)),
+                        &mut file,
+                        &cancel,
+                        &mut report,
+                    )
+                    .await;
+                match result {
+                    Ok(total_written) => {
+                        if session.kind() == crate::federation::data::DataKind::WebRtc {
+                            sessions.note_direct_success(dest_root.id);
+                        }
+                        sessions.restore(dest_root.id, session);
+                        *copied = base.saturating_add(total_written);
+                        return Ok(Some(()));
+                    }
+                    Err(crate::federation::data::SessionError::Stalled {
+                        offset: at,
+                        upload_id: Some(upload_id),
+                    }) if session.kind() == crate::federation::data::DataKind::WebRtc => {
+                        sessions.note_stall(dest_root.id);
+                        tracing::warn!(
+                            path = %dest_relative,
+                            offset = at,
+                            "webrtc upload stalled; resuming over websocket"
+                        );
+                        if !sessions.fallback_ws(dest_root, true).await {
+                            sessions.note_http_fallback();
+                            return Ok(None);
+                        }
+                        let Some(ws) = sessions.take(dest_root.id) else {
+                            return Ok(None);
+                        };
+                        session = ws;
+                        offset = at;
+                        resume = Some(upload_id);
+                    }
+                    Err(error) => {
+                        sessions.disable_rtc(dest_root.id);
+                        sessions.note_http_fallback();
+                        if matches!(
+                            &error,
+                            crate::federation::data::SessionError::App(AppError::Cancelled)
+                        ) {
+                            return Err(AppError::Cancelled);
+                        }
+                        tracing::warn!(path = %dest_relative, ?error, "data upload stopped; falling back to http");
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    if source_root.is_remote() {
+        if !sessions.ensure(source_root, false).await {
+            return Ok(None);
+        }
+        let Some(mut session) = sessions.take(source_root.id) else {
+            return Ok(None);
+        };
+        let resolved =
+            crate::authz::resolve(state, user_id, dest_root.id, dest_relative, true).await?;
+        if let Some(parent) = resolved.absolute.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(crate::fsops::io_error)?;
+        }
+        let temp = resolved.absolute.with_extension("filehub-part");
+        let mut writer = LocalWriter {
+            file: tokio::fs::File::create(&temp)
+                .await
+                .map_err(crate::fsops::io_error)?,
+            temp,
+            target: resolved.absolute,
+            written: 0,
+            modified: preserve_mtime.then_some(modified),
+        };
+        let base = *copied;
+        let cancel = ctx.token();
+        let mut offset = 0_u64;
+        let mut last = 0_u64;
+        loop {
+            let download = session
+                .download_to(
+                    source_relative,
+                    offset,
+                    &mut writer,
+                    &cancel,
+                    &mut |bytes| {
+                        if bytes.saturating_sub(last) >= 4 * 1024 * 1024 || bytes == size {
+                            last = bytes;
+                            ctx.report(done, total, base.saturating_add(bytes), total_bytes);
+                        }
+                    },
+                )
+                .await;
+            match download {
+                Ok(written) => {
+                    if written != size {
+                        writer.abort().await;
+                        sessions.disable_rtc(source_root.id);
+                        sessions.note_http_fallback();
+                        tracing::warn!(
+                            path = %source_relative,
+                            expected = size,
+                            got = written,
+                            "data download ended early; falling back to http"
+                        );
+                        return Ok(None);
+                    }
+                    if session.kind() == crate::federation::data::DataKind::WebRtc {
+                        sessions.note_direct_success(source_root.id);
+                    }
+                    sessions.restore(source_root.id, session);
+                    writer.written = written;
+                    writer.finish().await?;
+                    *copied = base.saturating_add(written);
+                    return Ok(Some(()));
+                }
+                Err(crate::federation::data::SessionError::Stalled { offset: at, .. })
+                    if session.kind() == crate::federation::data::DataKind::WebRtc =>
+                {
+                    tracing::warn!(
+                        path = %source_relative,
+                        offset = at,
+                        "webrtc download stalled; resuming over websocket"
+                    );
+                    if !sessions.fallback_ws(source_root, false).await {
+                        writer.abort().await;
+                        return Ok(None);
+                    }
+                    let Some(ws) = sessions.take(source_root.id) else {
+                        writer.abort().await;
+                        return Ok(None);
+                    };
+                    session = ws;
+                    offset = at;
+                }
+                Err(error) => {
+                    writer.abort().await;
+                    sessions.disable_rtc(source_root.id);
+                    sessions.note_http_fallback();
+                    if matches!(
+                        &error,
+                        crate::federation::data::SessionError::App(AppError::Cancelled)
+                    ) {
+                        return Err(AppError::Cancelled);
+                    }
+                    tracing::warn!(path = %source_relative, ?error, "data download stopped; falling back to http");
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn copy_one(
     state: &Arc<AppState>,
     user_id: i64,
@@ -547,13 +1277,38 @@ async fn copy_one(
     source_relative: &str,
     dest_relative: &str,
     size: u64,
+    modified: i64,
+    preserve_mtime: bool,
     copied: &mut u64,
     total_bytes: u64,
     done: usize,
     total: usize,
     ctx: &JobContext,
+    sessions: &mut DataSessions,
 ) -> Result<(), AppError> {
     ctx.check_cancelled()?;
+    if copy_one_data(
+        state,
+        user_id,
+        source_root,
+        dest_root,
+        source_relative,
+        dest_relative,
+        size,
+        modified,
+        preserve_mtime,
+        copied,
+        total_bytes,
+        done,
+        total,
+        ctx,
+        sessions,
+    )
+    .await?
+    .is_some()
+    {
+        return Ok(());
+    }
     let base = *copied;
     if dest_root.is_remote() {
         let (_, mount) = client_for_write(state, user_id, dest_root.id).await?;
@@ -568,6 +1323,8 @@ async fn copy_one(
                 source_relative,
                 dest_relative,
                 size,
+                modified,
+                preserve_mtime,
                 base,
                 total_bytes,
                 done,
@@ -580,27 +1337,7 @@ async fn copy_one(
         }
     }
 
-    let mut reader: Box<dyn AsyncRead + Unpin + Send> = if source_root.is_remote() {
-        let (client, mount) = client_for_root(state, user_id, source_root.id).await?;
-        let response = client
-            .download(
-                mount.grant_id,
-                source_relative,
-                false,
-                &axum::http::HeaderMap::new(),
-            )
-            .await
-            .map_err(|error| error.into_app())?;
-        remote_reader(response)
-    } else {
-        let resolved =
-            crate::authz::resolve(state, user_id, source_root.id, source_relative, false).await?;
-        Box::new(
-            tokio::fs::File::open(&resolved.absolute)
-                .await
-                .map_err(crate::fsops::io_error)?,
-        )
-    };
+    let mut reader = open_stream_source(state, user_id, source_root, source_relative, 0).await?;
 
     let mut writer = if dest_root.is_remote() {
         let (client, mount) = client_for_write(state, user_id, dest_root.id).await?;
@@ -616,7 +1353,7 @@ async fn copy_one(
                 UPLOAD_CHUNK_SIZE as i64,
                 None,
                 None,
-                None,
+                preserve_mtime.then_some(modified),
             )
             .await
             .map_err(|error| error.into_app())?;
@@ -662,6 +1399,7 @@ async fn copy_one(
             temp,
             target: resolved.absolute,
             written: 0,
+            modified: preserve_mtime.then_some(modified),
         })
     };
 
@@ -763,6 +1501,31 @@ async fn delete_sources(
     Ok(())
 }
 
+async fn set_destination_mtime(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root: &Root,
+    relative: &str,
+    modified: i64,
+) -> Result<(), AppError> {
+    if root.is_remote() {
+        let (client, mount) = client_for_write(state, user_id, root.id).await?;
+        client
+            .set_mtime(mount.grant_id, relative, modified)
+            .await
+            .map_err(|error| error.into_app())?;
+        return Ok(());
+    }
+    let resolved = crate::authz::resolve(state, user_id, root.id, relative, true).await?;
+    let path = resolved.absolute;
+    let modified = std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(modified as u64))
+        .ok_or_else(|| AppError::bad_request("mtime is out of range"))?;
+    tokio::task::spawn_blocking(move || crate::fsops::set_mtime(&path, modified))
+        .await
+        .map_err(|error| AppError::internal(anyhow::Error::from(error)))?
+}
+
 pub(crate) async fn run(
     state: Arc<AppState>,
     user_id: i64,
@@ -777,7 +1540,6 @@ pub(crate) async fn run(
         .unwrap_or_default()
         .trim_matches('/')
         .to_owned();
-
     let mut entries = Vec::new();
     for path in &payload.paths {
         if path.is_empty() {
@@ -818,6 +1580,8 @@ pub(crate) async fn run(
     }
 
     let total_bytes: u64 = entries.iter().map(|entry| entry.size).sum();
+    let instance_id = state.db.federation_instance_id().await.unwrap_or_default();
+    let mut sessions = DataSessions::new(Arc::clone(&state), user_id, instance_id, total_bytes);
     let total = entries.len();
     let mut copied = 0_u64;
     let mut done = 0_usize;
@@ -869,11 +1633,14 @@ pub(crate) async fn run(
             &entry.source,
             &relative,
             entry.size,
+            entry.modified,
+            payload.preserve_mtime,
             &mut copied,
             total_bytes,
             done,
             total,
             &ctx,
+            &mut sessions,
         )
         .await
         {
@@ -887,6 +1654,28 @@ pub(crate) async fn run(
                     "error": error.to_string(),
                     "code": error.code(),
                 }));
+            }
+        }
+    }
+
+    if payload.preserve_mtime {
+        for entry in entries.iter().filter(|entry| entry.is_dir).rev() {
+            if entry.modified <= 0 {
+                continue;
+            }
+            let relative = if dest_base.is_empty() {
+                entry.relative.clone()
+            } else {
+                join(&dest_base, &entry.relative)
+            };
+            if let Err(error) =
+                set_destination_mtime(&state, user_id, &dest_root, &relative, entry.modified).await
+            {
+                tracing::warn!(
+                    path = %relative,
+                    %error,
+                    "could not preserve directory modified time"
+                );
             }
         }
     }

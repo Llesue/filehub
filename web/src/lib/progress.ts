@@ -103,3 +103,7 @@ export function failProgress(detail: string): void {
   progress.update((value) => ({ ...value, detail, status: 'error' }));
   setTimeout(() => progress.set(initial), 4000);
 }
+
+export function hideProgress(): void {
+  progress.set(initial);
+}

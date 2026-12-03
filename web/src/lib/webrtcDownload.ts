@@ -1,0 +1,471 @@
+import { finishProgress, hideProgress, startProgress, updateProgress } from './progress';
+
+interface SaveFilePickerOptions {
+  suggestedName?: string;
+}
+
+interface WritableFileStream {
+  write(data: BufferSource): Promise<void>;
+  close(): Promise<void>;
+  abort(reason?: string): Promise<void>;
+}
+
+interface FileHandle {
+  createWritable(): Promise<WritableFileStream>;
+}
+
+type ShowSaveFilePicker = (options?: SaveFilePickerOptions) => Promise<FileHandle>;
+
+interface JsonObject {
+  [key: string]: unknown;
+}
+
+function isObject(value: unknown): value is JsonObject {
+  return typeof value === 'object' && value !== null;
+}
+
+function toJson(value: unknown): JsonObject {
+  if (!isObject(value)) throw new Error('invalid JSON frame');
+  return value;
+}
+
+function waitSocketOpen(socket: WebSocket, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (socket.readyState === WebSocket.OPEN) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('websocket timeout'));
+    }, timeoutMs);
+    function cleanup(): void {
+      clearTimeout(timer);
+      socket.removeEventListener('open', onOpen);
+      socket.removeEventListener('error', onError);
+      socket.removeEventListener('close', onClose);
+    }
+    function onOpen(): void {
+      cleanup();
+      resolve();
+    }
+    function onError(): void {
+      cleanup();
+      reject(new Error('websocket failed'));
+    }
+    function onClose(): void {
+      cleanup();
+      reject(new Error('websocket closed'));
+    }
+    socket.addEventListener('open', onOpen);
+    socket.addEventListener('error', onError);
+    socket.addEventListener('close', onClose);
+  });
+}
+
+function nextSocketJson(socket: WebSocket, timeoutMs: number): Promise<JsonObject> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('signaling timeout'));
+    }, timeoutMs);
+    function cleanup(): void {
+      clearTimeout(timer);
+      socket.removeEventListener('message', onMessage);
+      socket.removeEventListener('error', onError);
+      socket.removeEventListener('close', onClose);
+    }
+    function onMessage(event: MessageEvent<string>): void {
+      cleanup();
+      try {
+        resolve(toJson(JSON.parse(event.data)));
+      } catch (error) {
+        reject(error);
+      }
+    }
+    function onError(): void {
+      cleanup();
+      reject(new Error('signaling failed'));
+    }
+    function onClose(): void {
+      cleanup();
+      reject(new Error('signaling closed'));
+    }
+    socket.addEventListener('message', onMessage);
+    socket.addEventListener('error', onError);
+    socket.addEventListener('close', onClose);
+  });
+}
+
+class ChannelQueue {
+  private items: Array<string | ArrayBuffer> = [];
+  private waiters: Array<(value: string | ArrayBuffer) => void> = [];
+  private closed = false;
+
+  push(value: string | ArrayBuffer): void {
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      waiter(value);
+    } else {
+      this.items.push(value);
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const waiter of this.waiters.splice(0)) {
+      waiter('');
+    }
+  }
+
+  async next(timeoutMs: number): Promise<string | ArrayBuffer> {
+    if (this.items.length > 0) return this.items.shift()!;
+    if (this.closed) throw new Error('data channel closed');
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const index = this.waiters.indexOf(onValue);
+        if (index >= 0) this.waiters.splice(index, 1);
+        reject(new Error('data channel timeout'));
+      }, timeoutMs);
+      const onValue = (value: string | ArrayBuffer): void => {
+        clearTimeout(timer);
+        if (value === '') reject(new Error('data channel closed'));
+        else resolve(value);
+      };
+      this.waiters.push(onValue);
+    });
+  }
+}
+
+function waitIceGathering(peer: RTCPeerConnection, timeoutMs: number): Promise<void> {
+  if (peer.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, timeoutMs);
+    function done(): void {
+      clearTimeout(timer);
+      peer.removeEventListener('icegatheringstatechange', check);
+      resolve();
+    }
+    function check(): void {
+      if (peer.iceGatheringState === 'complete') done();
+    }
+    peer.addEventListener('icegatheringstatechange', check);
+  });
+}
+
+function waitChannelOpen(channel: RTCDataChannel, timeoutMs: number): Promise<void> {
+  if (channel.readyState === 'open') return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('data channel timeout'));
+    }, timeoutMs);
+    function cleanup(): void {
+      clearTimeout(timer);
+      channel.removeEventListener('open', onOpen);
+      channel.removeEventListener('close', onClose);
+      channel.removeEventListener('error', onError);
+    }
+    function onOpen(): void {
+      cleanup();
+      resolve();
+    }
+    function onClose(): void {
+      cleanup();
+      reject(new Error('data channel closed'));
+    }
+    function onError(): void {
+      cleanup();
+      reject(new Error('data channel failed'));
+    }
+    channel.addEventListener('open', onOpen);
+    channel.addEventListener('close', onClose);
+    channel.addEventListener('error', onError);
+  });
+}
+
+function iceServers(stun: string[]): RTCIceServer[] {
+  return stun.filter(Boolean).map((url) => ({ urls: url }));
+}
+
+async function writeFallback(
+  url: string,
+  writable: WritableFileStream,
+  size: number,
+  detail: string,
+): Promise<void> {
+  const response = await fetch(url);
+  if (!response.ok || !response.body) throw new Error('download failed');
+  const reader = response.body.getReader();
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    await writable.write(value);
+    received += value.byteLength;
+    updateProgress(0, detail, 1, received, size);
+  }
+  await writable.close();
+  finishProgress();
+}
+
+export interface WebRtcDownloadOptions {
+  rootId: number;
+  path: string;
+  name: string;
+  size: number;
+  csrf: string;
+  fallbackUrl: string;
+  title: string;
+  onFallback?: () => void;
+}
+
+/**
+ * Try a direct browser-to-instance data channel. The save picker is opened
+ * synchronously so the call keeps the click's user activation. Returns false
+ * only when the browser cannot handle the flow and the caller should use the
+ * normal HTTP download.
+ */
+export async function downloadViaWebRtc(options: WebRtcDownloadOptions): Promise<boolean> {
+  const picker = (window as unknown as { showSaveFilePicker?: ShowSaveFilePicker })
+    .showSaveFilePicker;
+  if (!picker || typeof RTCPeerConnection !== 'function') return false;
+
+  let handle: FileHandle;
+  let writable: WritableFileStream;
+  try {
+    handle = await picker.call(window, { suggestedName: options.name });
+    writable = await handle.createWritable();
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return true;
+    return false;
+  }
+
+  startProgress(options.title, 1, options.name);
+  updateProgress(0, options.name, 1, 0, options.size);
+
+  let socket: WebSocket | null = null;
+  let peer: RTCPeerConnection | null = null;
+  try {
+    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    socket = new WebSocket(`${scheme}//${location.host}/api/v1/rtc`);
+    socket.binaryType = 'arraybuffer';
+    await waitSocketOpen(socket, 8000);
+    socket.send(
+      JSON.stringify({
+        type: 'init',
+        csrf: options.csrf,
+        root: options.rootId,
+        path: options.path,
+      }),
+    );
+    const ready = await nextSocketJson(socket, 8000);
+    if (ready.type !== 'ready') throw new Error('rtc init rejected');
+    const stun = Array.isArray(ready.stun)
+      ? ready.stun.filter((value): value is string => typeof value === 'string')
+      : [];
+
+    peer = new RTCPeerConnection({ iceServers: iceServers(stun) });
+    const channel = peer.createDataChannel('filehub-browser', { ordered: true });
+    channel.binaryType = 'arraybuffer';
+    const queue = new ChannelQueue();
+    channel.addEventListener('message', (event: MessageEvent<string | ArrayBuffer>) => {
+      queue.push(event.data);
+    });
+    channel.addEventListener('close', () => queue.close());
+    channel.addEventListener('error', () => queue.close());
+
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+    await waitIceGathering(peer, 4000);
+    if (!peer.localDescription) throw new Error('no local description');
+    socket.send(JSON.stringify({ type: 'offer', sdp: peer.localDescription }));
+    const answer = await nextSocketJson(socket, 10000);
+    if (answer.type !== 'answer' || !isObject(answer.sdp)) throw new Error('rtc rejected');
+    await peer.setRemoteDescription(answer.sdp as unknown as RTCSessionDescriptionInit);
+    await waitChannelOpen(channel, 10000);
+
+    channel.send(JSON.stringify({ type: 'read', offset: 0 }));
+    const open = await queue.next(15000);
+    if (typeof open !== 'string') throw new Error('invalid open frame');
+    const openValue = toJson(JSON.parse(open));
+    if (openValue.type === 'error') throw new Error('read rejected');
+    if (openValue.type !== 'open') throw new Error('invalid open frame');
+    const expected =
+      typeof openValue.size === 'number' ? openValue.size : options.size;
+
+    let received = 0;
+    for (;;) {
+      const message = await queue.next(60000);
+      if (typeof message === 'string') {
+        const value = toJson(JSON.parse(message));
+        if (value.type === 'end') break;
+        if (value.type === 'error') throw new Error('stream rejected');
+        continue;
+      }
+      const chunk = new Uint8Array(message);
+      await writable.write(chunk);
+      received += chunk.byteLength;
+      updateProgress(0, options.name, 1, received, expected);
+      if (expected > 0 && received >= expected) break;
+    }
+    if (expected > 0 && received !== expected) throw new Error('short stream');
+    await writable.close();
+    finishProgress();
+    return true;
+  } catch {
+    options.onFallback?.();
+    try {
+      // A failed WebRTC stream may have written a prefix into the file.
+      // Abort the old writable, then open a fresh one to truncate it before
+      // the HTTP retry.
+      await writable.abort().catch(() => undefined);
+      writable = await handle.createWritable();
+      await writeFallback(options.fallbackUrl, writable, options.size, options.name);
+      return true;
+    } catch {
+      hideProgress();
+      await writable.abort().catch(() => undefined);
+      return false;
+    }
+  } finally {
+    peer?.close();
+    socket?.close();
+  }
+}
+
+export interface WebRtcUploadOptions {
+  rootId: number;
+  path: string;
+  file: File;
+  csrf: string;
+  title: string;
+  onFallback?: () => void;
+}
+
+function waitForChannelBuffer(channel: RTCDataChannel): Promise<void> {
+  if (channel.bufferedAmount < 2 * 1024 * 1024) return Promise.resolve();
+  return new Promise((resolve) => {
+    channel.addEventListener('bufferedamountlow', () => resolve(), { once: true });
+  });
+}
+
+/**
+ * Upload a file over a browser-to-instance data channel. Returns false when
+ * WebRTC is unavailable or negotiation fails so the caller can enqueue the
+ * normal HTTP upload.
+ */
+function uploadResumeKey(options: WebRtcUploadOptions): string {
+  return [
+    'filehub.rtc-upload',
+    options.rootId,
+    options.path,
+    options.file.name,
+    options.file.size,
+    options.file.lastModified,
+  ].join(':');
+}
+
+export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boolean> {
+  if (typeof RTCPeerConnection !== 'function') return false;
+  const resumeKey = uploadResumeKey(options);
+  const previousUpload = localStorage.getItem(resumeKey);
+  startProgress(options.title, 1, options.file.name);
+  updateProgress(0, options.file.name, 1, 0, options.file.size);
+
+  let socket: WebSocket | null = null;
+  let peer: RTCPeerConnection | null = null;
+  let finished = false;
+  try {
+    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    socket = new WebSocket(`${scheme}//${location.host}/api/v1/rtc`);
+    socket.binaryType = 'arraybuffer';
+    await waitSocketOpen(socket, 8000);
+    socket.send(
+      JSON.stringify({
+        type: 'init',
+        mode: 'upload',
+        csrf: options.csrf,
+        root: options.rootId,
+        path: options.path,
+        filename: options.file.name,
+        size: options.file.size,
+        mtime: Math.floor(options.file.lastModified / 1000),
+        upload_id: previousUpload ?? undefined,
+      }),
+    );
+    const ready = await nextSocketJson(socket, 8000);
+    if (ready.type === 'error') {
+      if (previousUpload) localStorage.removeItem(resumeKey);
+      return false;
+    }
+    if (ready.type !== 'ready') throw new Error('rtc upload rejected');
+    const stun = Array.isArray(ready.stun)
+      ? ready.stun.filter((value): value is string => typeof value === 'string')
+      : [];
+
+    peer = new RTCPeerConnection({ iceServers: iceServers(stun) });
+    const channel = peer.createDataChannel('filehub-browser', { ordered: true });
+    channel.binaryType = 'arraybuffer';
+    channel.bufferedAmountLowThreshold = 512 * 1024;
+    const queue = new ChannelQueue();
+    channel.addEventListener('message', (event: MessageEvent<string | ArrayBuffer>) => {
+      queue.push(event.data);
+    });
+    channel.addEventListener('close', () => queue.close());
+    channel.addEventListener('error', () => queue.close());
+
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+    await waitIceGathering(peer, 4000);
+    if (!peer.localDescription) throw new Error('no local description');
+    socket.send(JSON.stringify({ type: 'offer', sdp: peer.localDescription }));
+    const answer = await nextSocketJson(socket, 10000);
+    if (answer.type !== 'answer' || !isObject(answer.sdp)) throw new Error('rtc rejected');
+    await peer.setRemoteDescription(answer.sdp as unknown as RTCSessionDescriptionInit);
+    await waitChannelOpen(channel, 10000);
+
+    const readyUpload = await queue.next(15000);
+    if (typeof readyUpload !== 'string') throw new Error('invalid upload ready');
+    const readyValue = toJson(JSON.parse(readyUpload));
+    if (readyValue.type !== 'ready_upload') throw new Error('upload not ready');
+    const uploadId =
+      typeof readyValue.upload_id === 'string' ? readyValue.upload_id : '';
+    if (uploadId) localStorage.setItem(resumeKey, uploadId);
+    let offset =
+      typeof readyValue.offset === 'number' && readyValue.offset >= 0
+        ? Math.min(readyValue.offset, options.file.size)
+        : 0;
+    updateProgress(0, options.file.name, 1, offset, options.file.size);
+
+    const chunk = 64 * 1024;
+    while (offset < options.file.size) {
+      const buffer = await options.file.slice(offset, offset + chunk).arrayBuffer();
+      await waitForChannelBuffer(channel);
+      channel.send(buffer);
+      offset = Math.min(options.file.size, offset + buffer.byteLength);
+      updateProgress(0, options.file.name, 1, offset, options.file.size);
+    }
+    channel.send(JSON.stringify({ type: 'end' }));
+
+    for (;;) {
+      const message = await queue.next(120000);
+      if (typeof message !== 'string') continue;
+      const value = toJson(JSON.parse(message));
+      if (value.type === 'complete') {
+        finished = true;
+        localStorage.removeItem(resumeKey);
+        finishProgress();
+        return true;
+      }
+      if (value.type === 'error') throw new Error('upload rejected');
+    }
+  } catch {
+    options.onFallback?.();
+    if (!finished) hideProgress();
+    return false;
+  } finally {
+    peer?.close();
+    socket?.close();
+  }
+}

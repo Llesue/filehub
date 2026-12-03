@@ -26,6 +26,7 @@ pub mod app;
 pub mod auth;
 pub mod authz;
 pub mod branding;
+pub mod browser_rtc;
 pub mod capabilities;
 pub mod cmdrunner;
 pub mod config;

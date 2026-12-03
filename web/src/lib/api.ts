@@ -337,6 +337,9 @@ export interface TransferJobResult {
 export interface DirSizeInfo {
   status: 'ready' | 'queued' | 'running' | 'error';
   size: number | null;
+  actual_size?: number | null;
+  hardlink_files?: number;
+  mode?: 'logical' | 'disk' | null;
   indexed: boolean;
   partial?: boolean;
   stale?: boolean;
@@ -1459,6 +1462,7 @@ export const api = {
     destRoot: number,
     destPath: string,
     csrf: string,
+    preserveMtime = true,
   ): Promise<{ items: Array<{ source: string; target: string }> }> {
     return request<{ items: Array<{ source: string; target: string }> }>(
       mode === 'copy' ? '/fs/copy' : '/fs/move',
@@ -1469,6 +1473,7 @@ export const api = {
           paths,
           dest_root: destRoot,
           dest_path: destPath,
+          preserve_mtime: preserveMtime,
         }),
       },
       csrf,
@@ -1482,6 +1487,7 @@ export const api = {
     destRoot: number,
     destPath: string,
     csrf: string,
+    preserveMtime = true,
   ): Promise<{ job_id: string; status: string }> {
     return request<{ job_id: string; status: string }>(
       '/fs/transfer-jobs',
@@ -1493,6 +1499,7 @@ export const api = {
           dest_root: destRoot,
           dest_path: destPath,
           move_items: mode === 'move',
+          preserve_mtime: preserveMtime,
         }),
       },
       csrf,

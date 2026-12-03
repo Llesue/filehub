@@ -122,7 +122,27 @@ pub type FederationCache = Mutex<HashMap<FederationCacheKey, (i64, serde_json::V
 pub struct RemoteDirSize {
     pub computed_at: i64,
     pub bytes: u64,
+    pub actual_bytes: u64,
+    pub hardlink_files: u64,
     pub truncated: bool,
+}
+
+pub struct PooledDataSession {
+    pub session: crate::federation::data::DataSession,
+    pub idle_since: Instant,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct TransportStats {
+    pub rtc_attempts: u64,
+    pub rtc_connected: u64,
+    pub probe_passed: u64,
+    pub probe_slow: u64,
+    pub probe_failed: u64,
+    pub midstream_stalls: u64,
+    pub ws_fallbacks: u64,
+    pub http_fallbacks: u64,
+    pub reused_sessions: u64,
 }
 
 pub struct AppState {
@@ -168,6 +188,13 @@ pub struct AppState {
     pub presence_tasks: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
     pub presence_unsupported: Mutex<std::collections::HashSet<i64>>,
     pub presence_peers: Mutex<HashMap<i64, crate::federation::presence::PresencePeer>>,
+    /// Idle data sessions keyed by (user_id, root_id). A session is exclusive
+    /// while checked out, so there is at most one pooled entry per root.
+    pub data_pool: Mutex<HashMap<(i64, i64), PooledDataSession>>,
+    /// Roots whose direct path recently failed or was too slow. Keyed by root
+    /// id, with the instant of the last failure.
+    pub data_direct_failures: Mutex<HashMap<i64, Instant>>,
+    pub transport_stats: Mutex<TransportStats>,
     /// Cached explicit index policies; invalidated on every policy mutation.
     pub policy_cache: Mutex<Option<Vec<crate::db::IndexPolicyRecord>>>,
     /// Cancelled once the process starts shutting down. Long-lived streams and
@@ -349,11 +376,15 @@ impl AppState {
             presence_tasks: Mutex::new(HashMap::new()),
             presence_unsupported: Mutex::new(std::collections::HashSet::new()),
             presence_peers: Mutex::new(HashMap::new()),
+            data_pool: Mutex::new(HashMap::new()),
+            data_direct_failures: Mutex::new(HashMap::new()),
+            transport_stats: Mutex::new(TransportStats::default()),
             policy_cache: Mutex::new(None),
             shutdown,
         });
         tokio::spawn(crate::federation::mounts::health_loop(Arc::clone(&state)));
         crate::federation::presence::start(Arc::clone(&state));
+        crate::federation::data::start_pool_reaper(Arc::clone(&state));
         tokio::spawn(crate::federation::peer::read_flush_loop(Arc::clone(&state)));
         state.updates.start_loop(Arc::clone(&state));
         state.schedule_directory_size_counts_refresh();

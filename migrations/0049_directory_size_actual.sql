@@ -1,0 +1,2 @@
+ALTER TABLE directory_sizes ADD COLUMN actual_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE directory_sizes ADD COLUMN hardlink_files INTEGER NOT NULL DEFAULT 0;

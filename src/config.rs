@@ -346,6 +346,22 @@ pub struct FederationSettings {
     pub search_timeout_seconds: u64,
     pub thumb_warm: bool,
     pub warm_batch: usize,
+    /// Use the dedicated WebSocket data plane when the peer supports it.
+    pub data_ws: bool,
+    /// Try a direct WebRTC data channel before the WebSocket tunnel.
+    pub webrtc: bool,
+    /// Probe actual WebRTC goodput before using it for a large transfer.
+    pub webrtc_probe: bool,
+    /// Minimum WebRTC goodput in MiB/s before falling back to WS/HTTP.
+    pub webrtc_min_mbps: f64,
+    /// Abort a WebRTC stream after this many seconds without progress.
+    pub transfer_stall_seconds: u64,
+    /// Abort a WebRTC stream when its rolling goodput drops below this KiB/s.
+    pub transfer_min_kbps: u64,
+    /// Skip WebRTC for a root after a direct-path failure for this many seconds.
+    pub direct_failure_seconds: u64,
+    /// STUN servers used for ICE. Empty means host candidates only.
+    pub stun_servers: Vec<String>,
     /// Upper bound for temporary spooling (unzip, transcode).
     pub max_spool_bytes: u64,
 }
@@ -368,6 +384,14 @@ impl Default for FederationSettings {
             search_timeout_seconds: 10,
             thumb_warm: true,
             warm_batch: 100,
+            data_ws: true,
+            webrtc: true,
+            webrtc_probe: true,
+            webrtc_min_mbps: 1.0,
+            transfer_stall_seconds: 15,
+            transfer_min_kbps: 128,
+            direct_failure_seconds: 600,
+            stun_servers: Vec::new(),
             max_spool_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
@@ -499,6 +523,23 @@ impl Settings {
         }
         if self.federation.max_spool_bytes == 0 {
             bail!("federation.max_spool_bytes must be greater than zero");
+        }
+        if !self.federation.webrtc_min_mbps.is_finite()
+            || self.federation.webrtc_min_mbps <= 0.0
+            || self.federation.webrtc_min_mbps > 10_000.0
+        {
+            bail!("federation.webrtc_min_mbps must be between 0 and 10000");
+        }
+        if self.federation.transfer_stall_seconds == 0
+            || self.federation.transfer_stall_seconds > 600
+        {
+            bail!("federation.transfer_stall_seconds must be between 1 and 600");
+        }
+        if self.federation.transfer_min_kbps == 0 || self.federation.transfer_min_kbps > 1_000_000 {
+            bail!("federation.transfer_min_kbps must be between 1 and 1000000");
+        }
+        if self.federation.direct_failure_seconds > 86_400 {
+            bail!("federation.direct_failure_seconds must be between 0 and 86400");
         }
         if !(1..=168).contains(&self.updates.check_interval_hours) {
             bail!("updates.check_interval_hours must be between 1 and 168");

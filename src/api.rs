@@ -136,6 +136,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/admin/users/{id}/usage", get(user_usage))
         .route("/admin/status", get(crate::admin_fs::status))
         .route("/admin/roots", get(crate::admin_fs::list_all_roots))
+        .route("/admin/transport", get(crate::federation::admin::transport))
         .route(
             "/admin/server-paths",
             get(crate::admin_fs::list_server_paths).post(crate::admin_fs::add_server_path),
@@ -197,6 +198,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/thumb/cancel", post(crate::thumbs::cancel_scope))
         .route("/cmd", post(crate::cmdrunner::run))
         .route("/terminal/ws", get(crate::terminal_ws::websocket))
+        .route("/rtc", get(crate::browser_rtc::websocket))
         .route(
             "/shares",
             get(crate::shares::list).post(crate::shares::create),

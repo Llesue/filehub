@@ -104,6 +104,14 @@ impl PeerClient {
         })
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.base
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     fn endpoint(&self, path: &str) -> String {
         format!("{}/api/federation/v1{path}", self.base)
     }
@@ -448,6 +456,57 @@ impl PeerClient {
                     .timeout(Duration::from_secs(600)),
             )
             .json(&body),
+        )
+        .await
+    }
+
+    pub async fn delegate(
+        &self,
+        grant: i64,
+        path: &str,
+        peer_instance: &str,
+        ttl_seconds: i64,
+        mode: &str,
+    ) -> Result<Value, PeerError> {
+        self.write(
+            "POST",
+            "/delegate",
+            &serde_json::json!({
+                "grant": grant,
+                "path": path,
+                "peer_instance": peer_instance,
+                "ttl_seconds": ttl_seconds,
+                "mode": mode,
+            }),
+        )
+        .await
+    }
+
+    pub async fn direct_session(
+        &self,
+        grant: i64,
+        peer_instance: &str,
+    ) -> Result<Value, PeerError> {
+        self.write(
+            "POST",
+            "/direct-session",
+            &serde_json::json!({
+                "grant": grant,
+                "peer_instance": peer_instance,
+            }),
+        )
+        .await
+    }
+
+    pub async fn set_mtime(&self, grant: i64, path: &str, mtime: i64) -> Result<Value, PeerError> {
+        self.write(
+            "POST",
+            "/set-mtime",
+            &serde_json::json!({
+                "grant": grant,
+                "path": path,
+                "mtime": mtime,
+            }),
         )
         .await
     }

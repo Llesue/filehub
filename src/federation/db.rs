@@ -27,6 +27,10 @@ pub struct FederationToken {
     pub expires_at: Option<i64>,
     pub revoked: bool,
     pub last_used_at: Option<i64>,
+    /// For short-lived direct-chat tokens: the token that delegated it.
+    pub delegated_from_token: Option<i64>,
+    /// The grant on the delegating instance that bounds this token.
+    pub delegated_from_grant: Option<i64>,
 }
 
 fn grant_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FederationGrant> {
@@ -55,6 +59,8 @@ fn token_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FederationToken> 
         expires_at: row.get(5)?,
         revoked: row.get::<_, i64>(6)? != 0,
         last_used_at: row.get(7)?,
+        delegated_from_token: row.get(8)?,
+        delegated_from_grant: row.get(9)?,
     })
 }
 
@@ -89,7 +95,8 @@ impl Db {
         self.call(move |connection| {
             connection
                 .query_row(
-                    "SELECT id, user_id, name, prefix, created_at, expires_at, revoked, last_used_at \
+                    "SELECT id, user_id, name, prefix, created_at, expires_at, revoked, last_used_at, \
+                            delegated_from_token, delegated_from_grant \
                      FROM federation_tokens WHERE token_hash = ?1",
                     params![token_hash],
                     token_from_row,
@@ -358,7 +365,8 @@ impl Db {
     ) -> anyhow::Result<Vec<FederationToken>> {
         self.call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT id, user_id, name, prefix, created_at, expires_at, revoked, last_used_at \
+                "SELECT id, user_id, name, prefix, created_at, expires_at, revoked, last_used_at, \
+                        delegated_from_token, delegated_from_grant \
                  FROM federation_tokens WHERE user_id = ?1 ORDER BY created_at DESC, id DESC",
             )?;
             let rows = statement.query_map(params![user_id], token_from_row)?;
@@ -399,6 +407,95 @@ impl Db {
             }
             transaction.commit()?;
             Ok(token_id)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn federation_create_delegated_token(
+        &self,
+        user_id: i64,
+        name: &str,
+        token_hash: &str,
+        prefix: &str,
+        expires_at: i64,
+        grant_id: i64,
+        parent_token: i64,
+        parent_grant: i64,
+    ) -> anyhow::Result<i64> {
+        let name = name.to_owned();
+        let token_hash = token_hash.to_owned();
+        let prefix = prefix.to_owned();
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            transaction.execute(
+                "INSERT INTO federation_tokens \
+                 (user_id, name, token_hash, prefix, created_at, expires_at, revoked, \
+                  delegated_from_token, delegated_from_grant) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
+                params![
+                    user_id,
+                    name,
+                    token_hash,
+                    prefix,
+                    unix_now(),
+                    expires_at,
+                    parent_token,
+                    parent_grant
+                ],
+            )?;
+            let token_id = transaction.last_insert_rowid();
+            transaction.execute(
+                "INSERT OR IGNORE INTO federation_token_grants (token_id, grant_id) \
+                 VALUES (?1, ?2)",
+                params![token_id, grant_id],
+            )?;
+            transaction.commit()?;
+            Ok(token_id)
+        })
+        .await
+    }
+
+    /// Remove expired direct-chat tokens and the grants that were created
+    /// solely for them. Grants still referenced by another token are kept.
+    pub async fn federation_prune_delegated(&self) -> anyhow::Result<usize> {
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
+            let mut grants = Vec::new();
+            {
+                let mut statement = transaction.prepare(
+                    "SELECT delegated_from_grant FROM federation_tokens \
+                     WHERE delegated_from_token IS NOT NULL \
+                       AND expires_at IS NOT NULL AND expires_at <= ?1",
+                )?;
+                let rows =
+                    statement.query_map(params![unix_now()], |row| row.get::<_, Option<i64>>(0))?;
+                for grant in rows {
+                    if let Some(grant) = grant? {
+                        grants.push(grant);
+                    }
+                }
+            }
+            let removed = transaction.execute(
+                "DELETE FROM federation_token_grants WHERE token_id IN (\
+                   SELECT id FROM federation_tokens WHERE delegated_from_token IS NOT NULL \
+                     AND expires_at IS NOT NULL AND expires_at <= ?1)",
+                params![unix_now()],
+            )?;
+            transaction.execute(
+                "DELETE FROM federation_tokens WHERE delegated_from_token IS NOT NULL \
+                   AND expires_at IS NOT NULL AND expires_at <= ?1",
+                params![unix_now()],
+            )?;
+            for grant in grants {
+                transaction.execute(
+                    "DELETE FROM federation_grants WHERE id = ?1 \
+                       AND NOT EXISTS (SELECT 1 FROM federation_token_grants WHERE grant_id = ?1)",
+                    params![grant],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(removed)
         })
         .await
     }
