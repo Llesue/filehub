@@ -8,6 +8,7 @@
   import { classifyFile } from '../fileKind';
   import { branding, brandMark } from '../branding';
   import { playAudio, type AudioTrack } from '../audio';
+  import { downloadWithBestTransport } from '../webrtcDownload';
 
   let { token }: { token: string } = $props();
 
@@ -417,10 +418,25 @@
     preview = { items: items.map(asEntry), index };
   }
 
-  function download(entry?: ShareEntry): void {
-    window.location.href = entry
+  async function download(entry?: ShareEntry): Promise<void> {
+    const url = entry
       ? downloadUrlFor(entry)
       : api.publicDownloadUrl(token, path, ticket);
+    const size = entry?.size ?? data?.size ?? 0;
+    const name = entry?.name ?? data?.name ?? 'download';
+    if ((entry?.item_id === undefined) && size >= 8 * 1024 * 1024) {
+      const handled = await downloadWithBestTransport({
+        title: t($language, '下载文件'),
+        name,
+        size,
+        fallbackUrl: url,
+        shareToken: token,
+        shareTicket: ticket,
+        sharePath: entry ? join(path, entry.name) : path,
+      });
+      if (handled) return;
+    }
+    window.location.href = url;
   }
 
   function downloadSelected(): void {
@@ -429,7 +445,7 @@
       .filter((entry): entry is ShareEntry => Boolean(entry && !entry.is_dir));
     if (targets.length === 0) return;
     if (targets.length === 1) {
-      download(targets[0]);
+      void download(targets[0]);
       return;
     }
     submitZip(targets);
@@ -903,7 +919,7 @@
           <button
             type="button"
             class="download"
-            onclick={() => window.open(api.publicDownloadUrl(token, '', ticket), '_blank')}
+            onclick={() => void download()}
             >{t($language, '下载文件')}</button
           >
         </div>
@@ -912,7 +928,7 @@
       {#if uploads.length > 0}
         <div class="upload-queue">
           <div class="upload-queue-head">
-            <span>{t($language, '上传')}</span>
+            <span>{t($language, '上传')} · HTTP</span>
             <button type="button" class="text-button" onclick={clearFinishedUploads}
               >{t($language, '清除已完成')}</button
             >
@@ -931,7 +947,7 @@
                 {:else if task.status === 'cancelled'}
                   {t($language, '已取消')}
                 {:else}
-                  {Math.round(task.progress * 100)}%
+                  {Math.round(task.progress * 100)}% · {formatSize(task.file.size * task.progress)} / {formatSize(task.file.size)}
                 {/if}
               </span>
               {#if task.status === 'uploading' || task.status === 'queued'}

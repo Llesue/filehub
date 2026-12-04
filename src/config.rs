@@ -352,16 +352,26 @@ pub struct FederationSettings {
     pub webrtc: bool,
     /// Probe actual WebRTC goodput before using it for a large transfer.
     pub webrtc_probe: bool,
+    /// Jobs below this size never probe or use WebRTC; WS/HTTP is cheaper.
+    pub webrtc_min_job_bytes: u64,
+    /// How much faster the direct WebRTC path must be than the best relay
+    /// path before it is selected. Both probe windows must clear this ratio.
+    pub webrtc_advantage: f64,
     /// Minimum WebRTC goodput in MiB/s before falling back to WS/HTTP.
     pub webrtc_min_mbps: f64,
     /// Abort a WebRTC stream after this many seconds without progress.
     pub transfer_stall_seconds: u64,
     /// Abort a WebRTC stream when its rolling goodput drops below this KiB/s.
     pub transfer_min_kbps: u64,
-    /// Skip WebRTC for a root after a direct-path failure for this many seconds.
+    /// Cache measured direct/relay decisions (including slow direct paths and
+    /// failures) for this many seconds. 0 disables the cache.
     pub direct_failure_seconds: u64,
     /// STUN servers used for ICE. Empty means host candidates only.
     pub stun_servers: Vec<String>,
+    /// Allow public-share visitors to use a direct data channel to the origin.
+    /// Disable this when the origin must stay hidden behind the share
+    /// instance's reverse proxy.
+    pub public_share_direct: bool,
     /// Upper bound for temporary spooling (unzip, transcode).
     pub max_spool_bytes: u64,
 }
@@ -387,11 +397,14 @@ impl Default for FederationSettings {
             data_ws: true,
             webrtc: true,
             webrtc_probe: true,
+            webrtc_min_job_bytes: 16 * 1024 * 1024,
+            webrtc_advantage: 1.3,
             webrtc_min_mbps: 1.0,
             transfer_stall_seconds: 15,
             transfer_min_kbps: 128,
             direct_failure_seconds: 600,
             stun_servers: Vec::new(),
+            public_share_direct: true,
             max_spool_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
@@ -529,6 +542,17 @@ impl Settings {
             || self.federation.webrtc_min_mbps > 10_000.0
         {
             bail!("federation.webrtc_min_mbps must be between 0 and 10000");
+        }
+        if self.federation.webrtc_min_job_bytes < 1024 * 1024
+            || self.federation.webrtc_min_job_bytes > 1024_u64 * 1024 * 1024 * 1024
+        {
+            bail!("federation.webrtc_min_job_bytes must be between 1 MiB and 1 TiB");
+        }
+        if !self.federation.webrtc_advantage.is_finite()
+            || self.federation.webrtc_advantage < 1.0
+            || self.federation.webrtc_advantage > 10.0
+        {
+            bail!("federation.webrtc_advantage must be between 1.0 and 10.0");
         }
         if self.federation.transfer_stall_seconds == 0
             || self.federation.transfer_stall_seconds > 600

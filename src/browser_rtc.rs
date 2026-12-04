@@ -24,7 +24,7 @@ use crate::federation::webrtc::{RtcLink, RtcPeer};
 use crate::state::AppState;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
-const STREAM_CHUNK: usize = 16 * 1024;
+const STREAM_CHUNK: usize = 64 * 1024;
 const UPLOAD_CHUNK: i64 = 64 * 1024 * 1024;
 
 pub async fn websocket(
@@ -36,11 +36,11 @@ pub async fn websocket(
     Ok(upgrade.on_upgrade(move |socket| session(state, current, headers, socket)))
 }
 
-async fn send(link: &mut dyn DataLink, value: Value) -> bool {
+pub(crate) async fn send(link: &mut dyn DataLink, value: Value) -> bool {
     link.send_text(value.to_string()).await.is_ok()
 }
 
-async fn recv_json(link: &mut dyn DataLink, timeout: Duration) -> Option<Value> {
+pub(crate) async fn recv_json(link: &mut dyn DataLink, timeout: Duration) -> Option<Value> {
     loop {
         match tokio::time::timeout(timeout, link.recv()).await {
             Ok(LinkMessage::Text(text)) => {
@@ -52,7 +52,7 @@ async fn recv_json(link: &mut dyn DataLink, timeout: Duration) -> Option<Value> 
     }
 }
 
-async fn fail(link: &mut dyn DataLink, error: &AppError) {
+pub(crate) async fn fail(link: &mut dyn DataLink, error: &AppError) {
     let _ = send(
         link,
         json!({
@@ -64,7 +64,10 @@ async fn fail(link: &mut dyn DataLink, error: &AppError) {
     .await;
 }
 
-async fn negotiate(signal: &mut dyn DataLink, stun: &[String]) -> Option<(RtcPeer, RtcLink)> {
+pub(crate) async fn negotiate(
+    signal: &mut dyn DataLink,
+    stun: &[String],
+) -> Option<(RtcPeer, RtcLink)> {
     let offer = recv_json(signal, INIT_TIMEOUT).await?;
     if offer.get("type").and_then(Value::as_str) != Some("offer") {
         fail(signal, &AppError::bad_request("expected webrtc offer")).await;
@@ -242,7 +245,7 @@ async fn session(
     peer.close().await;
 }
 
-async fn browser_download(
+pub(crate) async fn browser_download(
     data: &mut RtcLink,
     absolute: &std::path::Path,
     size: u64,

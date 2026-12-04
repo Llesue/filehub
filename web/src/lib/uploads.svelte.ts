@@ -2,6 +2,8 @@ import { get } from 'svelte/store';
 import { SvelteMap } from 'svelte/reactivity';
 import { ApiError, api, type UploadStatus } from './api';
 import { language, t } from './i18n';
+import type { TransferPhase, TransportKind } from './progress';
+import { uploadViaWebRtc } from './webrtcDownload';
 
 export type UploadStatusKind = 'queued' | 'uploading' | 'paused' | 'error';
 
@@ -27,6 +29,8 @@ export interface UploadItem {
   totalChunks: number;
   uploadId: string | null;
   error: string;
+  transport: TransportKind;
+  phase: TransferPhase;
   priority: boolean;
   preemptedBy: string;
   createdAt: number;
@@ -168,6 +172,8 @@ class UploadManager {
           totalChunks: usable?.chunks ?? 0,
           uploadId: usable?.uploadId ?? null,
           error: '',
+          transport: 'http',
+          phase: 'transfer',
           priority: false,
           preemptedBy: '',
           createdAt: Date.now(),
@@ -305,6 +311,8 @@ class UploadManager {
     item.error = '';
     item.preemptedBy = '';
     item.currentBytes = 0;
+    item.transport = 'http';
+    item.phase = 'transfer';
     try {
       for (let attempt = 0; attempt < MAX_RETRIES; attempt += 1) {
         try {
@@ -320,9 +328,12 @@ class UploadManager {
       }
     } catch (error) {
       if (isAbort(error) || item.status !== 'uploading') return;
+      if (isRetryable(error) && (await this.tryRtcFallback(item))) return;
       item.status = 'error';
       item.error = errorText(error);
       item.currentBytes = 0;
+      item.transport = 'http';
+      item.phase = 'error';
       this.callbacks.onNotice?.(
         t(get(language), '「{name}」上传失败：{message}', {
           name: item.name,
@@ -476,6 +487,35 @@ class UploadManager {
       parent = joinPath(parent, segment);
     }
     return parent;
+  }
+
+  private async tryRtcFallback(item: UploadItem): Promise<boolean> {
+    if (typeof RTCPeerConnection !== 'function') return false;
+    if (item.size < 16 * 1024 * 1024 || item.transport === 'webrtc') return false;
+    const file = this.fileOf.get(item.fingerprint);
+    if (!file) return false;
+    item.transport = 'webrtc';
+    item.phase = 'connect';
+    item.currentBytes = 0;
+    try {
+      const used = await uploadViaWebRtc({
+        rootId: item.rootId,
+        path: joinPath(item.basePath, item.directory),
+        file,
+        csrf: this.getCsrf(),
+        title: t(get(language), '上传文件'),
+        uploadId: item.uploadId ?? undefined,
+      });
+      if (used) {
+        this.complete(item);
+        return true;
+      }
+    } catch (error) {
+      console.warn('webrtc upload fallback failed', error);
+    }
+    item.transport = 'http';
+    item.phase = 'error';
+    return false;
   }
 
   private receivedBytes(item: UploadItem, received: Set<number>): number {

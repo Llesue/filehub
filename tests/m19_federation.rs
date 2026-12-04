@@ -510,7 +510,78 @@ async fn chained_mount_gets_a_direct_delegated_session() {
         b"direct chain body"
     );
 
+    // D -> C -> B -> A: the direct-session request must recurse through both
+    // middle instances and still mint the token at the origin.
+    let d = start().await;
+    let grant_c = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({
+            "root": c_remote_root,
+            "path": "",
+            "label": "chain2",
+            "mode": "rw",
+            "allow_chain_share": true,
+        }),
+    )
+    .await;
+    assert_eq!(grant_c.status(), StatusCode::OK);
+    let grant_c = json_body(grant_c).await;
+    let grant_c_id = grant_c["id"].as_i64().unwrap();
+    let token_c = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"name": "to-d", "grant_ids": [grant_c_id]}),
+    )
+    .await;
+    assert_eq!(token_c.status(), StatusCode::OK);
+    let token_c = json_body(token_c).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mount_d = send_json(
+        &d.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&d.cookie),
+        Some(&d.csrf),
+        json!({"urls": [c.base], "token": token_c, "grant_id": grant_c_id, "alias": "chain2"}),
+    )
+    .await;
+    assert_eq!(mount_d.status(), StatusCode::OK);
+    let d_remote_root = json_body(mount_d).await["root_id"].as_i64().unwrap();
+    let copy = send_json(
+        &d.router,
+        Method::POST,
+        "/api/v1/fs/transfer-jobs",
+        Some(&d.cookie),
+        Some(&d.csrf),
+        json!({
+            "source_root": d_remote_root,
+            "paths": ["hello.txt"],
+            "dest_root": d.root_id,
+            "dest_path": "",
+            "move_items": false,
+            "preserve_mtime": true,
+        }),
+    )
+    .await;
+    assert_eq!(copy.status(), StatusCode::OK, "four-hop copy submit failed");
+    let copy = json_body(copy).await;
+    wait_job(&d, copy["job_id"].as_str().unwrap()).await;
+    assert_eq!(
+        std::fs::read(d._dir.path().join("users/admin/hello.txt")).unwrap(),
+        b"direct chain body"
+    );
+
     let c_instance = c.state.db.federation_instance_id().await.unwrap();
+    let d_instance = d.state.db.federation_instance_id().await.unwrap();
     let tokens = send(
         &a.router,
         Method::GET,
@@ -527,6 +598,14 @@ async fn chained_mount_gets_a_direct_delegated_session() {
             .iter()
             .any(|token| token["name"] == format!("direct:{c_instance}")),
         "upstream should issue a delegated direct token: {tokens}"
+    );
+    assert!(
+        tokens["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|token| token["name"] == format!("direct:{d_instance}")),
+        "four-hop upstream should issue a delegated direct token: {tokens}"
     );
 }
 

@@ -30,7 +30,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// after 60 seconds, so staying below that avoids reusing a dead socket.
 pub const POOL_IDLE: Duration = Duration::from_secs(30);
 const POOL_REAP_INTERVAL: Duration = Duration::from_secs(10);
-const CHUNK: usize = 16 * 1024;
+/// 64 KiB is the largest SCTP message size the negotiated WebRTC stack
+/// accepts. Larger frames fail with "outbound packet larger than maximum
+/// message size"; 16 KiB leaves most of the channel throughput unused.
+pub const CHUNK: usize = 64 * 1024;
 
 type ClientSocket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -199,6 +202,41 @@ async fn next_control(link: &mut dyn DataLink) -> Result<Value, AppError> {
             }
             LinkMessage::Binary(_) => continue,
             LinkMessage::Closed => return Err(AppError::RemoteOffline),
+        }
+    }
+}
+
+/// Read at most `want` bytes of probe payload, retaining a frame remainder for
+/// the next call. Probe windows must not lose bytes when a data frame crosses
+/// a window boundary.
+async fn probe_recv(
+    link: &mut dyn DataLink,
+    pending: &mut Option<Bytes>,
+    want: usize,
+) -> Result<usize, AppError> {
+    if let Some(data) = pending.take() {
+        let take = want.min(data.len());
+        if take < data.len() {
+            *pending = Some(data.slice(take..));
+        }
+        return Ok(take);
+    }
+    loop {
+        match tokio::time::timeout(PROBE_TIMEOUT, link.recv()).await {
+            Ok(LinkMessage::Binary(data)) => {
+                let take = want.min(data.len());
+                if take < data.len() {
+                    *pending = Some(data.slice(take..));
+                }
+                return Ok(take);
+            }
+            Ok(LinkMessage::Text(text)) => {
+                let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                if value.get("type").and_then(Value::as_str) == Some("error") {
+                    return Err(peer_error(&value));
+                }
+            }
+            Ok(LinkMessage::Closed) | Err(_) => return Err(AppError::RemoteOffline),
         }
     }
 }
@@ -391,6 +429,16 @@ where
     .await
 }
 
+fn scoped(prefix: &str, path: &str) -> String {
+    let prefix = prefix.trim_matches('/');
+    let path = path.trim_matches('/');
+    match (prefix.is_empty(), path.is_empty()) {
+        (true, _) => path.to_owned(),
+        (false, true) => prefix.to_owned(),
+        (false, false) => format!("{prefix}/{path}"),
+    }
+}
+
 /// One reusable data connection for a whole transfer job. Operations are
 /// sequential, which matches the current transfer worker and avoids a fresh
 /// ICE/WebSocket handshake for every file.
@@ -438,16 +486,21 @@ impl DataKind {
 pub struct DataSession {
     link: Box<dyn DataLink>,
     grant: i64,
+    /// Path prefix on the peer that owns the direct grant. A chained mount may
+    /// expose only a subdirectory; direct sessions must prepend it to every
+    /// operation because the peer root is wider than the delegated grant.
+    prefix: String,
     kind: DataKind,
     stall_seconds: u64,
     min_bytes_per_second: f64,
 }
 
 impl DataSession {
-    pub fn from_link(link: Box<dyn DataLink>, grant: i64) -> Self {
+    pub fn from_link(link: Box<dyn DataLink>, grant: i64, prefix: String) -> Self {
         Self {
             link,
             grant,
+            prefix,
             kind: DataKind::WebRtc,
             stall_seconds: 15,
             min_bytes_per_second: 128.0 * 1024.0,
@@ -467,6 +520,7 @@ impl DataSession {
         Ok(Self {
             link: connect(base, token, grant).await?,
             grant,
+            prefix: String::new(),
             kind: DataKind::WebSocket,
             stall_seconds: 15,
             min_bytes_per_second: 128.0 * 1024.0,
@@ -484,6 +538,7 @@ impl DataSession {
     where
         W: AsyncWrite + Unpin,
     {
+        let path = scoped(&self.prefix, path);
         self.link
             .send_text(
                 json!({
@@ -652,6 +707,87 @@ impl DataSession {
         Ok((bytes as f64 / 1_048_576.0) / seconds)
     }
 
+    async fn send_zeroes(&mut self, bytes: u64) -> Result<(), AppError> {
+        let zero = [0_u8; CHUNK];
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let take = remaining.min(CHUNK as u64) as usize;
+            self.link
+                .send_binary(Bytes::copy_from_slice(&zero[..take]))
+                .await?;
+            remaining -= take as u64;
+        }
+        Ok(())
+    }
+
+    /// Measure two consecutive goodput windows after discarding a warm-up
+    /// prefix. The comparison needs stable samples, not the short burst that a
+    /// freshly opened SCTP association can deliver.
+    pub async fn probe_upload_windows(
+        &mut self,
+        warmup: u64,
+        window: u64,
+    ) -> Result<[f64; 2], AppError> {
+        if window == 0 {
+            return Ok([0.0, 0.0]);
+        }
+        let total = warmup.saturating_add(window.saturating_mul(2));
+        self.link
+            .send_text(json!({ "type": "probe_upload", "bytes": total }).to_string())
+            .await?;
+        self.send_zeroes(warmup).await?;
+        let mut rates = [0.0_f64; 2];
+        for rate in &mut rates {
+            let started = std::time::Instant::now();
+            self.send_zeroes(window).await?;
+            let seconds = started.elapsed().as_secs_f64().max(0.001);
+            *rate = (window as f64 / 1_048_576.0) / seconds;
+        }
+        let done = next_control(self.link.as_mut()).await?;
+        if done.get("type").and_then(Value::as_str) != Some("probe_done") {
+            return Err(transport_error("probe was not acknowledged"));
+        }
+        Ok(rates)
+    }
+
+    /// Download counterpart of `probe_upload_windows`.
+    pub async fn probe_download_windows(
+        &mut self,
+        warmup: u64,
+        window: u64,
+    ) -> Result<[f64; 2], AppError> {
+        if window == 0 {
+            return Ok([0.0, 0.0]);
+        }
+        let total = warmup.saturating_add(window.saturating_mul(2));
+        self.link
+            .send_text(json!({ "type": "probe_download", "bytes": total }).to_string())
+            .await?;
+        let mut pending: Option<Bytes> = None;
+        let mut remaining = warmup;
+        while remaining > 0 {
+            let take = probe_recv(self.link.as_mut(), &mut pending, remaining as usize).await?;
+            remaining -= take as u64;
+        }
+        let mut rates = [0.0_f64; 2];
+        for rate in &mut rates {
+            let started = std::time::Instant::now();
+            let mut got = 0_u64;
+            while got < window {
+                let take =
+                    probe_recv(self.link.as_mut(), &mut pending, (window - got) as usize).await?;
+                got += take as u64;
+            }
+            let seconds = started.elapsed().as_secs_f64().max(0.001);
+            *rate = (window as f64 / 1_048_576.0) / seconds;
+        }
+        let done = next_control(self.link.as_mut()).await?;
+        if done.get("type").and_then(Value::as_str) != Some("probe_done") {
+            return Err(transport_error("probe was not acknowledged"));
+        }
+        Ok(rates)
+    }
+
     async fn begin_write(
         &mut self,
         dir: &str,
@@ -660,6 +796,7 @@ impl DataSession {
         mtime: Option<i64>,
         resume: Option<(&str, u64)>,
     ) -> Result<(String, u64), SessionError> {
+        let dir = scoped(&self.prefix, dir);
         let mut body = json!({
             "type": "write",
             "grant": self.grant,

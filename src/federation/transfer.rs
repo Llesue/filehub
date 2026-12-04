@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -35,12 +35,96 @@ const UPLOAD_CONCURRENCY: usize = 3;
 const CHAINED_UPLOAD_CONCURRENCY: usize = 6;
 const COPY_BUFFER: usize = 256 * 1024;
 
-/// Below this job size a WebRTC handshake costs more than it can save.
-const MIN_RTC_JOB_BYTES: u64 = 1024 * 1024;
-/// Probe only when the job is large enough to amortize the sample.
-const PROBE_MIN_JOB_BYTES: u64 = 8 * 1024 * 1024;
-const PROBE_MIN_BYTES: u64 = 512 * 1024;
-const PROBE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// A comparative probe must be large enough to see steady-state throughput.
+/// The total is split into two equal windows after a warm-up prefix.
+const PROBE_MIN_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+const PROBE_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+const PROBE_MAX_WARMUP_BYTES: u64 = 2 * 1024 * 1024;
+
+fn probe_plan(job_bytes: u64) -> (u64, u64) {
+    let chunk = crate::federation::data::CHUNK as u64;
+    let total = (job_bytes / 8)
+        .clamp(PROBE_MIN_TOTAL_BYTES, PROBE_MAX_TOTAL_BYTES)
+        .max(chunk * 2);
+    let window = ((total / 2) / chunk * chunk).max(chunk);
+    let warmup = ((window / 2).clamp(chunk, PROBE_MAX_WARMUP_BYTES)) / chunk * chunk;
+    (warmup, window)
+}
+
+async fn measure_path(
+    session: &mut crate::federation::data::DataSession,
+    for_write: bool,
+    warmup: u64,
+    window: u64,
+) -> Result<[f64; 2], AppError> {
+    if for_write {
+        session.probe_upload_windows(warmup, window).await
+    } else {
+        session.probe_download_windows(warmup, window).await
+    }
+}
+
+fn average(rates: [f64; 2]) -> f64 {
+    (rates[0] + rates[1]) / 2.0
+}
+
+async fn open_ws_session(
+    base: &str,
+    token: &str,
+    grant: i64,
+) -> Option<crate::federation::data::DataSession> {
+    match crate::federation::data::DataSession::connect_ws(base, token, grant).await {
+        Ok(session) => Some(session),
+        Err(error) => {
+            tracing::warn!(%error, "data websocket connect failed");
+            None
+        }
+    }
+}
+
+async fn open_rtc_session(
+    state: &Arc<AppState>,
+    base: &str,
+    token: &str,
+    grant: i64,
+    prefix: &str,
+) -> Option<crate::federation::data::DataSession> {
+    let settings = state.settings();
+    state.transport_stats.lock().rtc_attempts += 1;
+    match tokio::time::timeout(
+        Duration::from_secs(8),
+        crate::federation::webrtc::connect(
+            base,
+            token,
+            grant,
+            &settings.settings.federation.stun_servers,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(Some(link))) => {
+            tracing::info!(peer = %base, "using webrtc data channel");
+            state.transport_stats.lock().rtc_connected += 1;
+            Some(crate::federation::data::DataSession::from_link(
+                link,
+                grant,
+                prefix.to_owned(),
+            ))
+        }
+        Ok(Ok(None)) => {
+            tracing::debug!(peer = %base, "webrtc negotiation unavailable");
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(peer = %base, %error, "webrtc negotiation failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(peer = %base, "webrtc negotiation timed out");
+            None
+        }
+    }
+}
 
 fn data_ws_enabled(state: &Arc<AppState>, mount: &crate::federation::db::FederationMount) -> bool {
     if !state.settings().settings.federation.data_ws {
@@ -66,17 +150,25 @@ struct DataSessions {
     user_id: i64,
     instance_id: String,
     job_bytes: u64,
+    ctx: JobContext,
     cache: std::collections::HashMap<i64, Option<crate::federation::data::DataSession>>,
     force_ws: std::collections::HashSet<i64>,
 }
 
 impl DataSessions {
-    fn new(state: Arc<AppState>, user_id: i64, instance_id: String, job_bytes: u64) -> Self {
+    fn new(
+        state: Arc<AppState>,
+        user_id: i64,
+        instance_id: String,
+        job_bytes: u64,
+        ctx: JobContext,
+    ) -> Self {
         Self {
             state,
             user_id,
             instance_id,
             job_bytes,
+            ctx,
             cache: std::collections::HashMap::new(),
             force_ws: std::collections::HashSet::new(),
         }
@@ -106,6 +198,7 @@ impl DataSessions {
         };
         let mut base = client.base_url().to_owned();
         let mut grant = mount.grant_id;
+        let mut prefix = String::new();
         let mut direct = false;
         if mount.chain_depth > 0 && has_capability(&mount, "direct-session") {
             match client
@@ -123,6 +216,11 @@ impl DataSessions {
                         base = url.to_owned();
                         token = direct_token.to_owned();
                         grant = direct_grant;
+                        prefix = value
+                            .get("prefix")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
                         direct = true;
                         tracing::info!(
                             mount = mount.id,
@@ -146,152 +244,283 @@ impl DataSessions {
             self.cache.insert(root.id, None);
             return false;
         }
+
+        let cached = self.cached_decision(root.id, for_write);
+        if cached.is_some() {
+            self.stat(|stats| stats.cache_hits += 1);
+        }
+        let prefer_rtc = cached.as_ref().is_some_and(|decision| decision.use_rtc);
+        let cached_relay = cached.as_ref().is_some_and(|decision| !decision.use_rtc);
+        let ws_possible = settings.settings.federation.data_ws
+            && has_capability(&mount, crate::federation::data::CAPABILITY);
+        let mut allow_rtc = settings.settings.federation.webrtc
+            && self.job_bytes >= settings.settings.federation.webrtc_min_job_bytes
+            && !self.force_ws.contains(&root.id)
+            && !cached_relay
+            && has_capability(&mount, crate::federation::webrtc::CAPABILITY);
+
         if let Some(entry) = self.state.data_pool.lock().remove(&(self.user_id, root.id))
             && entry.idle_since.elapsed() <= crate::federation::data::POOL_IDLE
         {
-            let mut session = entry.session;
-            session.set_limits(
-                settings.settings.federation.transfer_stall_seconds,
-                settings.settings.federation.transfer_min_kbps,
-            );
-            self.cache.insert(root.id, Some(session));
-            self.stat(|stats| stats.reused_sessions += 1);
-            tracing::debug!(mount = mount.id, "reusing pooled data session");
-            return true;
-        }
-
-        let direct_blocked = settings.settings.federation.direct_failure_seconds > 0
-            && self
-                .state
-                .data_direct_failures
-                .lock()
-                .get(&root.id)
-                .is_some_and(|at| {
-                    at.elapsed()
-                        < std::time::Duration::from_secs(
-                            settings.settings.federation.direct_failure_seconds,
-                        )
-                });
-        let mut session = None;
-        // A single small file does not justify an ICE/DTLS handshake; use the
-        // WebSocket tunnel and keep WebRTC for jobs where it can amortize.
-        let mut rtc_attempted = false;
-        if settings.settings.federation.webrtc
-            && self.job_bytes >= MIN_RTC_JOB_BYTES
-            && !self.force_ws.contains(&root.id)
-            && !direct_blocked
-            && has_capability(&mount, crate::federation::webrtc::CAPABILITY)
-        {
-            rtc_attempted = true;
-            self.stat(|stats| stats.rtc_attempts += 1);
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                crate::federation::webrtc::connect(
-                    &base,
-                    &token,
-                    grant,
-                    &settings.settings.federation.stun_servers,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(Some(link))) => {
-                    tracing::info!(mount = mount.id, "using webrtc data channel");
-                    self.stat(|stats| stats.rtc_connected += 1);
-                    session = Some(crate::federation::data::DataSession::from_link(link, grant));
+            let kind = entry.session.kind();
+            let matches_choice = match cached {
+                Some(decision) => {
+                    (kind == crate::federation::data::DataKind::WebRtc) == decision.use_rtc
                 }
-                Ok(Ok(None)) => {
-                    tracing::debug!(mount = mount.id, "webrtc negotiation unavailable");
-                    self.note_direct_failure(root.id);
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(mount = mount.id, %error, "webrtc negotiation failed");
-                    self.note_direct_failure(root.id);
-                }
-                Err(_) => {
-                    tracing::warn!(mount = mount.id, "webrtc negotiation timed out");
-                    self.note_direct_failure(root.id);
-                }
+                None => true,
+            };
+            if matches_choice {
+                let mut session = entry.session;
+                session.set_limits(
+                    settings.settings.federation.transfer_stall_seconds,
+                    settings.settings.federation.transfer_min_kbps,
+                );
+                self.cache.insert(root.id, Some(session));
+                self.stat(|stats| stats.reused_sessions += 1);
+                self.ctx.set_transport(
+                    Some(if kind == crate::federation::data::DataKind::WebRtc {
+                        "webrtc"
+                    } else {
+                        "http"
+                    }),
+                    "selected",
+                    None,
+                );
+                tracing::debug!(mount = mount.id, "reusing pooled data session");
+                return true;
             }
         }
-        if let Some(rtc) = session.as_mut() {
+
+        // The relay path is the baseline. A direct path is only considered when
+        // the job is large enough to amortize ICE and two probe windows.
+        let mut ws = None;
+        if ws_possible {
+            self.ctx.set_transport(
+                Some("http"),
+                if allow_rtc && settings.settings.federation.webrtc_probe {
+                    "probe"
+                } else {
+                    "connect"
+                },
+                None,
+            );
+            ws = open_ws_session(&base, &token, grant).await;
+            if ws.is_none() {
+                tracing::warn!(mount = mount.id, "data websocket connect failed");
+            }
+        }
+
+        if ws.is_none() {
+            // No relay data plane. WebRTC is the only session path; it is
+            // allowed here regardless of the advantage rule.
+            if !allow_rtc {
+                self.cache.insert(root.id, None);
+                return false;
+            }
+            self.ctx.set_transport(Some("webrtc"), "connect", None);
+            let Some(mut rtc) = open_rtc_session(&self.state, &base, &token, grant, &prefix).await
+            else {
+                self.cache.insert(root.id, None);
+                return false;
+            };
             rtc.set_limits(
                 settings.settings.federation.transfer_stall_seconds,
                 settings.settings.federation.transfer_min_kbps,
             );
+            self.stat(|stats| stats.rtc_selected += 1);
+            self.ctx.set_transport(Some("webrtc"), "selected", None);
+            self.cache.insert(root.id, Some(rtc));
+            return true;
         }
-        let mut keep_rtc = true;
-        if settings.settings.federation.webrtc_probe
-            && self.job_bytes >= PROBE_MIN_JOB_BYTES
-            && let Some(rtc) = session.as_mut()
-        {
-            let probe_bytes = (self.job_bytes / 16)
-                .clamp(PROBE_MIN_BYTES, PROBE_MAX_BYTES)
-                .min(self.job_bytes);
-            let kind = rtc.kind().as_str();
-            let started = Instant::now();
-            let measured = if for_write {
-                rtc.probe_upload(probe_bytes).await
+
+        let Some(mut ws) = ws else {
+            self.cache.insert(root.id, None);
+            return false;
+        };
+        ws.set_limits(
+            settings.settings.federation.transfer_stall_seconds,
+            settings.settings.federation.transfer_min_kbps,
+        );
+        if prefer_rtc && allow_rtc {
+            // A cached direct decision is trusted for its short TTL; probing
+            // again on every file would cost more than the handshake saved.
+            self.ctx.set_transport(Some("webrtc"), "connect", None);
+            if let Some(mut rtc) =
+                open_rtc_session(&self.state, &base, &token, grant, &prefix).await
+            {
+                rtc.set_limits(
+                    settings.settings.federation.transfer_stall_seconds,
+                    settings.settings.federation.transfer_min_kbps,
+                );
+                self.stat(|stats| stats.rtc_selected += 1);
+                self.ctx.set_transport(Some("webrtc"), "selected", None);
+                self.cache.insert(root.id, Some(rtc));
+                return true;
+            }
+            allow_rtc = false;
+            self.store_decision(root.id, for_write, false, 0.0, 0.0, "connect_failed");
+        }
+        if !allow_rtc || !settings.settings.federation.webrtc_probe {
+            // WS/HTTP is the policy default. A direct-only fallback was handled
+            // above; without a probe there is no evidence that RTC is faster.
+            self.stat(|stats| stats.relay_selected += 1);
+            self.ctx.set_transport(Some("http"), "selected", None);
+            self.cache.insert(root.id, Some(ws));
+            return true;
+        }
+
+        let (warmup, window) = probe_plan(self.job_bytes);
+        self.ctx.set_transport(Some("http"), "probe", None);
+        let relay_rates = measure_path(&mut ws, for_write, warmup, window).await;
+        let relay_rates = match relay_rates {
+            Ok(rates) => Some(rates),
+            Err(error) => {
+                tracing::warn!(mount = mount.id, %error, "relay probe failed");
+                self.stat(|stats| stats.probe_failed += 1);
+                None
+            }
+        };
+
+        self.ctx.set_transport(Some("webrtc"), "connect", None);
+        let Some(mut rtc) = open_rtc_session(&self.state, &base, &token, grant, &prefix).await
+        else {
+            self.stat(|stats| stats.relay_selected += 1);
+            self.store_decision(root.id, for_write, false, 0.0, 0.0, "connect_failed");
+            self.ctx
+                .set_transport(Some("http"), "fallback", Some("webrtc_connect_failed"));
+            self.cache.insert(root.id, Some(ws));
+            return true;
+        };
+        rtc.set_limits(
+            settings.settings.federation.transfer_stall_seconds,
+            settings.settings.federation.transfer_min_kbps,
+        );
+        self.ctx.set_transport(Some("webrtc"), "probe", None);
+        let rtc_rates = match measure_path(&mut rtc, for_write, warmup, window).await {
+            Ok(rates) => rates,
+            Err(error) => {
+                tracing::warn!(mount = mount.id, %error, "webrtc probe failed");
+                self.stat(|stats| stats.probe_failed += 1);
+                self.store_decision(
+                    root.id,
+                    for_write,
+                    false,
+                    0.0,
+                    relay_rates.map(average).unwrap_or_default(),
+                    "probe_failed",
+                );
+                self.ctx
+                    .set_transport(Some("http"), "fallback", Some("webrtc_probe_failed"));
+                self.cache.insert(root.id, Some(ws));
+                return true;
+            }
+        };
+        self.stat(|stats| stats.probe_passed += 1);
+
+        let relay_window = relay_rates.unwrap_or([0.0; 2]);
+        let advantage = settings.settings.federation.webrtc_advantage;
+        let rtc_min = settings.settings.federation.webrtc_min_mbps;
+        let faster = relay_window
+            .iter()
+            .zip(rtc_rates.iter())
+            .all(|(relay, direct)| *direct >= *relay * advantage)
+            && rtc_rates.iter().all(|rate| *rate >= rtc_min);
+        tracing::info!(
+            mount = mount.id,
+            direction = if for_write { "upload" } else { "download" },
+            relay_mbps = format!("{:.2}", average(relay_window)),
+            rtc_mbps = format!("{:.2}", average(rtc_rates)),
+            advantage,
+            faster,
+            "comparative data path probe"
+        );
+        if faster {
+            self.stat(|stats| stats.rtc_selected += 1);
+            self.store_decision(
+                root.id,
+                for_write,
+                true,
+                average(rtc_rates),
+                average(relay_window),
+                "faster",
+            );
+            self.ctx.set_transport(Some("webrtc"), "selected", None);
+            self.cache.insert(root.id, Some(rtc));
+            return true;
+        }
+        self.stat(|stats| stats.probe_slow += 1);
+        self.stat(|stats| stats.relay_selected += 1);
+        self.store_decision(
+            root.id,
+            for_write,
+            false,
+            average(rtc_rates),
+            average(relay_window),
+            "not_faster",
+        );
+        self.ctx.set_transport(
+            Some("http"),
+            "selected",
+            Some(if rtc_rates.iter().any(|rate| *rate < rtc_min) {
+                "webrtc_too_slow"
             } else {
-                rtc.probe_download(probe_bytes).await
-            };
-            match measured {
-                Ok(mbps) => {
-                    self.stat(|stats| stats.probe_passed += 1);
-                    self.note_direct_success(root.id);
-                    tracing::info!(
-                        mount = mount.id,
-                        kind,
-                        probe_bytes,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        mbps = format!("{mbps:.2}"),
-                        "webrtc path probe"
-                    );
-                    if mbps < settings.settings.federation.webrtc_min_mbps {
-                        tracing::warn!(
-                            mount = mount.id,
-                            mbps = format!("{mbps:.2}"),
-                            min = settings.settings.federation.webrtc_min_mbps,
-                            "webrtc path is slower than the threshold; falling back"
-                        );
-                        self.stat(|stats| stats.probe_slow += 1);
-                        self.note_direct_failure(root.id);
-                        keep_rtc = false;
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(mount = mount.id, %error, "webrtc path probe failed; falling back");
-                    self.stat(|stats| stats.probe_failed += 1);
-                    self.note_direct_failure(root.id);
-                    keep_rtc = false;
-                }
-            }
+                "relay_faster"
+            }),
+        );
+        self.cache.insert(root.id, Some(ws));
+        true
+    }
+
+    fn cached_decision(
+        &self,
+        root_id: i64,
+        for_write: bool,
+    ) -> Option<crate::state::DirectPathDecision> {
+        let ttl = self
+            .state
+            .settings()
+            .settings
+            .federation
+            .direct_failure_seconds;
+        if ttl == 0 {
+            return None;
         }
-        if !keep_rtc {
-            session = None;
-        }
-        if session.is_none()
-            && settings.settings.federation.data_ws
-            && has_capability(&mount, crate::federation::data::CAPABILITY)
+        let cache = self.state.data_path_cache.lock();
+        cache
+            .get(&(root_id, for_write))
+            .filter(|decision| decision.measured_at.elapsed() < Duration::from_secs(ttl))
+            .cloned()
+    }
+
+    fn store_decision(
+        &self,
+        root_id: i64,
+        for_write: bool,
+        use_rtc: bool,
+        rtc_mbps: f64,
+        relay_mbps: f64,
+        reason: &'static str,
+    ) {
+        if self
+            .state
+            .settings()
+            .settings
+            .federation
+            .direct_failure_seconds
+            == 0
         {
-            match crate::federation::data::DataSession::connect_ws(&base, &token, grant).await {
-                Ok(mut value) => {
-                    value.set_limits(
-                        settings.settings.federation.transfer_stall_seconds,
-                        settings.settings.federation.transfer_min_kbps,
-                    );
-                    session = Some(value);
-                    if rtc_attempted {
-                        self.stat(|stats| stats.ws_fallbacks += 1);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(mount = mount.id, %error, "data websocket connect failed");
-                }
-            }
+            return;
         }
-        self.cache.insert(root.id, session);
-        self.cache.get(&root.id).is_some_and(Option::is_some)
+        self.state.data_path_cache.lock().insert(
+            (root_id, for_write),
+            crate::state::DirectPathDecision {
+                use_rtc,
+                rtc_mbps,
+                relay_mbps,
+                reason,
+                measured_at: Instant::now(),
+            },
+        );
     }
 
     fn take(&mut self, root_id: i64) -> Option<crate::federation::data::DataSession> {
@@ -306,32 +535,30 @@ impl DataSessions {
         update(&mut self.state.transport_stats.lock());
     }
 
-    fn note_direct_failure(&self, root_id: i64) {
-        self.state
-            .data_direct_failures
-            .lock()
-            .insert(root_id, Instant::now());
+    fn note_direct_failure(&self, root_id: i64, for_write: bool, reason: &'static str) {
+        self.store_decision(root_id, for_write, false, 0.0, 0.0, reason);
     }
 
-    fn note_direct_success(&self, root_id: i64) {
-        self.state.data_direct_failures.lock().remove(&root_id);
+    fn note_direct_success(&self, root_id: i64, for_write: bool) {
+        self.store_decision(root_id, for_write, true, 0.0, 0.0, "healthy");
     }
 
     /// Drop the RTC path for this root and reconnect over the WebSocket
     /// tunnel. Returns false when the peer has no usable WS transport.
-    fn disable_rtc(&mut self, root_id: i64) {
+    fn disable_rtc(&mut self, root_id: i64, for_write: bool) {
         self.cache.remove(&root_id);
         self.force_ws.insert(root_id);
+        self.note_direct_failure(root_id, for_write, "midstream_failed");
     }
 
     async fn fallback_ws(&mut self, root: &Root, for_write: bool) -> bool {
-        self.disable_rtc(root.id);
+        self.disable_rtc(root.id, for_write);
         self.ensure(root, for_write).await
     }
 
-    fn note_stall(&self, root_id: i64) {
+    fn note_stall(&self, root_id: i64, for_write: bool) {
         self.stat(|stats| stats.midstream_stalls += 1);
-        self.note_direct_failure(root_id);
+        self.note_direct_failure(root_id, for_write, "stalled");
     }
 
     fn note_http_fallback(&self) {
@@ -1012,7 +1239,7 @@ async fn copy_one_data(
     sessions: &mut DataSessions,
 ) -> Result<Option<()>, AppError> {
     if dest_root.is_remote() {
-        if !sessions.ensure(dest_root, true).await {
+        if !Box::pin(sessions.ensure(dest_root, true)).await {
             return Ok(None);
         }
         let (parent, filename) = dest_relative
@@ -1022,7 +1249,7 @@ async fn copy_one_data(
         let base = *copied;
         let cancel = ctx.token();
         if source_root.is_remote() {
-            if !sessions.ensure(source_root, false).await {
+            if !Box::pin(sessions.ensure(source_root, false)).await {
                 return Ok(None);
             }
             let Some(mut source_session) = sessions.take(source_root.id) else {
@@ -1056,10 +1283,10 @@ async fn copy_one_data(
             match (down, up) {
                 (Ok(_), Ok(total)) => {
                     if source_session.kind() == crate::federation::data::DataKind::WebRtc {
-                        sessions.note_direct_success(source_root.id);
+                        sessions.note_direct_success(source_root.id, false);
                     }
                     if dest_session.kind() == crate::federation::data::DataKind::WebRtc {
-                        sessions.note_direct_success(dest_root.id);
+                        sessions.note_direct_success(dest_root.id, true);
                     }
                     sessions.restore(source_root.id, source_session);
                     sessions.restore(dest_root.id, dest_session);
@@ -1067,8 +1294,8 @@ async fn copy_one_data(
                     return Ok(Some(()));
                 }
                 (Err(error), _) | (_, Err(error)) => {
-                    sessions.disable_rtc(source_root.id);
-                    sessions.disable_rtc(dest_root.id);
+                    sessions.disable_rtc(source_root.id, false);
+                    sessions.disable_rtc(dest_root.id, true);
                     if matches!(
                         &error,
                         crate::federation::data::SessionError::App(AppError::Cancelled)
@@ -1119,7 +1346,7 @@ async fn copy_one_data(
                 match result {
                     Ok(total_written) => {
                         if session.kind() == crate::federation::data::DataKind::WebRtc {
-                            sessions.note_direct_success(dest_root.id);
+                            sessions.note_direct_success(dest_root.id, true);
                         }
                         sessions.restore(dest_root.id, session);
                         *copied = base.saturating_add(total_written);
@@ -1129,7 +1356,7 @@ async fn copy_one_data(
                         offset: at,
                         upload_id: Some(upload_id),
                     }) if session.kind() == crate::federation::data::DataKind::WebRtc => {
-                        sessions.note_stall(dest_root.id);
+                        sessions.note_stall(dest_root.id, true);
                         tracing::warn!(
                             path = %dest_relative,
                             offset = at,
@@ -1147,7 +1374,7 @@ async fn copy_one_data(
                         resume = Some(upload_id);
                     }
                     Err(error) => {
-                        sessions.disable_rtc(dest_root.id);
+                        sessions.disable_rtc(dest_root.id, true);
                         sessions.note_http_fallback();
                         if matches!(
                             &error,
@@ -1164,7 +1391,7 @@ async fn copy_one_data(
     }
 
     if source_root.is_remote() {
-        if !sessions.ensure(source_root, false).await {
+        if !Box::pin(sessions.ensure(source_root, false)).await {
             return Ok(None);
         }
         let Some(mut session) = sessions.take(source_root.id) else {
@@ -1210,7 +1437,7 @@ async fn copy_one_data(
                 Ok(written) => {
                     if written != size {
                         writer.abort().await;
-                        sessions.disable_rtc(source_root.id);
+                        sessions.disable_rtc(source_root.id, false);
                         sessions.note_http_fallback();
                         tracing::warn!(
                             path = %source_relative,
@@ -1221,7 +1448,7 @@ async fn copy_one_data(
                         return Ok(None);
                     }
                     if session.kind() == crate::federation::data::DataKind::WebRtc {
-                        sessions.note_direct_success(source_root.id);
+                        sessions.note_direct_success(source_root.id, false);
                     }
                     sessions.restore(source_root.id, session);
                     writer.written = written;
@@ -1250,7 +1477,7 @@ async fn copy_one_data(
                 }
                 Err(error) => {
                     writer.abort().await;
-                    sessions.disable_rtc(source_root.id);
+                    sessions.disable_rtc(source_root.id, false);
                     sessions.note_http_fallback();
                     if matches!(
                         &error,
@@ -1308,6 +1535,11 @@ async fn copy_one(
     .is_some()
     {
         return Ok(());
+    }
+    if (source_root.is_remote() || dest_root.is_remote())
+        && ctx.current_phase().is_none_or(|phase| phase == "probe")
+    {
+        ctx.set_transport(Some("http"), "selected", None);
     }
     let base = *copied;
     if dest_root.is_remote() {
@@ -1581,7 +1813,18 @@ pub(crate) async fn run(
 
     let total_bytes: u64 = entries.iter().map(|entry| entry.size).sum();
     let instance_id = state.db.federation_instance_id().await.unwrap_or_default();
-    let mut sessions = DataSessions::new(Arc::clone(&state), user_id, instance_id, total_bytes);
+    if source_root.is_remote() || dest_root.is_remote() {
+        ctx.set_transport(None, "probe", None);
+    } else {
+        ctx.set_transport(Some("local"), "transfer", None);
+    }
+    let mut sessions = DataSessions::new(
+        Arc::clone(&state),
+        user_id,
+        instance_id,
+        total_bytes,
+        ctx.clone(),
+    );
     let total = entries.len();
     let mut copied = 0_u64;
     let mut done = 0_usize;

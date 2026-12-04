@@ -674,20 +674,25 @@ pub async fn transport(
             })
         })
         .collect();
-    let failures: Vec<Value> = state
-        .data_direct_failures
+    let decisions: Vec<Value> = state
+        .data_path_cache
         .lock()
         .iter()
-        .map(|(root_id, at)| {
+        .map(|((root_id, for_write), decision)| {
             json!({
                 "root": root_id,
-                "age_seconds": at.elapsed().as_secs(),
+                "direction": if *for_write { "upload" } else { "download" },
+                "selected": if decision.use_rtc { "webrtc" } else { "relay" },
+                "reason": decision.reason,
+                "rtc_mbps": decision.rtc_mbps,
+                "relay_mbps": decision.relay_mbps,
+                "age_seconds": decision.measured_at.elapsed().as_secs(),
             })
         })
         .collect();
     Ok(Json(json!({
         "stats": &*stats,
         "pool": pool,
-        "direct_failures": failures,
+        "decisions": decisions,
     })))
 }

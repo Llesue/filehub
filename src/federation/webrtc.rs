@@ -377,6 +377,44 @@ pub async fn connect(
     Ok(Some(link_ptr))
 }
 
+/// Relay one SDP offer to a peer and return its answer. Used by public-share
+/// signaling: the share instance keeps the delegated federation token, while
+/// the browser gets only the negotiated data channel to the origin.
+pub async fn relay_offer(
+    base: &str,
+    token: &str,
+    grant: i64,
+    offer: &Value,
+) -> Result<Value, AppError> {
+    let url =
+        signaling_url(base, grant).ok_or_else(|| AppError::bad_request("unsupported peer URL"))?;
+    let mut request = url
+        .into_client_request()
+        .map_err(|_| AppError::bad_request("invalid webrtc URL"))?;
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {token}")
+            .parse()
+            .map_err(|_| AppError::TokenRevoked)?,
+    );
+    let mut socket =
+        tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
+            .await
+            .map_err(|_| AppError::RemoteTimeout)?
+            .map(|(socket, _)| socket)
+            .map_err(|_| AppError::RemoteOffline)?;
+    signal_send(&mut socket, json!({ "type": "offer", "sdp": offer })).await?;
+    let answer = signal_recv(&mut socket).await?;
+    let _ = socket.close(None).await;
+    if answer.get("type").and_then(Value::as_str) == Some("error") {
+        return Err(AppError::RemoteUnsupported);
+    }
+    if answer.get("type").and_then(Value::as_str) != Some("answer") {
+        return Err(AppError::RemoteOffline);
+    }
+    Ok(answer)
+}
+
 /// Keep the peer connection alive for as long as the data link exists.
 struct RtcBridge {
     link: RtcLink,

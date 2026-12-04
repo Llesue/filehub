@@ -1,4 +1,10 @@
-import { finishProgress, hideProgress, startProgress, updateProgress } from './progress';
+import {
+  finishProgress,
+  hideProgress,
+  setProgressTransport,
+  startProgress,
+  updateProgress,
+} from './progress';
 
 interface SaveFilePickerOptions {
   suggestedName?: string;
@@ -340,6 +346,7 @@ export interface WebRtcUploadOptions {
   file: File;
   csrf: string;
   title: string;
+  uploadId?: string;
   onFallback?: () => void;
 }
 
@@ -369,8 +376,8 @@ function uploadResumeKey(options: WebRtcUploadOptions): string {
 export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boolean> {
   if (typeof RTCPeerConnection !== 'function') return false;
   const resumeKey = uploadResumeKey(options);
-  const previousUpload = localStorage.getItem(resumeKey);
-  startProgress(options.title, 1, options.file.name);
+  const previousUpload = options.uploadId ?? localStorage.getItem(resumeKey);
+  startProgress(options.title, 1, options.file.name, 'webrtc', 'connect');
   updateProgress(0, options.file.name, 1, 0, options.file.size);
 
   let socket: WebSocket | null = null;
@@ -424,6 +431,7 @@ export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boo
     if (answer.type !== 'answer' || !isObject(answer.sdp)) throw new Error('rtc rejected');
     await peer.setRemoteDescription(answer.sdp as unknown as RTCSessionDescriptionInit);
     await waitChannelOpen(channel, 10000);
+    setProgressTransport('webrtc', 'selected');
 
     const readyUpload = await queue.next(15000);
     if (typeof readyUpload !== 'string') throw new Error('invalid upload ready');
@@ -467,5 +475,320 @@ export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boo
   } finally {
     peer?.close();
     socket?.close();
+  }
+}
+
+export interface BestDownloadOptions {
+  title: string;
+  name: string;
+  size: number;
+  fallbackUrl: string;
+  rootId?: number;
+  path?: string;
+  csrf?: string;
+  shareToken?: string;
+  shareTicket?: string;
+  sharePath?: string;
+}
+
+interface RtcStream {
+  peer: RTCPeerConnection;
+  socket: WebSocket;
+  channel: RTCDataChannel;
+  queue: ChannelQueue;
+  expected: number;
+  mode: 'local' | 'remote';
+  grant?: number;
+  remotePath?: string;
+}
+
+async function openRtcDownload(options: BestDownloadOptions, offset: number): Promise<RtcStream> {
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  let url: string;
+  if (options.shareToken) {
+    const query = new URLSearchParams();
+    if (options.sharePath !== undefined) query.set('path', options.sharePath);
+    if (options.shareTicket) query.set('ticket', options.shareTicket);
+    url = `${scheme}//${location.host}/api/v1/public/shares/${encodeURIComponent(options.shareToken)}/rtc?${query.toString()}`;
+  } else {
+    url = `${scheme}//${location.host}/api/v1/rtc`;
+  }
+  const socket = new WebSocket(url);
+  socket.binaryType = 'arraybuffer';
+  await waitSocketOpen(socket, 8000);
+  if (!options.shareToken) {
+    socket.send(
+      JSON.stringify({
+        type: 'init',
+        csrf: options.csrf,
+        root: options.rootId,
+        path: options.path,
+      }),
+    );
+  } else {
+    socket.send(JSON.stringify({ type: 'init' }));
+  }
+  const ready = await nextSocketJson(socket, 10000);
+  if (ready.type === 'error') throw new Error('rtc init rejected');
+  if (ready.type !== 'ready') throw new Error('rtc init failed');
+  const stun = Array.isArray(ready.stun)
+    ? ready.stun.filter((value): value is string => typeof value === 'string')
+    : [];
+  const mode = ready.mode === 'remote' ? 'remote' : 'local';
+  const grant = typeof ready.grant === 'number' ? ready.grant : undefined;
+  const remotePath = typeof ready.path === 'string' ? ready.path : undefined;
+
+  const peer = new RTCPeerConnection({ iceServers: iceServers(stun) });
+  const channel = peer.createDataChannel('filehub-browser', { ordered: true });
+  channel.binaryType = 'arraybuffer';
+  const queue = new ChannelQueue();
+  channel.addEventListener('message', (event: MessageEvent<string | ArrayBuffer>) => {
+    queue.push(event.data);
+  });
+  channel.addEventListener('close', () => queue.close());
+  channel.addEventListener('error', () => queue.close());
+
+  try {
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+    await waitIceGathering(peer, 4000);
+    if (!peer.localDescription) throw new Error('no local description');
+    socket.send(JSON.stringify({ type: 'offer', sdp: peer.localDescription }));
+    const answer = await nextSocketJson(socket, 10000);
+    if (answer.type !== 'answer' || !isObject(answer.sdp)) throw new Error('rtc rejected');
+    await peer.setRemoteDescription(answer.sdp as unknown as RTCSessionDescriptionInit);
+    await waitChannelOpen(channel, 10000);
+
+    if (mode === 'remote') {
+      if (grant === undefined || remotePath === undefined) throw new Error('rtc grant missing');
+      channel.send(JSON.stringify({ type: 'read', grant, path: remotePath, offset }));
+    } else {
+      channel.send(JSON.stringify({ type: 'read', offset }));
+    }
+    const open = await queue.next(15000);
+    if (typeof open !== 'string') throw new Error('invalid open frame');
+    const openValue = toJson(JSON.parse(open));
+    if (openValue.type === 'error') throw new Error('read rejected');
+    if (openValue.type !== 'open') throw new Error('invalid open frame');
+    const expected =
+      typeof openValue.size === 'number' ? openValue.size : Math.max(0, options.size - offset);
+    return { peer, socket, channel, queue, expected, mode, grant, remotePath };
+  } catch (error) {
+    peer.close();
+    socket.close();
+    throw error;
+  }
+}
+
+function closeRtc(stream: RtcStream | null): void {
+  if (!stream) return;
+  try {
+    stream.channel.close();
+  } catch {
+    // already closed
+  }
+  stream.peer.close();
+  stream.socket.close();
+}
+
+async function pumpHttp(
+  url: string,
+  writable: WritableFileStream,
+  start: number,
+  total: number,
+  maxBytes: number | null,
+  detail: string,
+): Promise<{ offset: number; rate: number }> {
+  const headers: Record<string, string> = {};
+  if (start > 0) headers.Range = `bytes=${start}-`;
+  const response = await fetch(url, { headers });
+  if (!response.ok || !response.body) throw new Error('download failed');
+  const reader = response.body.getReader();
+  let skip = response.status === 200 ? start : 0;
+  let received = 0;
+  const started = performance.now();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    let chunk = value;
+    if (skip > 0) {
+      if (chunk.byteLength <= skip) {
+        skip -= chunk.byteLength;
+        continue;
+      }
+      chunk = chunk.slice(skip);
+      skip = 0;
+    }
+    await writable.write(chunk);
+    received += chunk.byteLength;
+    updateProgress(0, detail, 1, start + received, total);
+    if (maxBytes !== null && received >= maxBytes) {
+      await reader.cancel();
+      break;
+    }
+    if (total > 0 && start + received >= total) break;
+  }
+  const seconds = (performance.now() - started) / 1000;
+  return {
+    offset: start + received,
+    rate: seconds > 0 ? received / seconds : 0,
+  };
+}
+
+async function pumpRtc(
+  stream: RtcStream,
+  writable: WritableFileStream,
+  start: number,
+  total: number,
+  warmup: number,
+  maxBytes: number | null,
+  detail: string,
+): Promise<{ offset: number; rate: number }> {
+  let received = 0;
+  let measured = 0;
+  let measureStart = 0;
+  for (;;) {
+    const message = await stream.queue.next(60000);
+    if (typeof message === 'string') {
+      const value = toJson(JSON.parse(message));
+      if (value.type === 'end') break;
+      if (value.type === 'error') throw new Error('stream rejected');
+      continue;
+    }
+    const chunk = new Uint8Array(message);
+    await writable.write(chunk);
+    received += chunk.byteLength;
+    updateProgress(0, detail, 1, start + received, total);
+    if (received <= warmup) continue;
+    if (measureStart === 0) measureStart = performance.now();
+    measured += chunk.byteLength;
+    if (maxBytes !== null && received >= maxBytes) break;
+    if (total > 0 && start + received >= total) break;
+  }
+  const seconds = measureStart > 0 ? (performance.now() - measureStart) / 1000 : 0;
+  return {
+    offset: start + received,
+    rate: seconds > 0 ? measured / seconds : 0,
+  };
+}
+
+/**
+ * Download through the fastest measured path. HTTP is always the baseline:
+ * the first probe window is read over HTTP, and WebRTC is only opened when
+ * HTTP is slow. WebRTC must then beat the HTTP sample by 1.3x; otherwise the
+ * partial file is resumed over HTTP. If File System Access is unavailable the
+ * caller keeps the native browser download.
+ */
+export async function downloadWithBestTransport(options: BestDownloadOptions): Promise<boolean> {
+  const picker = (window as unknown as { showSaveFilePicker?: ShowSaveFilePicker })
+    .showSaveFilePicker;
+  if (!picker || typeof RTCPeerConnection !== 'function') return false;
+
+  let handle: FileHandle;
+  let writable: WritableFileStream;
+  try {
+    handle = await picker.call(window, { suggestedName: options.name });
+    writable = await handle.createWritable();
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return true;
+    return false;
+  }
+
+  startProgress(options.title, 1, options.name);
+  updateProgress(0, options.name, 1, 0, options.size);
+  setProgressTransport(null, 'probe');
+
+  let offset = 0;
+  let stream: RtcStream | null = null;
+  try {
+    if (options.size === 0) {
+      await writable.close();
+      finishProgress();
+      return true;
+    }
+    const probe = Math.min(8 * 1024 * 1024, Math.max(2 * 1024 * 1024, Math.floor(options.size / 8)));
+    let httpRate = 0;
+    setProgressTransport('http', 'probe');
+    try {
+      const sampled = await pumpHttp(
+        options.fallbackUrl,
+        writable,
+        offset,
+        options.size,
+        probe,
+        options.name,
+      );
+      offset = sampled.offset;
+      httpRate = sampled.rate;
+    } catch {
+      // HTTP failed before the probe; WebRTC may still work.
+      httpRate = 0;
+    }
+
+    const httpFast = httpRate >= 30 * 1024 * 1024;
+    const small = options.size < 32 * 1024 * 1024;
+    if (offset >= options.size || httpFast || small) {
+      setProgressTransport('http', 'selected');
+      if (offset < options.size) {
+        await pumpHttp(options.fallbackUrl, writable, offset, options.size, null, options.name);
+      }
+      await writable.close();
+      finishProgress();
+      return true;
+    }
+
+    setProgressTransport('webrtc', 'connect');
+    stream = await openRtcDownload(options, offset);
+    setProgressTransport('webrtc', 'probe');
+    const warmup = Math.min(1024 * 1024, Math.floor(options.size / 16));
+    const sampled = await pumpRtc(
+      stream,
+      writable,
+      offset,
+      options.size,
+      warmup,
+      warmup + probe,
+      options.name,
+    );
+    offset = sampled.offset;
+    const advantage = httpRate > 0 ? httpRate * 1.3 : 0;
+    const direct =
+      sampled.rate >= 10 * 1024 * 1024 && (httpRate === 0 || sampled.rate >= advantage);
+    if (direct) {
+      setProgressTransport('webrtc', 'selected');
+      if (offset < options.size) {
+        await pumpRtc(stream, writable, offset, options.size, 0, null, options.name);
+      }
+      closeRtc(stream);
+      stream = null;
+      await writable.close();
+      finishProgress();
+      return true;
+    }
+
+    closeRtc(stream);
+    stream = null;
+    setProgressTransport('http', 'fallback', 'webrtc_not_faster');
+    if (offset < options.size) {
+      await pumpHttp(options.fallbackUrl, writable, offset, options.size, null, options.name);
+    }
+    await writable.close();
+    finishProgress();
+    return true;
+  } catch {
+    closeRtc(stream);
+    setProgressTransport('http', 'fallback', 'webrtc_failed');
+    try {
+      if (offset < options.size) {
+        await pumpHttp(options.fallbackUrl, writable, offset, options.size, null, options.name);
+      }
+      await writable.close();
+      finishProgress();
+      return true;
+    } catch {
+      hideProgress();
+      await writable.abort().catch(() => undefined);
+      return false;
+    }
   }
 }

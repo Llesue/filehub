@@ -132,6 +132,15 @@ pub struct PooledDataSession {
     pub idle_since: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub struct DirectPathDecision {
+    pub use_rtc: bool,
+    pub rtc_mbps: f64,
+    pub relay_mbps: f64,
+    pub reason: &'static str,
+    pub measured_at: Instant,
+}
+
 #[derive(Debug, Default, serde::Serialize)]
 pub struct TransportStats {
     pub rtc_attempts: u64,
@@ -139,6 +148,9 @@ pub struct TransportStats {
     pub probe_passed: u64,
     pub probe_slow: u64,
     pub probe_failed: u64,
+    pub rtc_selected: u64,
+    pub relay_selected: u64,
+    pub cache_hits: u64,
     pub midstream_stalls: u64,
     pub ws_fallbacks: u64,
     pub http_fallbacks: u64,
@@ -191,9 +203,10 @@ pub struct AppState {
     /// Idle data sessions keyed by (user_id, root_id). A session is exclusive
     /// while checked out, so there is at most one pooled entry per root.
     pub data_pool: Mutex<HashMap<(i64, i64), PooledDataSession>>,
-    /// Roots whose direct path recently failed or was too slow. Keyed by root
-    /// id, with the instant of the last failure.
-    pub data_direct_failures: Mutex<HashMap<i64, Instant>>,
+    /// Measured direct-vs-relay decisions keyed by (root_id, for_write).
+    /// Successful and slow measurements share the same short TTL so a job
+    /// does not repeat an expensive probe on every file.
+    pub data_path_cache: Mutex<HashMap<(i64, bool), DirectPathDecision>>,
     pub transport_stats: Mutex<TransportStats>,
     /// Cached explicit index policies; invalidated on every policy mutation.
     pub policy_cache: Mutex<Option<Vec<crate::db::IndexPolicyRecord>>>,
@@ -377,7 +390,7 @@ impl AppState {
             presence_unsupported: Mutex::new(std::collections::HashSet::new()),
             presence_peers: Mutex::new(HashMap::new()),
             data_pool: Mutex::new(HashMap::new()),
-            data_direct_failures: Mutex::new(HashMap::new()),
+            data_path_cache: Mutex::new(HashMap::new()),
             transport_stats: Mutex::new(TransportStats::default()),
             policy_cache: Mutex::new(None),
             shutdown,

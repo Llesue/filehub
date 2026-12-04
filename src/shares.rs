@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -1512,6 +1513,220 @@ pub async fn download(
             .publish_share("share.downloaded", share.id, activity);
     }
     crate::files::serve_file(&headers, &resolved.absolute, false).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShareRtcQuery {
+    path: Option<String>,
+    ticket: Option<String>,
+}
+
+/// Public-share direct download. The browser negotiates a data channel with
+/// the instance that actually owns the bytes:
+///
+/// - local share: the share instance streams the file itself;
+/// - remote/multi-hop share: the share instance asks the origin for a
+///   share-scoped delegated token and relays only the SDP. The data channel is
+///   browser <-> origin, so the share instance is not in the payload path.
+pub async fn rtc(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+    Query(query): Query<ShareRtcQuery>,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, AppError> {
+    let share = load_public_share(&state, &token).await?;
+    require_ticket(&state, &share, &headers, query.ticket.as_deref())?;
+    check_public_rate(&state, &share, &headers)?;
+    if !state.settings().settings.federation.public_share_direct {
+        return Err(AppError::RemoteUnsupported);
+    }
+    if share.kind == "collection" {
+        return Err(AppError::NotFound);
+    }
+    let path = query.path.unwrap_or_default();
+    ensure_public_path(&share, &path)?;
+    Ok(upgrade.on_upgrade(move |socket| share_rtc_session(state, share, path, socket)))
+}
+
+async fn share_rtc_session(state: Arc<AppState>, share: Share, path: String, socket: WebSocket) {
+    let mut signal = crate::federation::data::ServerWsLink::new(socket);
+    let stun = state.settings().settings.federation.stun_servers.clone();
+    let Some(init) = crate::browser_rtc::recv_json(&mut signal, Duration::from_secs(15)).await
+    else {
+        return;
+    };
+    if init.get("type").and_then(Value::as_str) != Some("init") {
+        crate::browser_rtc::fail(&mut signal, &AppError::bad_request("expected init")).await;
+        return;
+    }
+    if let Some((root, base)) = match remote_share_source(&state, &share).await {
+        Ok(value) => value,
+        Err(error) => {
+            crate::browser_rtc::fail(&mut signal, &error).await;
+            return;
+        }
+    } {
+        let remote_path = match share_remote_path(&base, &path) {
+            Ok(path) => path,
+            Err(error) => {
+                crate::browser_rtc::fail(&mut signal, &error).await;
+                return;
+            }
+        };
+        let size =
+            match crate::federation::proxy::stat(&state, share.creator_id, &root, &remote_path)
+                .await
+            {
+                Ok(Json(value)) => value
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+                Err(error) => {
+                    crate::browser_rtc::fail(&mut signal, &error).await;
+                    return;
+                }
+            };
+        let mount = match state
+            .db
+            .federation_mount_by_root(root.id, share.creator_id)
+            .await
+        {
+            Ok(Some(mount)) => mount,
+            _ => {
+                crate::browser_rtc::fail(&mut signal, &AppError::GrantRevoked).await;
+                return;
+            }
+        };
+        if !mount.allow_chain_share {
+            crate::browser_rtc::fail(&mut signal, &AppError::ChainSharingDisabled).await;
+            return;
+        }
+        let (client, _) =
+            match crate::federation::mounts::client_for_root(&state, share.creator_id, root.id)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    crate::browser_rtc::fail(&mut signal, &error).await;
+                    return;
+                }
+            };
+        let peer_instance = format!("share-{}", auth::random_token(12));
+        let direct = match client.direct_session(mount.grant_id, &peer_instance).await {
+            Ok(value) => value,
+            Err(error) => {
+                crate::browser_rtc::fail(&mut signal, &error.into_app()).await;
+                return;
+            }
+        };
+        let (Some(url), Some(token), Some(grant)) = (
+            direct.get("url").and_then(Value::as_str),
+            direct.get("token").and_then(Value::as_str),
+            direct.get("grant").and_then(Value::as_i64),
+        ) else {
+            crate::browser_rtc::fail(&mut signal, &AppError::RemoteUnsupported).await;
+            return;
+        };
+        if !crate::browser_rtc::send(
+            &mut signal,
+            json!({
+                "type": "ready",
+                "mode": "remote",
+                "size": size,
+                "stun": stun,
+                "grant": grant,
+                "path": remote_path,
+                "transport": "webrtc",
+            }),
+        )
+        .await
+        {
+            return;
+        }
+        let Some(offer) = crate::browser_rtc::recv_json(&mut signal, Duration::from_secs(15)).await
+        else {
+            return;
+        };
+        if offer.get("type").and_then(Value::as_str) != Some("offer") {
+            crate::browser_rtc::fail(&mut signal, &AppError::bad_request("expected offer")).await;
+            return;
+        }
+        let sdp = offer.get("sdp").cloned().unwrap_or(Value::Null);
+        match crate::federation::webrtc::relay_offer(url, token, grant, &sdp).await {
+            Ok(answer) => {
+                let _ = crate::browser_rtc::send(
+                    &mut signal,
+                    json!({ "type": "answer", "sdp": answer.get("sdp").cloned().unwrap_or(Value::Null) }),
+                )
+                .await;
+            }
+            Err(error) => {
+                crate::browser_rtc::fail(&mut signal, &error).await;
+            }
+        }
+        return;
+    }
+
+    if !share.is_dir {
+        crate::browser_rtc::fail(&mut signal, &AppError::NotFound).await;
+        return;
+    }
+    let resolved = if share.is_dir {
+        match resolve_share_path(&share, &path).await {
+            Ok(value) => value,
+            Err(error) => {
+                crate::browser_rtc::fail(&mut signal, &error).await;
+                return;
+            }
+        }
+    } else if path.is_empty() {
+        pathresolver::ResolvedPath {
+            root: Root {
+                id: 0,
+                user_id: 0,
+                real_path: share.real_path.clone(),
+                alias: "share".to_owned(),
+                read_only: share.read_only,
+                sort_order: 0,
+                kind: "local".to_owned(),
+                mount_id: None,
+            },
+            relative: String::new(),
+            absolute: PathBuf::from(&share.real_path),
+            access_read_only: share.read_only,
+        }
+    } else {
+        crate::browser_rtc::fail(&mut signal, &AppError::NotFound).await;
+        return;
+    };
+    let metadata = match tokio::fs::metadata(&resolved.absolute).await {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => {
+            crate::browser_rtc::fail(&mut signal, &AppError::NotFound).await;
+            return;
+        }
+    };
+    let size = metadata.len();
+    if !crate::browser_rtc::send(
+        &mut signal,
+        json!({
+            "type": "ready",
+            "mode": "local",
+            "size": size,
+            "stun": stun,
+            "transport": "webrtc",
+        }),
+    )
+    .await
+    {
+        return;
+    }
+    let Some((peer, mut data)) = crate::browser_rtc::negotiate(&mut signal, &stun).await else {
+        return;
+    };
+    let _ = crate::browser_rtc::browser_download(&mut data, &resolved.absolute, size).await;
+    peer.close().await;
 }
 
 pub async fn events(

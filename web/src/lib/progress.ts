@@ -2,6 +2,15 @@ import { get, writable } from 'svelte/store';
 import { language, t } from './i18n';
 
 export type ProgressStatus = 'running' | 'done' | 'error';
+export type TransportKind = 'local' | 'http' | 'webrtc';
+export type TransferPhase =
+  | 'probe'
+  | 'connect'
+  | 'selected'
+  | 'transfer'
+  | 'fallback'
+  | 'done'
+  | 'error';
 
 export interface ProgressState {
   visible: boolean;
@@ -16,6 +25,9 @@ export interface ProgressState {
   bytesPerSecond: number;
   sampleBytes: number;
   sampleAt: number;
+  transport: TransportKind | null;
+  phase: TransferPhase;
+  fallbackReason: string;
 }
 
 const initial: ProgressState = {
@@ -31,11 +43,20 @@ const initial: ProgressState = {
   bytesPerSecond: 0,
   sampleBytes: 0,
   sampleAt: 0,
+  transport: null,
+  phase: 'transfer',
+  fallbackReason: '',
 };
 
 export const progress = writable<ProgressState>(initial);
 
-export function startProgress(title: string, total = 0, detail = ''): void {
+export function startProgress(
+  title: string,
+  total = 0,
+  detail = '',
+  transport: TransportKind | null = null,
+  phase: TransferPhase = 'transfer',
+): void {
   progress.set({
     visible: true,
     title,
@@ -49,11 +70,27 @@ export function startProgress(title: string, total = 0, detail = ''): void {
     bytesPerSecond: 0,
     sampleBytes: 0,
     sampleAt: 0,
+    transport,
+    phase,
+    fallbackReason: '',
   });
 }
 
 export function setProgressCancel(onCancel: (() => void) | null): void {
   progress.update((value) => ({ ...value, onCancel }));
+}
+
+export function setProgressTransport(
+  transport: TransportKind | null,
+  phase: TransferPhase,
+  fallbackReason = '',
+): void {
+  progress.update((value) => ({
+    ...value,
+    transport,
+    phase,
+    fallbackReason: phase === 'fallback' ? fallbackReason : '',
+  }));
 }
 
 export function updateProgress(
@@ -95,12 +132,19 @@ export function updateProgress(
 }
 
 export function finishProgress(detail = t(get(language), '完成')): void {
-  progress.update((value) => ({ ...value, current: value.total, detail, status: 'done' }));
+  progress.update((value) => ({
+    ...value,
+    current: value.total,
+    bytesDone: value.bytesTotal > 0 ? value.bytesTotal : value.bytesDone,
+    detail,
+    status: 'done',
+    phase: 'done',
+  }));
   setTimeout(() => progress.set(initial), 1800);
 }
 
 export function failProgress(detail: string): void {
-  progress.update((value) => ({ ...value, detail, status: 'error' }));
+  progress.update((value) => ({ ...value, detail, status: 'error', phase: 'error' }));
   setTimeout(() => progress.set(initial), 4000);
 }
 

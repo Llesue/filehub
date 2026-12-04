@@ -8,8 +8,7 @@
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import AccountDialog from './lib/components/AccountDialog.svelte';
   import NoticeDialog from './lib/components/NoticeDialog.svelte';
-  import ProgressPanel from './lib/components/ProgressPanel.svelte';
-  import UploadPanel from './lib/components/UploadPanel.svelte';
+  import TransferStatusCard from './lib/components/TransferStatusCard.svelte';
   import ToastPanel from './lib/components/ToastPanel.svelte';
   import AdminPage from './lib/components/AdminPage.svelte';
   import AuditPage from './lib/components/AuditPage.svelte';
@@ -40,7 +39,7 @@
   import { branding, brandMark, loadBranding } from './lib/branding';
   import { playAudio, type AudioTrack } from './lib/audio';
   import { uploadManager } from './lib/uploads.svelte';
-  import { downloadViaWebRtc, uploadViaWebRtc } from './lib/webrtcDownload';
+  import { downloadWithBestTransport } from './lib/webrtcDownload';
   import { resolveViewPreference, type FileView } from './lib/viewPref';
   import { connectEvents, disconnectEvents, realtimeActive, realtimeEvent } from './lib/events';
   import {
@@ -53,6 +52,7 @@
     failProgress,
     finishProgress,
     setProgressCancel,
+    setProgressTransport,
     startProgress,
     updateProgress,
   } from './lib/progress';
@@ -187,8 +187,6 @@
 
   let fileInput = $state<HTMLInputElement | null>(null);
   let folderInput = $state<HTMLInputElement | null>(null);
-  const webRtcUploadSupported =
-    typeof window !== 'undefined' && typeof RTCPeerConnection === 'function';
   const rtcMinBytes = 8 * 1024 * 1024;
   const shareToken = (() => {
     const match = window.location.pathname.match(/^\/s\/([^/]+)/);
@@ -1196,6 +1194,8 @@
           t($language, '{kind}任务', { kind: jobKindLabel(job.kind) }),
           100,
           t($language, '正在恢复任务…'),
+          null,
+          'probe',
         );
         try {
           await waitForTransferJob(job.id);
@@ -3852,11 +3852,16 @@
       for (;;) {
         const job = await api.job(jobId);
         const detail =
-          job.bytes_total > 0
-            ? `${formatSize(job.bytes_done)} / ${formatSize(job.bytes_total)}`
-            : job.status === 'running'
-              ? t($language, '处理中…')
-              : t($language, '排队中…');
+          job.total > 0
+            ? t($language, '第 {index} / {total} 项', {
+                index: Math.min(job.progress + 1, job.total),
+                total: job.total,
+              })
+            : job.bytes_total > 0
+              ? `${formatSize(job.bytes_done)} / ${formatSize(job.bytes_total)}`
+              : job.status === 'running'
+                ? t($language, '处理中…')
+                : t($language, '排队中…');
         const percent =
           job.bytes_total > 0
             ? Math.min(100, Math.round((job.bytes_done / job.bytes_total) * 100))
@@ -3864,6 +3869,13 @@
               ? Math.min(100, Math.round((job.progress / job.total) * 100))
               : 0;
         updateProgress(percent, detail, 100, job.bytes_done, job.bytes_total);
+        if (job.transport && job.phase) {
+          setProgressTransport(
+            job.transport,
+            job.phase,
+            job.fallback_reason ?? '',
+          );
+        }
         if (job.status === 'completed') {
           const result = (job.result as TransferJobResult | null) ?? null;
           if (result?.failed) {
@@ -3918,12 +3930,17 @@
       showNotice(t($language, '不能把目录移动到它自己里面。'), 'warning', t($language, '移动失败'));
       return;
     }
+    const remoteMove =
+      roots.some((item) => item.id === payload.rootId && item.kind === 'remote') ||
+      roots.some((item) => item.id === destRoot && item.kind === 'remote');
     startProgress(
       t($language, '移动文件'),
       payload.paths.length,
       payload.paths.length === 1
         ? (payload.names[0] ?? '')
         : t($language, '已选 {count} 项', { count: payload.paths.length }),
+      remoteMove ? null : 'local',
+      remoteMove ? 'probe' : 'transfer',
     );
     try {
       const job = await api.transferJob(
@@ -3988,9 +4005,15 @@
     const sourcePath = currentPath;
     const startedAt = Date.now();
     const totalBytes = pending.entries.reduce((sum, entry) => sum + entry.size, 0);
+    const remoteTransfer =
+      roots.some((item) => item.id === rootId && item.kind === 'remote') ||
+      roots.some((item) => item.id === destRoot && item.kind === 'remote');
     startProgress(
       pending.mode === 'copy' ? t($language, '复制文件') : t($language, '移动文件'),
       pending.entries.length,
+      '',
+      remoteTransfer ? null : 'local',
+      remoteTransfer ? 'probe' : 'transfer',
     );
     try {
       const job = await api.transferJob(
@@ -4081,7 +4104,7 @@
     const path = joinPath(currentPath, entry.name);
     const root = roots.find((item) => item.id === rootId);
     if (root?.kind !== 'remote' && entry.size >= rtcMinBytes) {
-      const handled = await downloadViaWebRtc({
+      const handled = await downloadWithBestTransport({
         rootId,
         path,
         name: entry.name,
@@ -4249,32 +4272,6 @@
     rootId: number,
     path: string,
   ): Promise<void> {
-    if (candidates.length === 1) {
-      const candidate = candidates[0];
-      const root = roots.find((item) => item.id === rootId);
-      if (
-        candidate &&
-        webRtcUploadSupported &&
-        root &&
-        root.kind !== 'remote' &&
-        candidate.relativePath === candidate.file.name &&
-        candidate.file.size >= rtcMinBytes
-      ) {
-        const used = await uploadViaWebRtc({
-          rootId,
-          path,
-          file: candidate.file,
-          csrf,
-          title: t($language, '上传文件'),
-        });
-        if (used) {
-          if (activeRootId === rootId && currentPath === path) {
-            await loadList(rootId, path);
-          }
-          return;
-        }
-      }
-    }
     filesError = '';
     uploadManager.enqueue(candidates, rootId, path);
   }
@@ -4973,6 +4970,7 @@
 
 {#if shareToken}
   <SharePage token={shareToken} />
+  <TransferStatusCard />
 {:else if loading}
   <div class="boot-screen" aria-label={t($language, '正在加载')}>
     <div class="boot-mark" aria-hidden="true">F</div>
@@ -6563,8 +6561,7 @@
   </div>
 
   <NoticeDialog />
-  <ProgressPanel />
-  <UploadPanel />
+  <TransferStatusCard />
   <ToastPanel />
 
   {#if searchModalOpen}

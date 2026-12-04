@@ -531,7 +531,25 @@ pub async fn serve_data(
     token_id: i64,
 ) {
     let mut active_upload: Option<String> = None;
+    let mut last_auth_check = std::time::Instant::now();
     loop {
+        if last_auth_check.elapsed() >= Duration::from_secs(30) {
+            let alive = state
+                .db
+                .federation_token_alive(token_id)
+                .await
+                .unwrap_or(false);
+            let revoked = state
+                .db
+                .federation_grant_revoked(grant, user_id)
+                .await
+                .unwrap_or(true);
+            if !alive || revoked {
+                tracing::info!(grant, user = user_id, "data session authorization ended");
+                break;
+            }
+            last_auth_check = std::time::Instant::now();
+        }
         let message = match tokio::time::timeout(Duration::from_secs(60), link.recv()).await {
             Ok(crate::federation::data::LinkMessage::Text(text)) => text,
             Ok(crate::federation::data::LinkMessage::Binary(_)) => continue,
@@ -941,9 +959,9 @@ async fn data_probe_upload(
     Ok(())
 }
 
-const CHUNK: usize = 16 * 1024;
-const PROBE_MAX_BYTES: u64 = 8 * 1024 * 1024;
-const PROBE_ZERO: [u8; CHUNK] = [0_u8; CHUNK];
+const CHUNK: usize = 64 * 1024;
+const PROBE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+static PROBE_ZERO: [u8; CHUNK] = [0_u8; CHUNK];
 
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 
@@ -1395,17 +1413,19 @@ pub struct DelegateRequest {
 /// peer introduced. The new grant is restricted to `path`, inherits the
 /// parent mode (the requested mode can only narrow it), and dies with the
 /// parent token/grant.
-async fn delegate(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(request): Json<DelegateRequest>,
-) -> Result<Json<Value>, AppError> {
-    let auth = authenticate(&state, &headers).await?;
-    let grant = auth.grant(&state, request.grant).await?.clone();
+async fn issue_delegated(
+    state: &Arc<AppState>,
+    auth: &PeerAuth,
+    grant: &FederationGrant,
+    path: &str,
+    peer_instance: &str,
+    ttl_seconds: Option<i64>,
+    mode: Option<&str>,
+) -> Result<Value, AppError> {
     if !grant.allow_chain_share {
         return Err(AppError::ChainSharingDisabled);
     }
-    let peer_instance = request.peer_instance.trim();
+    let peer_instance = peer_instance.trim();
     if peer_instance.is_empty() || peer_instance.len() > 128 {
         return Err(AppError::bad_request("invalid peer instance id"));
     }
@@ -1426,9 +1446,9 @@ async fn delegate(
     if root.is_remote() {
         return Err(AppError::RemoteUnsupported);
     }
-    let path = normalize_relative(request.path.as_deref().unwrap_or_default())?;
-    let read_only = grant.mode != "rw" || request.mode.as_deref() == Some("ro");
-    let resolved = resolve_grant(&state, &grant, &path, !read_only).await?;
+    let path = normalize_relative(path)?;
+    let read_only = grant.mode != "rw" || mode == Some("ro");
+    let resolved = resolve_grant(state, grant, &path, !read_only).await?;
     let mut chain = serde_json::from_str::<Vec<String>>(&grant.chain_path).unwrap_or_default();
     if chain.iter().any(|id| id == peer_instance) {
         return Err(AppError::ChainLoop);
@@ -1462,7 +1482,7 @@ async fn delegate(
             tracing::warn!(%error, "failed to create delegated grant");
             AppError::internal(error)
         })?;
-    let ttl = request.ttl_seconds.unwrap_or(3600).clamp(60, 7200);
+    let ttl = ttl_seconds.unwrap_or(3600).clamp(60, 7200);
     let expires_at = unix_now().saturating_add(ttl);
     let raw = format!("fhfed_{}", auth::random_token(32));
     let hash = auth::sha256_hex(&raw);
@@ -1492,12 +1512,36 @@ async fn delegate(
         peer = %peer_instance,
         "delegated direct grant issued"
     );
-    Ok(Json(json!({
+    Ok(json!({
         "token": raw,
         "grant": grant_id,
         "expires_at": expires_at,
         "mode": mode,
-    })))
+    }))
+}
+
+/// Mint a short-lived sub-grant and token for the instance that a chained
+/// peer introduced. The new grant is restricted to `path`, inherits the
+/// parent mode (the requested mode can only narrow it), and dies with the
+/// parent token/grant.
+async fn delegate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<DelegateRequest>,
+) -> Result<Json<Value>, AppError> {
+    let auth = authenticate(&state, &headers).await?;
+    let grant = auth.grant(&state, request.grant).await?.clone();
+    let value = issue_delegated(
+        &state,
+        &auth,
+        &grant,
+        request.path.as_deref().unwrap_or_default(),
+        &request.peer_instance,
+        request.ttl_seconds,
+        request.mode.as_deref(),
+    )
+    .await?;
+    Ok(Json(value))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1506,9 +1550,12 @@ pub struct DirectSessionRequest {
     peer_instance: String,
 }
 
-/// Middle-hop endpoint: the downstream peer asks for a direct token to the
-/// upstream instance. The middle instance uses its own mount token to mint a
-/// narrower grant upstream and returns that only to the caller.
+/// Resolve a direct session through an arbitrary number of middle hops.
+///
+/// A middle instance cannot mint the token itself if its own root is remote;
+/// it forwards the request to the next hop. The origin eventually mints a
+/// token scoped to the grant it was given, so the browser/downstream never
+/// receives a token broader than its original mount.
 async fn direct_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1516,8 +1563,8 @@ async fn direct_session(
 ) -> Result<Json<Value>, AppError> {
     let auth = authenticate(&state, &headers).await?;
     let grant = auth.grant(&state, request.grant).await?.clone();
-    if grant.chain_depth <= 0 {
-        return Err(AppError::bad_request("grant is not chained"));
+    if !grant.allow_chain_share {
+        return Err(AppError::ChainSharingDisabled);
     }
     let root = state
         .db
@@ -1526,7 +1573,24 @@ async fn direct_session(
         .map_err(AppError::internal)?
         .ok_or(AppError::GrantRevoked)?;
     if !root.is_remote() {
-        return Err(AppError::bad_request("grant is not remote"));
+        // The grant handed to the middle instance is already scoped to the
+        // mounted subtree, so the delegated grant must use the grant root as
+        // its root rather than resolving the mount path a second time.
+        let mut value = issue_delegated(
+            &state,
+            &auth,
+            &grant,
+            "",
+            &request.peer_instance,
+            Some(3600),
+            Some(&grant.mode),
+        )
+        .await?;
+        let url = request_origin_url(&headers)
+            .ok_or_else(|| AppError::bad_request("missing origin host"))?;
+        value["url"] = Value::String(url);
+        value["prefix"] = Value::String(String::new());
+        return Ok(Json(value));
     }
     let mount = state
         .db
@@ -1537,17 +1601,10 @@ async fn direct_session(
     if !mount.allow_chain_share {
         return Err(AppError::ChainSharingDisabled);
     }
-    let base = grant_base(&grant.real_path, &root.real_path).ok_or(AppError::GrantRevoked)?;
     let (client, _) =
         crate::federation::mounts::client_for_root(&state, grant.user_id, root.id).await?;
     let value = match client
-        .delegate(
-            mount.grant_id,
-            &base,
-            request.peer_instance.trim(),
-            3600,
-            &grant.mode,
-        )
+        .direct_session(mount.grant_id, request.peer_instance.trim())
         .await
     {
         Ok(value) => value,
@@ -1555,17 +1612,37 @@ async fn direct_session(
             tracing::warn!(
                 code = %error.code,
                 message = %error.message,
-                "upstream delegation failed"
+                "upstream direct-session failed"
             );
             return Err(error.into_app());
         }
     };
     Ok(Json(json!({
-        "url": mount.base_url,
+        "url": value.get("url").cloned().unwrap_or(Value::Null),
         "token": value.get("token").cloned().unwrap_or(Value::Null),
         "grant": value.get("grant").cloned().unwrap_or(Value::Null),
         "expires_at": value.get("expires_at").cloned().unwrap_or(Value::Null),
+        "prefix": value.get("prefix").cloned().unwrap_or(Value::String(String::new())),
     })))
+}
+
+fn request_origin_url(headers: &HeaderMap) -> Option<String> {
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))?
+        .to_str()
+        .ok()?
+        .trim();
+    if host.is_empty() || host.contains('/') || host.contains(' ') || host.contains('\\') {
+        return None;
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| *value == "http" || *value == "https")
+        .unwrap_or("http");
+    Some(format!("{proto}://{host}"))
 }
 
 pub async fn grants(

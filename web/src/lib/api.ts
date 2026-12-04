@@ -313,6 +313,9 @@ export interface JobInfo {
   total: number;
   bytes_done: number;
   bytes_total: number;
+  transport?: 'local' | 'http' | 'webrtc' | null;
+  phase?: 'probe' | 'connect' | 'selected' | 'transfer' | 'fallback' | 'done' | 'error' | null;
+  fallback_reason?: string | null;
   result: unknown;
   error: string | null;
   created_at: number;

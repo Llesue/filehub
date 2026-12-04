@@ -1143,9 +1143,13 @@ fn apply_mtime(path: &Path, modified: std::time::SystemTime) {
         #[cfg(windows)]
         let file = {
             use std::os::windows::fs::OpenOptionsExt;
+            // `set_times` needs FILE_WRITE_ATTRIBUTES; a read-only handle is
+            // rejected with PermissionDenied. FILE_FLAG_BACKUP_SEMANTICS lets
+            // the same call open directories.
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
             const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
             std::fs::OpenOptions::new()
-                .read(true)
+                .access_mode(FILE_WRITE_ATTRIBUTES)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(path)?
         };
@@ -1164,9 +1168,13 @@ pub fn set_mtime(path: &Path, modified: std::time::SystemTime) -> Result<(), App
     #[cfg(windows)]
     let file = {
         use std::os::windows::fs::OpenOptionsExt;
+        // A read-only handle lacks FILE_WRITE_ATTRIBUTES, so `set_times`
+        // fails with PermissionDenied. FILE_FLAG_BACKUP_SEMANTICS allows
+        // directories to be opened the same way.
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         std::fs::OpenOptions::new()
-            .read(true)
+            .access_mode(FILE_WRITE_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .map_err(io_error)?
@@ -2011,6 +2019,7 @@ mod dir_size_tests {
         assert!(capped.total <= full.total);
     }
 
+    #[cfg(unix)]
     #[test]
     fn dir_size_reports_logical_and_actual_for_hardlinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -2036,5 +2045,32 @@ mod dir_size_tests {
         assert_eq!(scan.total, 16_384);
         assert_eq!(scan.actual, 8192);
         assert_eq!(scan.hardlink_files, 2);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn dir_size_reports_logical_total_without_hardlink_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let payload = first.join("payload.bin");
+        std::fs::write(&payload, vec![3_u8; 8192]).unwrap();
+        std::fs::hard_link(&payload, second.join("payload.bin")).unwrap();
+
+        let cancel = CancellationToken::new();
+        let scan = dir_size_scan(
+            dir.path(),
+            &[],
+            &cancel,
+            true,
+            Duration::from_secs(60),
+            10_000,
+            &mut |_, _, _, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(scan.total, 16_384);
+        assert_eq!(scan.hardlink_files, 0);
     }
 }

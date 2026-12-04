@@ -84,6 +84,11 @@ pub struct Job {
     pub total: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    /// Data plane chosen for the current phase: `local`, `http`, `webrtc`.
+    pub transport: Option<String>,
+    /// `probe`, `connect`, `selected`, `transfer`, `fallback`, `done`, `error`.
+    pub phase: Option<String>,
+    pub fallback_reason: Option<String>,
     pub result: Option<Value>,
     pub error: Option<String>,
     pub created_at: i64,
@@ -123,6 +128,9 @@ impl Job {
             total: record.total.max(0) as usize,
             bytes_done: record.bytes_done.max(0) as u64,
             bytes_total: record.bytes_total.max(0) as u64,
+            transport: None,
+            phase: None,
+            fallback_reason: None,
             result: record
                 .result
                 .and_then(|raw| serde_json::from_str(&raw).ok()),
@@ -1178,6 +1186,32 @@ impl JobContext {
                 )
                 .await;
         });
+    }
+
+    /// Publish the data-plane phase without touching the persisted counters.
+    /// The UI polls this alongside bytes so copy/move can show the same
+    /// `HTTP/WebRTC` states as browser transfers.
+    pub fn set_transport(
+        &self,
+        transport: Option<&str>,
+        phase: &str,
+        fallback_reason: Option<&str>,
+    ) {
+        let mut inner = self.manager.inner.lock();
+        if let Some(job) = inner.jobs.get_mut(&self.id) {
+            job.transport = transport.map(str::to_owned);
+            job.phase = Some(phase.to_owned());
+            job.fallback_reason = fallback_reason.map(str::to_owned);
+        }
+    }
+
+    pub fn current_phase(&self) -> Option<String> {
+        self.manager
+            .inner
+            .lock()
+            .jobs
+            .get(&self.id)
+            .and_then(|job| job.phase.clone())
     }
 }
 
