@@ -44,18 +44,51 @@ export async function loadBranding(): Promise<void> {
       loaded: true,
     };
     branding.set(next);
-    applyFavicon(next.iconUrl);
+    void applyFavicon(next.iconUrl);
   } catch (error) {
     console.warn('failed to load branding', error);
   }
 }
 
-function applyFavicon(iconUrl: string | null): void {
+let faviconGeneration = 0;
+
+async function applyFavicon(iconUrl: string | null): Promise<void> {
+  const generation = ++faviconGeneration;
   let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (!link) {
     link = document.createElement('link');
     link.rel = 'icon';
     document.head.appendChild(link);
   }
+  link.type = iconUrl ? 'image/png' : 'image/svg+xml';
   link.href = iconUrl ?? '/favicon.svg';
+  if (!iconUrl) return;
+
+  try {
+    const image = new Image();
+    image.decoding = 'async';
+    image.src = iconUrl;
+    await image.decode();
+    if (generation !== faviconGeneration || !image.naturalWidth || !image.naturalHeight) {
+      return;
+    }
+
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const context = canvas.getContext('2d');
+    if (!context) return;
+
+    context.beginPath();
+    context.roundRect(0, 0, size, size, size * 0.16);
+    context.clip();
+    const scale = Math.max(size / image.naturalWidth, size / image.naturalHeight);
+    const width = image.naturalWidth * scale;
+    const height = image.naturalHeight * scale;
+    context.drawImage(image, (size - width) / 2, (size - height) / 2, width, height);
+    link.href = canvas.toDataURL('image/png');
+  } catch (error) {
+    console.warn('failed to render rounded favicon', error);
+  }
 }

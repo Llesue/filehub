@@ -11,7 +11,9 @@
   import { remoteLatency } from '../remoteLatency.svelte';
   import { relativeTimeParts } from '../time';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import Checkbox from './Checkbox.svelte';
   import Icon from './Icon.svelte';
+  import ModeSwitch from './ModeSwitch.svelte';
   import PencilHint from './PencilHint.svelte';
   import CollapseToggle from './CollapseToggle.svelte';
 
@@ -61,6 +63,11 @@
   type AvailableGrant = { id: number; label: string; mode: 'ro' | 'rw'; mounted: boolean; mount_id: number | null };
   let availableByGroup = $state<Record<string, AvailableGrant[]>>({});
   let attachBusy = $state(false);
+  let pendingMounts = $state<Record<number, boolean>>({});
+
+  function setMountPending(id: number, value: boolean): void {
+    pendingMounts = { ...pendingMounts, [id]: value };
+  }
   let expandedGroups = $state<Record<string, boolean>>({});
   let backdropPressed = $state(false);
 
@@ -352,8 +359,8 @@
     if (token) wizardToken = token[0];
   }
 
-  async function toggleMode(mount: RemoteMount): Promise<void> {
-    const next = mount.mode === 'rw' ? 'ro' : 'rw';
+  async function updateMode(mount: RemoteMount, next: 'ro' | 'rw'): Promise<void> {
+    if (mount.mode === next || pendingMounts[mount.id]) return;
     error = '';
     if (next === 'rw') {
       if (mount.state !== 'online') {
@@ -365,11 +372,18 @@
         return;
       }
     }
+    const previous = mount.mode;
+    setMountPending(mount.id, true);
+    mounts = mounts.map((item) => (item.id === mount.id ? { ...item, mode: next } : item));
     try {
       await api.remoteUpdateMountMode(mount.id, next, csrf);
-      mounts = mounts.map((item) => (item.id === mount.id ? { ...item, mode: next } : item));
     } catch (value) {
+      mounts = mounts.map((item) =>
+        item.id === mount.id ? { ...item, mode: previous } : item,
+      );
       error = message(value);
+    } finally {
+      setMountPending(mount.id, false);
     }
   }
 
@@ -494,6 +508,7 @@
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div
       class="dialog"
+      data-fh-component="remote-mount-settings"
       role="dialog"
       tabindex="-1"
       aria-modal="true"
@@ -519,7 +534,7 @@
             <div class="group-head">
               {#if editingGroupKey === group.key}
                 <input
-                  class="alias-input group-name-input"
+                  class="ui-input ui-input--sm alias-input group-name-input"
                   bind:value={editingGroupName}
                   use:focusInput
                   onblur={() => void finishGroupRename(group)}
@@ -542,96 +557,127 @@
                 onclick={() => openAddresses(group)}
               ><Icon name="plus" size={13} /></button>
               {#if group.addresses.length > 1}
-                <span class="addr-count">+{group.addresses.length - 1}</span>
+                <span class="ui-status">+{group.addresses.length - 1}</span>
               {/if}
-              <span class="badge" class:online-badge={group.online} class:offline-badge={!group.online}>
+              <span class="ui-status">
+                <span
+                  class="ui-status-dot"
+                  class:ui-status-dot--online={group.online}
+                  class:ui-status-dot--offline={!group.online}
+                ></span>
                 {group.online ? t($language, '在线') : t($language, '离线')}
               </span>
-              {#if group.version}<span class="badge">v{group.version}</span>{/if}
+              {#if group.version}<span class="ui-status">v{group.version}</span>{/if}
               {#if ping !== undefined}
-                <span
-                  class="latency"
-                  class:good={ping < 200}
-                  class:warn={ping >= 200 && ping < 800}
-                  class:bad={ping >= 800}
-                >{ping}ms</span>
+                <span class="ui-status">{ping}ms</span>
               {/if}
-              <button type="button" class="link" onclick={() => void test(group)}>
-                {testingKey === group.key ? t($language, '测试中…') : t($language, '测试链接')}
-              </button>
-              <CollapseToggle
-                expanded={!!expandedGroups[group.key]}
-                label={expandedGroups[group.key] ? t($language, '折叠') : t($language, '展开')}
-                controls={`mount-group-${group.key}`}
-                onToggle={() => toggleGroup(group.key)}
-              />
+              <div class="group-actions">
+                <button type="button" class="ui-action" onclick={() => void test(group)}>
+                  {testingKey === group.key ? t($language, '测试中…') : t($language, '测试链接')}
+                </button>
+                <CollapseToggle
+                  expanded={!!expandedGroups[group.key]}
+                  label={expandedGroups[group.key] ? t($language, '折叠') : t($language, '展开')}
+                  controls={`mount-group-${group.key}`}
+                  onToggle={() => toggleGroup(group.key)}
+                />
+              </div>
             </div>
             {#if expandedGroups[group.key]}
               <div class="group-body" id={`mount-group-${group.key}`} transition:slide={{ duration: collapseDuration }}>
-            {#each group.mounts as mount (mount.id)}
-              <div class="mount-row" title={mountTooltip(mount, group)}>
-                {#if editingId === mount.id}
-                  <input
-                    class="alias-input"
-                    bind:value={editingAlias}
-                    use:focusInput
-                    onblur={() => void finishRename(mount)}
-                    onkeydown={(event) => {
-                      if (event.key === 'Enter') event.currentTarget.blur();
-                      if (event.key === 'Escape') {
-                        editingId = null;
-                        editingAlias = '';
-                      }
-                    }}
-                  />
-                {:else}
-                  <button type="button" class="alias" title={mountTooltip(mount, group)} onclick={() => beginRename(mount)}>
-                    <span class="alias-name">{mount.alias}</span><PencilHint size={12} />
-                  </button>
-                {/if}
-                <span class="cache">
-                  {#if formatCache(mount.thumb_cache_bytes)}
-                    {t($language, '缩略图缓存')} {formatCache(mount.thumb_cache_bytes)}
-                  {/if}
-                </span>
-                <div class="row-actions">
-                  {#if mount.chain_depth > 0}
-                    <span class="badge chain-badge">{t($language, '多级共享')} {mount.chain_depth}</span>
-                  {/if}
-                  {#if mountAllowsPublicShare(mount)}
-                    <span class="badge chain-allow">{t($language, '允许下游分享')}</span>
-                  {/if}
-                  {#if mountAllowsChainGrant(mount)}
-                    <span class="badge chain-allow">{t($language, '允许下游继续共享')}</span>
-                  {/if}
-                  <button
-                    type="button"
-                    class="badge mode-toggle"
-                    title={t($language, '切换读写/只读')}
-                    onclick={() => void toggleMode(mount)}
-                  >{mount.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</button>
-                  <button type="button" class="danger" onclick={() => (removeTarget = mount)}>
-                    {t($language, '断开挂载')}
-                  </button>
+                <div class="ui-access-list">
+                  {#each group.mounts as mount (mount.id)}
+                    <div class="ui-access-row" title={mountTooltip(mount, group)} data-fh-component="remote-mount">
+                      <div class="ui-access-main">
+                        <div class="ui-access-title">
+                          {#if editingId === mount.id}
+                            <input
+                              class="ui-input ui-input--sm alias-input"
+                              bind:value={editingAlias}
+                              use:focusInput
+                              onblur={() => void finishRename(mount)}
+                              onkeydown={(event) => {
+                                if (event.key === 'Enter') event.currentTarget.blur();
+                                if (event.key === 'Escape') {
+                                  editingId = null;
+                                  editingAlias = '';
+                                }
+                              }}
+                            />
+                          {:else}
+                            <button
+                              type="button"
+                              class="alias ui-access-name"
+                              title={mountTooltip(mount, group)}
+                              onclick={() => beginRename(mount)}
+                            >
+                              <span class="alias-name">{mount.alias}</span><PencilHint size={12} />
+                            </button>
+                          {/if}
+                        </div>
+                        <div class="ui-access-sub">
+                          {#if formatCache(mount.thumb_cache_bytes)}
+                            <span
+                              >{t($language, '缩略图缓存')} {formatCache(mount.thumb_cache_bytes)}</span
+                            >
+                          {/if}
+                          {#if mount.chain_depth > 0}
+                            <span>{t($language, '多级共享')} {mount.chain_depth}</span>
+                          {/if}
+                          <span
+                            >{t($language, '下游分享')}: {mountAllowsPublicShare(mount)
+                              ? t($language, '允许')
+                              : t($language, '未允许')}</span
+                          >
+                          <span
+                            >{t($language, '下游继续共享')}: {mountAllowsChainGrant(mount)
+                              ? t($language, '允许')
+                              : t($language, '未允许')}</span
+                          >
+                        </div>
+                      </div>
+                      <div class="ui-access-actions">
+                        <ModeSwitch
+                          value={mount.mode}
+                          disabled={pendingMounts[mount.id]}
+                          label={`${mount.alias} · ${t($language, '读写')}`}
+                          onChange={(mode) => void updateMode(mount, mode)}
+                        />
+                        <button
+                          type="button"
+                          class="ui-action ui-action-danger"
+                          onclick={() => (removeTarget = mount)}
+                        >
+                          {t($language, '断开挂载')}
+                        </button>
+                      </div>
+                    </div>
+                  {/each}
+                  {#each (availableByGroup[group.key] ?? []).filter((grant) => !grant.mounted) as grant (grant.id)}
+                    <div class="ui-access-row" data-fh-component="remote-mount">
+                      <div class="ui-access-main">
+                        <div class="ui-access-title">
+                          <span class="ui-access-name">{grant.label}</span>
+                        </div>
+                        <div class="ui-access-sub">
+                          <span
+                            >{t($language, '未挂载')} · {grant.mode === 'rw'
+                              ? t($language, '读写')
+                              : t($language, '只读')}</span
+                          >
+                        </div>
+                      </div>
+                      <div class="ui-access-actions">
+                        <button
+                          type="button"
+                          class="ui-action"
+                          disabled={attachBusy}
+                          onclick={() => void attach(group, grant.id)}
+                        >{t($language, '挂载目录')}</button>
+                      </div>
+                    </div>
+                  {/each}
                 </div>
-              </div>
-            {/each}
-            {#each (availableByGroup[group.key] ?? []).filter((grant) => !grant.mounted) as grant (grant.id)}
-              <div class="mount-row unmounted">
-                <span class="alias-text" title={grant.label}>{grant.label}</span>
-                <div class="row-actions">
-                  <span class="badge mode-label">
-                    {grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
-                  </span>
-                  <button
-                    type="button"
-                    class="add-mount"
-                    disabled={attachBusy}
-                    onclick={() => void attach(group, grant.id)}
-                  >{t($language, '挂载目录')}</button>
-                </div>
-              </div>
-            {/each}
               </div>
             {/if}
           </section>
@@ -668,6 +714,7 @@
           <label class="field">
             <span>{t($language, '服务器地址')}</span>
             <input
+              class="ui-input"
               bind:value={wizardUrl}
               placeholder="https://nas.example.com"
               oninput={(event) => applyInvite(event.currentTarget.value)}
@@ -677,6 +724,7 @@
             <span>{t($language, '令牌')}</span>
             <div class="token-row">
               <input
+                class="ui-input"
                 type={showToken ? 'text' : 'password'}
                 bind:value={wizardToken}
                 oninput={(event) => applyInvite(event.currentTarget.value)}
@@ -706,20 +754,32 @@
             </button>
           </footer>
         {:else}
-          <p class="hint">{wizardUrl} {#if wizardVersion}<span class="badge">v{wizardVersion}</span>{/if}</p>
+          <p class="hint"
+            >{wizardUrl} {#if wizardVersion}<span class="ui-status">v{wizardVersion}</span>{/if}</p
+          >
           <div class="list">
             {#each wizardGrants as grant (grant.id)}
-              <label class="grant-row">
-                <input type="checkbox" bind:group={wizardSelected} value={grant.id} />
-                <span>{grant.label}</span>
-                <span class="badge">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+              <div class="ui-check-row grant-row">
+                <Checkbox
+                  checked={wizardSelected.includes(grant.id)}
+                  label={`${grant.label} · ${t($language, '挂载目录')}`}
+                  onchange={(checked) => {
+                    wizardSelected = checked
+                      ? [...wizardSelected, grant.id]
+                      : wizardSelected.filter((id) => id !== grant.id);
+                  }}
+                />
+                <span class="ui-check-row__name">{grant.label}</span>
+                <span class="ui-status"
+                  >{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span
+                >
                 <input
-                  class="alias-input"
+                  class="ui-input ui-input--sm alias-input"
                   value={wizardAliases[grant.id] ?? grant.label}
                   oninput={(event) => (wizardAliases[grant.id] = event.currentTarget.value)}
                   aria-label={t($language, '目录名称')}
                 />
-              </label>
+              </div>
             {/each}
           </div>
           {#if wizardError}<p class="error">{wizardError}</p>{/if}
@@ -811,6 +871,7 @@
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
   }
+  .group-actions { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
   .group-name { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-16); font-weight: 600; cursor: pointer; padding: 0; }
   .server { color: var(--text-2); font-size: var(--fs-13); overflow-wrap: anywhere; }
   .plus {
@@ -820,65 +881,35 @@
     padding: 0;
     place-items: center;
     border: 1px solid var(--border);
-    border-radius: 999px;
+    border-radius: 50%;
     background: var(--surface);
     color: var(--text-2);
     cursor: pointer;
   }
-  .addr-count {
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-2);
-    font-size: var(--fs-11);
+  .group-body {
+    padding: 0 14px 10px;
   }
-  .link { border: none; background: transparent; color: var(--text-2); cursor: pointer; font-size: var(--fs-12); }
-  .group-head .link { margin-left: auto; }
-  .latency { font-size: var(--fs-12); }
-  .latency.good { color: var(--success); }
-  .latency.warn { color: var(--warning); }
-  .latency.bad { color: var(--danger); }
-  .mount-row {
-    display: grid;
-    grid-template-columns: 160px 150px minmax(0, 1fr) auto;
-    align-items: center;
-    column-gap: 12px;
-    padding: 7px 14px;
-    border: 0;
-    font-size: var(--fs-12);
-  }
-  .mount-row.unmounted { padding-bottom: 12px; }
-  .alias, .alias-input { grid-column: 1; }
-  .alias { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; font-size: var(--fs-13); font-weight: var(--fw-regular); }
+  .alias { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; border: none; background: transparent; color: var(--text); cursor: pointer; padding: 0; font: inherit; font-size: var(--fs-13); font-weight: var(--fw-semibold); }
   .alias-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .alias-text { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-13); font-weight: var(--fw-regular); }
-  .alias-input { min-width: 0; width: 100%; padding: 4px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font-size: var(--fs-12); }
+  .alias-input { min-width: 0; width: 100%; }
   .group-name-input { width: min(240px, 100%); flex: 0 1 240px; font-size: var(--fs-15); font-weight: var(--fw-semibold); }
-  .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: var(--fs-11); white-space: nowrap; }
-  .badge.online-badge { color: var(--success); }
-  .badge.offline-badge { color: var(--danger); }
-  .row-actions { grid-column: 4; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-  .mode-toggle { border: 0; cursor: pointer; }
-  .cache { grid-column: 2; min-width: 0; overflow: hidden; color: var(--text-2); font-size: var(--fs-12); font-variant-numeric: tabular-nums; white-space: nowrap; text-overflow: ellipsis; }
-  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: var(--fs-12); white-space: nowrap; }
-  .add-mount { border: none; background: transparent; color: var(--success); cursor: pointer; font-size: var(--fs-12); white-space: nowrap; }
   footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 6px; }
   .loading { margin-right: auto; color: var(--text-2); font-size: var(--fs-12); }
-  footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
+  footer button { height: var(--control-h); padding: 0 14px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); color: var(--text); cursor: pointer; }
   footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
   .hint, .error { margin: 0; color: var(--text-2); font-size: var(--fs-14); }
   .error { color: var(--danger); }
   .field { display: grid; gap: 6px; }
   .field > span { color: var(--text-2); font-size: var(--fs-14); }
-  input, textarea { padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
+  textarea { padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); color: var(--text); font: inherit; }
   .token-row { display: flex; gap: 8px; }
   .token-row input { flex: 1; }
-  .token-row button { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
-  .probe { display: grid; gap: 3px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text-2); font-size: var(--fs-13); }
+  .token-row button { height: var(--control-h); border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); color: var(--text); cursor: pointer; }
+  .probe { display: grid; gap: 3px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-2); color: var(--text-2); font-size: var(--fs-13); }
   .probe strong { color: var(--text); }
   .list { display: grid; gap: 8px; }
-  .grant-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; text-align: left; }
+  .grant-row { gap: 10px; }
   .grant-row .alias-input { margin-left: auto; width: 180px; }
 
   @media (max-width: 640px) {
@@ -898,12 +929,9 @@
     .group-name { font-size: var(--fs-15); }
     .group-name-input { width: 100%; flex: 1 1 100%; }
     .group-head { margin: 0 8px; gap: 6px; }
+    .group-actions { order: 2; }
     .server { width: 100%; order: 3; font-size: var(--fs-12); }
-    .group-head .link { margin-left: auto; }
-    .mount-row { grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; padding: 8px 10px; }
-    .alias, .alias-input { grid-column: 1; }
-    .cache { display: none; }
-    .row-actions { grid-column: 2; gap: 8px; }
+    .group-body { padding: 0 8px 8px; }
     footer { flex-wrap: wrap; }
     footer button { flex: 1; min-width: 120px; }
     .loading { width: 100%; }

@@ -95,77 +95,127 @@ button:focus-visible .pencil-hint {
   background: var(--surface);
 }
 
-.ui-card-row {
-  border-top: 0;
+.ui-view {
+  display: contents;
 }
 
-.ui-card-header {
+.ui-section-header {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
+  justify-content: space-between;
+  gap: 12px;
 }
 
-.ui-card-title {
-  min-width: 0;
-  color: var(--text);
-  font-size: var(--fs-15);
-  font-weight: var(--fw-semibold);
-}
-
-.ui-card-meta {
-  color: var(--text-2);
-  font-size: var(--fs-12);
-  font-weight: var(--fw-regular);
-}
-
-.ui-card-actions {
-  display: flex;
+/* Shared controls. These live in the global stylesheet so custom CSS can
+   override them with a normal selector instead of fighting Svelte hashes. */
+.ui-button {
+  display: inline-flex;
+  height: var(--control-h);
   align-items: center;
-  gap: 10px;
-  margin-left: auto;
-}
-
-.ui-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  min-height: 36px;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 12px;
-  border-top: 1px solid var(--border);
+  justify-content: center;
+  gap: 6px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
   color: var(--text);
+  cursor: pointer;
   font-size: var(--fs-13);
-}
-
-.ui-card-row.ui-row {
-  border-top: 0;
-}
-
-.ui-row-title {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text);
-  font-size: var(--fs-13);
-  font-weight: var(--fw-regular);
-  text-overflow: ellipsis;
+  font-weight: var(--fw-medium);
   white-space: nowrap;
 }
 
-.ui-row-meta {
-  color: var(--text-2);
-  font-size: var(--fs-12);
-  font-weight: var(--fw-regular);
+.ui-button:hover:not(:disabled) {
+  background: var(--hover);
 }
 
-.ui-row-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
+.ui-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ui-button--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.ui-button--primary:hover:not(:disabled) {
+  background: var(--accent);
+}
+
+.ui-button--ghost {
+  background: transparent;
+}
+
+.ui-button--danger {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  color: var(--danger);
+}
+
+.ui-button--sm {
+  height: var(--control-h-sm);
+  padding: 0 10px;
+  font-size: var(--fs-12);
+}
+
+.ui-icon-button {
+  display: inline-grid;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.ui-icon-button:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.ui-icon-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ui-field {
+  display: grid;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.ui-input,
+.ui-select {
+  height: var(--control-h);
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-13);
+}
+
+.ui-input:focus-visible,
+.ui-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.ui-select--sm,
+.ui-input--sm {
+  height: var(--control-h-sm);
+  font-size: var(--fs-12);
 }
 
 .ui-action {
+  padding: 0;
   border: 0;
   background: transparent;
   color: var(--accent-text);
@@ -175,24 +225,577 @@ button:focus-visible .pencil-hint {
   white-space: nowrap;
 }
 
+.ui-action:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.ui-action:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .ui-action-danger {
   color: var(--danger);
 }
 
-.ui-badge {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--text-2);
-  font-size: var(--fs-11);
-  font-weight: var(--fw-medium);
+.ui-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--status-color);
+  font-size: var(--status-fs);
   white-space: nowrap;
 }
 
-.ui-section-header {
+.ui-status-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.ui-status-dot--online {
+  background: var(--online);
+}
+
+.ui-status-dot--offline {
+  background: var(--danger);
+}
+
+.ui-switch {
+  position: relative;
+  display: inline-flex;
+  width: var(--switch-w);
+  height: var(--switch-h);
+  flex: 0 0 auto;
+  vertical-align: middle;
+}
+
+.ui-switch input {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.ui-switch-track {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--switch-off);
+  transition:
+    background var(--motion-fast) var(--ease),
+    border-color var(--motion-fast) var(--ease);
+}
+
+.ui-switch-thumb {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: var(--switch-thumb);
+  height: var(--switch-thumb);
+  border-radius: 50%;
+  background: var(--switch-thumb-color);
+  box-shadow: var(--shadow-1);
+  transition: transform var(--motion-fast) var(--ease);
+}
+
+.ui-switch input:checked + .ui-switch-track {
+  border-color: var(--switch-on);
+  background: var(--switch-on);
+}
+
+.ui-switch input:checked + .ui-switch-track .ui-switch-thumb {
+  transform: translateX(calc(var(--switch-w) - var(--switch-thumb) - 4px));
+}
+
+.ui-switch input:focus-visible + .ui-switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.ui-switch:has(input:disabled) {
+  opacity: 0.4;
+}
+
+.ui-switch:has(input:disabled) input {
+  cursor: not-allowed;
+}
+
+.ui-switch-row {
   display: flex;
+  min-height: var(--control-h);
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+
+.ui-checkbox {
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  margin: 0;
+  place-items: center;
+  border: 1.5px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  cursor: pointer;
+  appearance: none;
+}
+
+.ui-checkbox:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.ui-checkbox:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.ui-checkbox:checked::after {
+  width: 4px;
+  height: 8px;
+  border: solid var(--on-accent);
+  border-width: 0 2px 2px 0;
+  content: '';
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.ui-checkbox:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.ui-checkbox:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ui-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ui-mode-switch-label {
+  min-width: 26px;
+  color: var(--status-color);
+  font-size: var(--status-fs);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ui-check-row {
+  display: flex;
+  min-height: var(--table-row-h);
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  color: var(--text);
+  cursor: pointer;
+  font-size: var(--fs-13);
+}
+
+.ui-check-row:first-child {
+  border-top: 0;
+}
+
+.ui-check-row.is-disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ui-check-row__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-check-row__path {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-check-row__meta {
+  margin-left: auto;
+}
+
+.ui-table-wrap {
+  overflow-x: auto;
+}
+
+.ui-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.ui-table th {
+  height: 36px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-weight: var(--fw-medium);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.ui-table td {
+  height: var(--table-row-h);
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  color: var(--text);
+  font-size: var(--fs-13);
+  vertical-align: middle;
+}
+
+.ui-table tbody tr:hover {
+  background: var(--hover);
+}
+
+.ui-table__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-table__path {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-table__num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-table__check {
+  text-align: center;
+}
+
+.ui-table__actions {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ui-empty {
+  margin: 0;
+  padding: 16px;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.ui-dialog-overlay {
+  position: fixed;
+  z-index: var(--z-modal);
+  inset: 0;
+  display: grid;
+  padding: 24px;
+  place-items: center;
+  background: var(--scrim);
+}
+
+.ui-dialog {
+  display: grid;
+  width: min(var(--modal-md), 100%);
+  max-height: calc(100vh - 48px);
+  gap: 14px;
+  overflow: auto;
+  padding: var(--modal-padding);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  box-shadow: var(--shadow-2);
+}
+
+.ui-dialog--sm {
+  width: min(var(--modal-sm), 100%);
+}
+
+.ui-dialog--lg {
+  width: min(var(--modal-lg), 100%);
+}
+
+.ui-dialog__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ui-dialog__header h2 {
+  margin: 0;
+  font-size: var(--fs-20);
+}
+
+.ui-dialog__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .ui-dialog-overlay {
+    align-items: end;
+    padding: 0;
+  }
+
+  .ui-dialog {
+    width: 100%;
+    max-height: 88dvh;
+    border-radius: 16px 16px 0 0;
+    padding-bottom: max(20px, env(safe-area-inset-bottom, 20px));
+  }
+}
+
+@media (max-width: 768px) {
+  .ui-table--cards thead {
+    display: none;
+  }
+
+  .ui-table--cards,
+  .ui-table--cards tbody,
+  .ui-table--cards tr,
+  .ui-table--cards td {
+    display: block;
+    width: 100%;
+  }
+
+  .ui-table--cards tr {
+    padding: 10px 12px;
+    border-top: 1px solid var(--border);
+  }
+
+  .ui-table--cards tbody tr:first-child {
+    border-top: 0;
+  }
+
+  .ui-table--cards td {
+    display: grid;
+    height: auto;
+    grid-template-columns: 96px minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    padding: 3px 0;
+    border: 0;
+    text-align: left;
+  }
+
+  .ui-table--cards td::before {
+    color: var(--text-2);
+    content: attr(data-label);
+    font-size: var(--fs-12);
+  }
+
+  .ui-table--cards td:not([data-label])::before {
+    display: none;
+  }
+
+  .ui-table--cards .ui-table__actions,
+  .ui-table--cards .ui-table__num,
+  .ui-table--cards .ui-table__check {
+    text-align: left;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-switch-track,
+  .ui-switch-thumb {
+    transition: none;
+  }
+}
+
+/* Shared dialog shell defaults. New dialogs use .ui-dialog; the legacy
+   class list keeps existing dialogs consistent while they migrate. */
+.confirm-panel,
+.notice-dialog,
+.share-panel,
+.assign-dialog,
+.user-dialog,
+.path-dialog,
+.edit-dialog,
+.quota-dialog,
+.account-dialog,
+.ui-dialog {
+  max-height: min(85dvh, 720px);
+  overflow-y: auto;
+}
+
+.dialog-overlay,
+.notice-overlay,
+.share-overlay,
+.confirm-overlay,
+.ui-dialog-overlay {
+  padding-bottom: max(24px, env(safe-area-inset-bottom, 24px));
+}
+
+@media (pointer: coarse) {
+  .confirm-panel button,
+  .notice-dialog button {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 640px) {
+  .confirm-overlay,
+  .notice-overlay,
+  .share-overlay,
+  .dialog-overlay,
+  .qr-overlay,
+  .ui-dialog-overlay {
+    align-items: end;
+    padding: 0;
+  }
+
+  .confirm-panel,
+  .notice-dialog,
+  .share-panel,
+  .assign-dialog,
+  .user-dialog,
+  .path-dialog,
+  .edit-dialog,
+  .quota-dialog,
+  .account-dialog,
+  .qr-dialog,
+  .ui-dialog {
+    width: 100%;
+    max-height: 88dvh;
+    border-radius: 16px 16px 0 0;
+    padding-bottom: max(20px, env(safe-area-inset-bottom, 20px));
+  }
+
+  .confirm-panel button,
+  .notice-dialog button,
+  .share-panel button,
+  .qr-dialog button {
+    min-height: 44px;
+  }
+}
+
+.dialog-overlay,
+.notice-overlay,
+.share-overlay,
+.confirm-overlay,
+.ui-dialog-overlay {
+  overscroll-behavior: contain;
+}
+
+@media (pointer: coarse) {
+  .ui-button,
+  .ui-input,
+  .ui-select {
+    min-height: 44px;
+  }
+}
+
+/* Shared access-entry row used by remote mounts, token grants and user roots. */
+.ui-access-list {
+  display: grid;
+  gap: 8px;
+}
+
+.ui-access-row {
+  display: flex;
+  min-height: 48px;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.ui-access-main {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ui-access-title {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ui-access-name {
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-semibold);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-access-path {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-access-sub {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+
+.ui-access-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 12px;
+  margin-left: auto;
+}
+
+@media (max-width: 640px) {
+  .ui-access-row {
+    flex-wrap: wrap;
+  }
+
+  .ui-access-main {
+    flex-basis: 100%;
+  }
+
+  .ui-access-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }

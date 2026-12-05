@@ -39,6 +39,8 @@
     | 'download'
     | 'link'
     | 'server'
+    | 'globe'
+    | 'lock'
     | 'plus'
     | 'unlink'
     | 'volume'
@@ -186,6 +188,13 @@
     <rect x="3.5" y="4" width="17" height="6" rx="1.5" />
     <rect x="3.5" y="14" width="17" height="6" rx="1.5" />
     <path d="M7 7h.01M7 17h.01" />
+  {:else if name === 'globe'}
+    <circle cx="12" cy="12" r="9" />
+    <path d="M3 12h18" />
+    <ellipse cx="12" cy="12" rx="4" ry="9" />
+  {:else if name === 'lock'}
+    <rect x="5" y="10" width="14" height="10" rx="2" />
+    <path d="M8 10V7a4 4 0 0 1 8 0v3" />
   {:else if name === 'plus'}
     <path d="M12 5v14M5 12h14" />
   {:else if name === 'unlink'}

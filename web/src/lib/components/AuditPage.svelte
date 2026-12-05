@@ -103,7 +103,7 @@
             onclick={() => void copyIp(entry.ip)}
             >{entry.ip ?? '—'}</button
           >
-          <span class="pill">{entry.action}</span>
+          <span class="ui-status">{entry.action}</span>
           <span class="path">{entry.path ?? ''}</span>
           <span class="detail">{entry.detail ?? ''}</span>
         </div>
@@ -205,14 +205,6 @@
     font-family: var(--font-mono);
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .pill {
-    width: fit-content;
-    padding: 1px 6px;
-    border-radius: 99px;
-    background: var(--surface-2);
-    color: var(--text-2);
-    font-size: var(--fs-11);
   }
   .sentinel {
     min-height: 32px;

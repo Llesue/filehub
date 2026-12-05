@@ -77,3 +77,11 @@ describe('resolveMarkdownImage', () => {
     expect(resolveMarkdownImage('../../', 3, 'docs/readme.md')).toBeNull();
   });
 });
+
+describe('marked table alignment', () => {
+  it('keeps GFM alignment attributes for the preview CSS', () => {
+    const html = String(marked.parse('| a | b | c |\n|:---:|:---:|---:|\n| 1 | 2 | 3 |'));
+    expect(html).toContain('<th align="center">a</th>');
+    expect(html).toContain('<th align="right">c</th>');
+  });
+});

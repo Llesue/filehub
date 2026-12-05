@@ -883,7 +883,7 @@
             <Icon name="search" size={20} />
           </button>
         {/if}
-        {#if isSvgPreview && onEditSource}
+        {#if isSvgPreview && onEditSource && current.writable !== false}
           <button
             type="button"
             class="lightbox-icon"

@@ -64,6 +64,7 @@
 
 <div class="byte-input">
   <input
+    class="ui-input ui-input--sm"
     bind:value={number}
     type="number"
     min="0"
@@ -77,7 +78,7 @@
       }
     }}
   />
-  <select bind:value={unit} aria-label="unit">
+  <select class="ui-select ui-select--sm" bind:value={unit} aria-label="unit">
     {#each UNITS as item, index (item.label)}
       <option value={index}>{item.label}</option>
     {/each}
@@ -92,24 +93,9 @@
     gap: 6px;
   }
 
-  .byte-input input {
+  .byte-input .ui-input {
     width: 110px;
-    padding: 6px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    color: var(--text);
-    font: inherit;
     text-align: right;
-  }
-
-  .byte-input select {
-    padding: 6px 6px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    color: var(--text);
-    font: inherit;
   }
 
   .byte-error {

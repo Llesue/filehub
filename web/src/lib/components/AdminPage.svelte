@@ -19,6 +19,9 @@
   import NewUserDialog from './NewUserDialog.svelte';
   import QuotaDialog from './QuotaDialog.svelte';
   import ByteSizeInput from './ByteSizeInput.svelte';
+  import CodeEditor from './CodeEditor.svelte';
+  import ModeSwitch from './ModeSwitch.svelte';
+  import Switch from './Switch.svelte';
 
   const collapseDuration =
     typeof window !== 'undefined' &&
@@ -50,6 +53,8 @@
   let passwordUser = $state<User | null>(null);
   let assignUser = $state<User | null>(null);
   let deleteUser = $state<User | null>(null);
+  let roleChange = $state<{ user: User; role: 'admin' | 'user' } | null>(null);
+  let userBusy = $state<Record<number, boolean>>({});
   let removeRootTarget = $state<{ user: User; root: AdminRoot } | null>(null);
   let deletePathTarget = $state<ServerPath | null>(null);
   let avatarInput = $state<HTMLInputElement | null>(null);
@@ -252,22 +257,48 @@
     );
   }
 
-  async function toggleRole(user: User): Promise<void> {
-    const role = user.role === 'admin' ? 'user' : 'admin';
+  function setUserBusy(id: number, value: boolean): void {
+    userBusy = { ...userBusy, [id]: value };
+  }
+
+  function requestRole(user: User, role: 'admin' | 'user'): void {
+    if (user.role === role) return;
+    if (role === 'admin') {
+      roleChange = { user, role };
+      return;
+    }
+    void setRole(user, role);
+  }
+
+  function confirmRoleChange(): void {
+    const change = roleChange;
+    if (!change) return;
+    void setRole(change.user, change.role);
+  }
+
+  async function setRole(user: User, role: 'admin' | 'user'): Promise<void> {
+    roleChange = null;
+    setUserBusy(user.id, true);
     try {
       await api.updateUser(user.id, { role }, csrf);
       await load();
     } catch (error) {
       showNotice(error instanceof Error ? error.message : t($language, '角色切换失败'));
+    } finally {
+      setUserBusy(user.id, false);
     }
   }
 
   async function toggleDisabled(user: User): Promise<void> {
+    if (userBusy[user.id]) return;
+    setUserBusy(user.id, true);
     try {
       await api.updateUser(user.id, { disabled: !user.disabled }, csrf);
       await load();
     } catch (error) {
       showNotice(error instanceof Error ? error.message : t($language, '状态切换失败'));
+    } finally {
+      setUserBusy(user.id, false);
     }
   }
 
@@ -276,8 +307,10 @@
     key: 'terminal' | 'zip' | 'unzip' | 'federation_mount' | 'federation_share',
     value: boolean,
   ): Promise<void> {
+    if (userBusy[user.id]) return;
     const original = { ...user.features };
     user.features = { ...user.features, [key]: value };
+    setUserBusy(user.id, true);
     try {
       const result = await api.updateUser(
         user.id,
@@ -291,6 +324,8 @@
     } catch (error) {
       user.features = original;
       showNotice(error instanceof Error ? error.message : t($language, '功能开关保存失败'));
+    } finally {
+      setUserBusy(user.id, false);
     }
   }
 
@@ -305,13 +340,40 @@
     }
   }
 
-  async function assignPath(path: ServerPath, readOnly: boolean): Promise<void> {
+  async function assignPaths(
+    items: Array<{ path: ServerPath; readOnly: boolean }>,
+  ): Promise<void> {
     if (!assignUser) return;
-    await api.addRoot(
-      assignUser.id,
-      { path: path.real_path, alias: path.alias, read_only: readOnly },
-      csrf,
-    );
+    const assignedNow: string[] = [];
+    try {
+      for (const item of items) {
+        await api.addRoot(
+          assignUser.id,
+          {
+            path: item.path.real_path,
+            alias: item.path.alias,
+            read_only: item.readOnly,
+          },
+          csrf,
+        );
+        assignedNow.push(item.path.alias);
+      }
+    } catch (error) {
+      if (assignedNow.length > 0) {
+        await load();
+        onRootsChanged?.();
+      }
+      const reason = error instanceof Error ? error.message : t($language, '分配失败');
+      throw new Error(
+        assignedNow.length > 0
+          ? t($language, '{reason}（已分配：{names}）', {
+              reason,
+              names: assignedNow.join('、'),
+            })
+          : reason,
+        { cause: error },
+      );
+    }
     await load();
     onRootsChanged?.();
   }
@@ -374,20 +436,26 @@
     }
   }
 
-  async function toggleRoot(user: User, root: AdminRoot): Promise<void> {
+  async function setRootMode(user: User, root: AdminRoot, mode: 'ro' | 'rw'): Promise<void> {
+    if (userBusy[user.id]) return;
     const previous = root.read_only;
-    root.read_only = !previous;
+    const readOnly = mode === 'ro';
+    if (readOnly === previous) return;
+    root.read_only = readOnly;
+    setUserBusy(user.id, true);
     try {
       await api.updateRoot(
         user.id,
         root.id,
-        { alias: root.alias, read_only: root.read_only, sort_order: root.sort_order },
+        { alias: root.alias, read_only: readOnly, sort_order: root.sort_order },
         csrf,
       );
       onRootsChanged?.();
     } catch (error) {
       root.read_only = previous;
       showNotice(error instanceof Error ? error.message : t($language, '权限修改失败'));
+    } finally {
+      setUserBusy(user.id, false);
     }
   }
 
@@ -558,6 +626,22 @@
       showNotice(error instanceof Error ? error.message : t($language, '保存失败'));
     } finally {
       customCssBusy = false;
+    }
+  }
+
+  async function uploadCustomCss(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    if (file.size > 256 * 1024) {
+      showNotice(t($language, 'CSS 文件不能超过 256 KiB'));
+      return;
+    }
+    try {
+      customCssInput = await file.text();
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : t($language, '读取文件失败'));
     }
   }
 
@@ -1120,7 +1204,7 @@
 {/snippet}
 
 {#snippet numberRow(field: NumberField)}
-  <label class="setting-row wide">
+  <label class="setting-row wide" data-fh-component="setting-row">
     <span
       >{t($language, field.label)}
       <small class="setting-source">{settingSource(field.key)}</small>
@@ -1144,7 +1228,7 @@
 {/snippet}
 
 {#snippet byteRow(field: ByteField)}
-  <div class="setting-row wide">
+  <div class="setting-row wide" data-fh-component="setting-row">
     <span
       >{t($language, field.label)}
       <small class="setting-source">{settingSource(field.key)}</small>
@@ -1168,23 +1252,22 @@
 {/snippet}
 
 {#snippet boolRow(field: BoolField)}
-  <label class="setting-row">
+  <label class="setting-row" data-fh-component="setting-row">
     <span
       >{t($language, field.label)}
       <small class="setting-source">{settingSource(field.key)}</small>
       {@render saveState(field.key)}{@render restartBadge(field.key)}</span
     >
-    <input
-      type="checkbox"
+    <Switch
       checked={Boolean(setting(field.key))}
-      onchange={(event) => queueSetting(field.key, event.currentTarget.checked)}
+      onchange={(checked) => queueSetting(field.key, checked)}
     />
     {#if field.hint}<small class="settings-hint">{t($language, field.hint)}</small>{/if}
   </label>
 {/snippet}
 
 {#snippet listRow(field: ListField)}
-  <div class="setting-row wide">
+  <div class="setting-row wide" data-fh-component="setting-row">
     <span
       >{t($language, field.label)}
       <small class="setting-source">{settingSource(field.key)}</small>
@@ -1242,7 +1325,7 @@
   </div>
 {/snippet}
 
-<section class="admin-page">
+<section class="admin-page" data-fh-component="admin-page">
   <header class="admin-header">
     <div>
       <h1>{t($language, '系统管理')}</h1>
@@ -1329,43 +1412,50 @@
           '外部路径是服务器上已存在的目录。管理员先在这里添加并命名，再分配给用户。',
         )}
       </p>
-      {#each paths as path (path.id)}
-        <div class="path-card ui-card">
-          {#if editingPathId === path.id}
-            <div class="path-alias-form">
-              <input
-                bind:this={pathAliasInput}
-                bind:value={editingPathAlias}
-                aria-label={t($language, '外部路径别名')}
-                onblur={() => void finishPathAlias()}
-                onkeydown={(event) => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    event.currentTarget.blur();
-                  } else if (event.key === 'Escape') {
-                    editingPathId = null;
-                    editingPathAlias = editingPathOriginal;
-                    event.currentTarget.blur();
-                  }
-                }}
-              />
+      {#if paths.length > 0}
+        <div class="path-list" data-fh-component="external-path-list">
+          {#each paths as path (path.id)}
+            <div class="path-card ui-card" data-fh-component="external-path">
+              <div class="path-main">
+                {#if editingPathId === path.id}
+                  <input
+                    class="ui-input ui-input--sm path-alias-input"
+                    bind:this={pathAliasInput}
+                    bind:value={editingPathAlias}
+                    aria-label={t($language, '外部路径别名')}
+                    onblur={() => void finishPathAlias()}
+                    onkeydown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        event.currentTarget.blur();
+                      } else if (event.key === 'Escape') {
+                        editingPathId = null;
+                        editingPathAlias = editingPathOriginal;
+                        event.currentTarget.blur();
+                      }
+                    }}
+                  />
+                {:else}
+                  <button type="button" class="inline-name" onclick={() => beginPathAlias(path)}>
+                    <span class="inline-text">{path.alias}</span><PencilHint size={11} />
+                  </button>
+                {/if}
+                {#if savingPathId === path.id}
+                  <small class="setting-save">{t($language, '保存中…')}</small>
+                {/if}
+                <span class="root-path" title={path.real_path}>{path.real_path}</span>
+              </div>
+              <button
+                type="button"
+                class="ui-action ui-action-danger"
+                onclick={() => (deletePathTarget = path)}>{t($language, '删除')}</button
+              >
             </div>
-          {:else}
-            <button type="button" class="path-alias" onclick={() => beginPathAlias(path)}>
-              <span class="path-alias-text">{path.alias}</span><PencilHint size={11} />
-            </button>
-          {/if}
-          {#if savingPathId === path.id}
-            <small class="setting-save">{t($language, '保存中…')}</small>
-          {/if}
-          <span class="root-path">{path.real_path}</span>
-          <button type="button" class="text-button danger" onclick={() => (deletePathTarget = path)}
-            >{t($language, '删除')}</button
-          >
+          {/each}
         </div>
       {:else}
-        <p class="muted">{t($language, '还没有外部路径。')}</p>
-      {/each}
+        <p class="ui-empty">{t($language, '还没有外部路径。')}</p>
+      {/if}
     </section>
 
     <section class="admin-section" class:tab-hidden={adminTab !== 'access'}>
@@ -1406,12 +1496,29 @@
             {#if user.online}
               <span class="online-dot" title={t($language, '在线')}></span>
             {/if}
-            <button type="button" class="pill-button" onclick={() => void toggleRole(user)}
-              >{user.role === 'admin' ? t($language, '管理员') : t($language, '成员')}</button
+            <select
+              class="ui-select ui-select--sm role-select"
+              value={user.role}
+              disabled={userBusy[user.id]}
+              aria-label={t($language, '{username} 角色', { username: user.username })}
+              onchange={(event) => {
+                const next = event.currentTarget.value as 'admin' | 'user';
+                event.currentTarget.value = user.role;
+                requestRole(user, next);
+              }}
             >
-            <button type="button" class="quota-button" onclick={() => (quotaUser = user)}
-              >{t($language, '配额')} {formatBytes(user.quota_bytes)}</button
+              <option value="user">{t($language, '成员')}</option>
+              <option value="admin">{t($language, '管理员')}</option>
+            </select>
+            <button
+              type="button"
+              class="quota-button"
+              disabled={userBusy[user.id]}
+              onclick={() => (quotaUser = user)}
             >
+              <span>{t($language, '配额')} {formatBytes(user.quota_bytes)}</span
+              ><PencilHint size={11} />
+            </button>
             <span class="meta">{t($language, '已用')} {usedLabel(user.id)}</span>
             <button type="button" class="text-button" onclick={() => (passwordUser = user)}
               >{t($language, '重置密码')}</button
@@ -1432,52 +1539,48 @@
             </span>
           </div>
           <div class="feature-row">
-            <label>
-              <input
-                type="checkbox"
+            <label class="feature-toggle">
+              <span>{t($language, '允许终端')}</span>
+              <Switch
                 checked={user.features.terminal}
-                onchange={(event) =>
-                  void toggleFeature(user, 'terminal', event.currentTarget.checked)}
+                disabled={userBusy[user.id]}
+                onchange={(checked) => void toggleFeature(user, 'terminal', checked)}
               />
-              {t($language, '允许终端')}
             </label>
-            <label>
-              <input
-                type="checkbox"
+            <label class="feature-toggle">
+              <span>{t($language, '允许ZIP')}</span>
+              <Switch
                 checked={user.features.zip}
-                onchange={(event) => void toggleFeature(user, 'zip', event.currentTarget.checked)}
+                disabled={userBusy[user.id]}
+                onchange={(checked) => void toggleFeature(user, 'zip', checked)}
               />
-              {t($language, '允许ZIP')}
             </label>
-            <label>
-              <input
-                type="checkbox"
+            <label class="feature-toggle">
+              <span>{t($language, '允许解压')}</span>
+              <Switch
                 checked={user.features.unzip}
-                onchange={(event) =>
-                  void toggleFeature(user, 'unzip', event.currentTarget.checked)}
+                disabled={userBusy[user.id]}
+                onchange={(checked) => void toggleFeature(user, 'unzip', checked)}
               />
-              {t($language, '允许解压')}
             </label>
             {#if setting('federation.enabled_outbound') !== false}
-              <label>
-                <input
-                  type="checkbox"
+              <label class="feature-toggle">
+                <span>{t($language, '允许挂载远程')}</span>
+                <Switch
                   checked={user.features.federation_mount ?? false}
-                  onchange={(event) =>
-                    void toggleFeature(user, 'federation_mount', event.currentTarget.checked)}
+                  disabled={userBusy[user.id]}
+                  onchange={(checked) => void toggleFeature(user, 'federation_mount', checked)}
                 />
-                {t($language, '允许挂载远程')}
               </label>
             {/if}
             {#if setting('federation.enabled_inbound') !== false}
-              <label>
-                <input
-                  type="checkbox"
+              <label class="feature-toggle">
+                <span>{t($language, '允许共享目录')}</span>
+                <Switch
                   checked={user.features.federation_share ?? false}
-                  onchange={(event) =>
-                    void toggleFeature(user, 'federation_share', event.currentTarget.checked)}
+                  disabled={userBusy[user.id]}
+                  onchange={(checked) => void toggleFeature(user, 'federation_share', checked)}
                 />
-                {t($language, '允许共享目录')}
               </label>
             {/if}
           </div>
@@ -1488,26 +1591,45 @@
           </div>
           {#if expandedUsers[user.id]}
             <div class="roots" id={`user-roots-${user.id}`} transition:slide={{ duration: collapseDuration }}>
-              {#each roots[user.id] ?? [] as root (root.id)}
-              <div class="root-row">
-                <span class="root-alias">{root.alias}</span>
-                <span class="root-path">{root.real_path}</span>
-                {#if root.covered_by}
-                  <span class="tag"
-                    >{t($language, '已被父根 {name} 覆盖', { name: root.covered_by })}</span
-                  >
-                {/if}
-                <button type="button" class="permission" onclick={() => void toggleRoot(user, root)}
-                  >{root.read_only ? t($language, '只读') : t($language, '读写')}</button
-                >
-                <button
-                  type="button"
-                  class="text-button danger"
-                  onclick={() => (removeRootTarget = { user, root })}>{t($language, '删除')}</button
-                >
-              </div>
-            {/each}
-              <button type="button" class="assign-button" onclick={() => (assignUser = user)}
+              {#if (roots[user.id] ?? []).length > 0}
+                <div class="root-list ui-access-list" data-fh-component="user-root-list">
+                  {#each roots[user.id] ?? [] as root (root.id)}
+                    <div class="ui-access-row" data-fh-component="user-root">
+                      <div class="ui-access-main">
+                        <div class="ui-access-title">
+                          <span class="ui-access-name">{root.alias}</span>
+                          <span class="ui-access-path" title={root.real_path}
+                            >{root.real_path}</span
+                          >
+                        </div>
+                        {#if root.covered_by}
+                          <div class="ui-access-sub">
+                            <span
+                              >{t($language, '已被父根 {name} 覆盖', {
+                                name: root.covered_by,
+                              })}</span
+                            >
+                          </div>
+                        {/if}
+                      </div>
+                      <div class="ui-access-actions">
+                        <ModeSwitch
+                          value={root.read_only ? 'ro' : 'rw'}
+                          disabled={userBusy[user.id]}
+                          label={`${root.alias} · ${t($language, '读写')}`}
+                          onChange={(mode) => void setRootMode(user, root, mode)}
+                        />
+                        <button
+                          type="button"
+                          class="ui-action ui-action-danger"
+                          onclick={() => (removeRootTarget = { user, root })}>{t($language, '删除')}</button
+                        >
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+              <button type="button" class="ui-action assign-button" onclick={() => (assignUser = user)}
                 >{t($language, '+ 分配外部路径')}</button
               >
             </div>
@@ -1519,7 +1641,7 @@
     <section class="admin-section" class:tab-hidden={adminTab !== 'settings'}>
       <h2>{t($language, '品牌')}</h2>
       <div class="setting-grid">
-        <label class="setting-row"
+        <label class="setting-row" data-fh-component="setting-row"
           ><span>{t($language, '品牌名称')}{@render saveState('ui.brand_name')}</span>
           <div class="quota-setting">
             <input
@@ -1530,7 +1652,7 @@
             />
           </div></label
         >
-        <div class="setting-row">
+        <div class="setting-row" data-fh-component="setting-row">
           <span>{t($language, '品牌图标')}</span>
           <div class="quota-setting">
             {#if $branding.iconUrl}
@@ -1556,123 +1678,150 @@
         </div>
       </div>
       <p class="brand-hint">{t($language, '仅支持 PNG/JPEG/WebP，最大 2MB，建议正方形。')}</p>
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="custom-css-editor">
         <h3>{t($language, '自定义 CSS')}</h3>
         <p class="settings-hint">
           {t($language, '全局生效，所有页面和分享页都会加载。最多 256 KiB。')}
         </p>
-        <textarea
-          bind:value={customCssInput}
-          rows="8"
-          spellcheck="false"
-          placeholder={t($language, '在此粘贴 CSS')}></textarea>
+        <div class="css-editor">
+          <CodeEditor
+            value={customCssInput}
+            filename="custom.css"
+            onchange={(next) => (customCssInput = next)}
+          />
+        </div>
         <div class="css-actions">
           <button
             type="button"
-            class="small"
+            class="ui-button ui-button--primary ui-button--sm"
             disabled={customCssBusy}
             onclick={() => void saveCustomCss()}>{t($language, '保存')}</button
           >
           <button
             type="button"
-            class="small ghost"
+            class="ui-button ui-button--sm"
             disabled={customCssBusy}
             onclick={() => void clearCustomCss()}>{t($language, '清除')}</button
           >
+          <label class="ui-button ui-button--sm upload-label">
+            {t($language, '上传 CSS')}
+            <input
+              class="hidden-input"
+              type="file"
+              accept="text/css,.css"
+              onchange={(event) => void uploadCustomCss(event)}
+            />
+          </label>
+          <span class="css-size">{customCssInput.length} / 262144</span>
         </div>
+        <details class="css-reference">
+          <summary>{t($language, '变量与选择器参考')}</summary>
+          <p>
+            {t($language, '优先用 CSS 变量，其次 data-fh-* 钩子；不要使用 .svelte-* 哈希。')}
+          </p>
+          <p>{t($language, '需要提高优先级时用 #app 前缀，不推荐 !important。')}</p>
+          <pre>{`:root { --accent: #0b57d0; --accent-text: #0b57d0; }
+[data-theme='dark'] { --accent: #a8c7fa; }
+
+[data-fh-view='admin'] [data-fh-component='setting-row'] {
+  min-height: 40px;
+}
+
+[data-fh-component='remote-grant'] [data-fh-part='path'] {
+  color: var(--text-3);
+}`}</pre>
+          <a href="https://github.com/Llesue/filehub/blob/main/docs/custom-css.md" target="_blank" rel="noreferrer"
+            >{t($language, '查看完整自定义 CSS 文档')}</a
+          >
+        </details>
       </div>
     </section>
 
     <section class="admin-section" class:tab-hidden={adminTab !== 'settings'}>
       <h2>{t($language, '系统设置')}</h2>
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('功能开关', FEATURE_KEYS)}
         <p class="settings-hint">
           {t($language, '关闭后，用户偏好设置中的对应选项会隐藏。后端仍会强制关闭该功能。')}
         </p>
         <div class="setting-grid">
-          <label class="setting-row"
-            ><span>{t($language, '缩略图')}{@render saveState('thumbnails.enabled')}</span><input
-              type="checkbox"
+          <label class="setting-row" data-fh-component="setting-row"
+            ><span>{t($language, '缩略图')}{@render saveState('thumbnails.enabled')}</span>
+            <Switch
               checked={Boolean(setting('thumbnails.enabled'))}
-              onchange={(event) =>
-                queueSetting('thumbnails.enabled', event.currentTarget.checked)}
+              onchange={(checked) => queueSetting('thumbnails.enabled', checked)}
             /></label
           >
-          <label class="setting-row"
-            ><span>{t($language, '文本编辑器')}{@render saveState('editor.enabled')}</span><input
-              type="checkbox"
+          <label class="setting-row" data-fh-component="setting-row"
+            ><span>{t($language, '文本编辑器')}{@render saveState('editor.enabled')}</span>
+            <Switch
               checked={Boolean(setting('editor.enabled'))}
-              onchange={(event) => queueSetting('editor.enabled', event.currentTarget.checked)}
+              onchange={(checked) => queueSetting('editor.enabled', checked)}
             /></label
           >
-          <label class="setting-row"
-            ><span>{t($language, '终端')}{@render saveState('terminal_enabled')}</span><input
-              type="checkbox"
+          <label class="setting-row" data-fh-component="setting-row"
+            ><span>{t($language, '终端')}{@render saveState('terminal_enabled')}</span>
+            <Switch
               checked={Boolean(setting('terminal_enabled'))}
-              onchange={(event) => queueSetting('terminal_enabled', event.currentTarget.checked)}
+              onchange={(checked) => queueSetting('terminal_enabled', checked)}
             /></label
           >
         </div>
       </div>
 
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('远程访问', FEDERATION_KEYS)}
         <p class="settings-hint">
           {t($language, '控制远程目录的挂载与共享。默认关闭，按用户另行开启。')}
         </p>
         <div class="setting-grid">
-          <label class="setting-row"
+          <label class="setting-row" data-fh-component="setting-row"
             ><span
               >{t($language, '允许挂载远程目录')}{@render saveState(
                 'federation.enabled_outbound',
               )}</span
-            ><input
-              type="checkbox"
+            >
+            <Switch
               checked={Boolean(setting('federation.enabled_outbound'))}
-              onchange={(event) =>
-                queueSetting('federation.enabled_outbound', event.currentTarget.checked)}
+              onchange={(checked) => queueSetting('federation.enabled_outbound', checked)}
             /></label
           >
-          <label class="setting-row"
+          <label class="setting-row" data-fh-component="setting-row"
             ><span
               >{t($language, '允许共享目录给其他实例')}{@render saveState(
                 'federation.enabled_inbound',
               )}</span
-            ><input
-              type="checkbox"
+            >
+            <Switch
               checked={Boolean(setting('federation.enabled_inbound'))}
-              onchange={(event) =>
-                queueSetting('federation.enabled_inbound', event.currentTarget.checked)}
+              onchange={(checked) => queueSetting('federation.enabled_inbound', checked)}
             /></label
           >
-          <label class="setting-row"
+          <label class="setting-row" data-fh-component="setting-row"
             ><span
               >{t($language, '允许明文 HTTP（仅私有网段）')}{@render saveState(
                 'federation.allow_plaintext_lan',
               )}</span
-            ><input
-              type="checkbox"
+            >
+            <Switch
               checked={Boolean(setting('federation.allow_plaintext_lan'))}
-              onchange={(event) =>
-                queueSetting('federation.allow_plaintext_lan', event.currentTarget.checked)}
+              onchange={(checked) => queueSetting('federation.allow_plaintext_lan', checked)}
             /></label
           >
-          <label class="setting-row"
+          <label class="setting-row" data-fh-component="setting-row"
             ><span
               >{t($language, '允许连接 127.0.0.1（调试）')}{@render saveState(
                 'federation.allow_loopback',
               )}</span
-            ><input
-              type="checkbox"
+            >
+            <Switch
               checked={Boolean(setting('federation.allow_loopback'))}
-              onchange={(event) =>
-                queueSetting('federation.allow_loopback', event.currentTarget.checked)}
+              onchange={(checked) => queueSetting('federation.allow_loopback', checked)}
             /></label
           >
-          <label class="setting-row"
+          <label class="setting-row" data-fh-component="setting-row"
             ><span
               >{t($language, '最大共享层级（0 不限，1-32）')}{@render saveState(
                 'federation.max_chain_depth',
@@ -1690,10 +1839,10 @@
         </div>
       </div>
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('下载与配额', DOWNLOAD_KEYS)}
         <div class="setting-grid">
-          <div class="setting-row wide">
+          <div class="setting-row wide" data-fh-component="setting-row">
             <span>{t($language, 'ZIP 下载限制')}</span>
             <div class="zip-fields">
               <div class="zip-field">
@@ -1732,7 +1881,7 @@
               >
             </div>
           </div>
-          <div class="setting-row wide">
+          <div class="setting-row wide" data-fh-component="setting-row">
             <span
               >{t($language, '默认配额')}
               {@render saveState('default_quota_bytes')}</span
@@ -1750,7 +1899,7 @@
       </div>
 
       {#if settings?.platform === 'windows'}
-        <div class="settings-group">
+        <div class="settings-group" data-fh-component="setting-group">
           {@render groupHeading('日志', LOG_KEYS)}
           <div class="setting-grid">
             {#each logNumberFields as field (field.key)}{@render numberRow(field)}{/each}
@@ -1758,7 +1907,7 @@
         </div>
       {/if}
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('缩略图与预览', PREVIEW_KEYS)}
         <p class="settings-hint">
           {t($language, '预览长边范围 512–4096；像素上限按百万像素（MP）计；修改 worker 后需重启。')}
@@ -1767,7 +1916,7 @@
           {t($language, '风险：缩略图 worker 和像素上限过高会显著增加内存占用；8 核 / 12GB 建议 workers 4–6、单张像素 ≤50MP。')}
         </p>
         <div class="setting-grid">
-          <label class="setting-row wide"
+          <label class="setting-row wide" data-fh-component="setting-row"
             ><span
               >{t($language, '预览长边')}
               <small class="setting-source">{settingSource('thumbnails.preview_edge')}</small>
@@ -1794,7 +1943,7 @@
               {/if}
             </div></label
           >
-          <label class="setting-row wide"
+          <label class="setting-row wide" data-fh-component="setting-row"
             ><span
               >{t($language, 'JPEG 像素上限')}
               <small class="setting-source"
@@ -1813,7 +1962,7 @@
               /><span>MP</span>
             </div></label
           >
-          <label class="setting-row wide"
+          <label class="setting-row wide" data-fh-component="setting-row"
             ><span
               >{t($language, '其他图片像素上限')}
               <small class="setting-source">{settingSource('thumbnails.max_pixels')}</small>
@@ -1833,24 +1982,24 @@
         </div>
       </div>
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('新用户默认值', NEW_USER_KEYS)}
         <p class="settings-hint">
           {t($language, '只影响新建用户；已有用户继续使用自己的偏好。')}
         </p>
         <div class="setting-grid">
-          <label class="setting-row"
+          <label class="setting-row" data-fh-component="setting-row"
             ><span
               >{t($language, '默认显示隐藏文件')}{@render saveState('show_hidden_default')}</span
-            ><input
-              type="checkbox"
+            >
+            <Switch
               checked={Boolean(setting('show_hidden_default'))}
-              onchange={(event) =>
-                queueSetting('show_hidden_default', event.currentTarget.checked)}
+              onchange={(checked) => queueSetting('show_hidden_default', checked)}
             /></label
           >
-          <label class="setting-row"
+          <label class="setting-row" data-fh-component="setting-row"
             ><span>{t($language, '默认主题')}{@render saveState('ui.default_theme')}</span><select
+              class="ui-select ui-select--sm"
               value={String(setting('ui.default_theme') ?? 'system')}
               onchange={(event) => queueSetting('ui.default_theme', event.currentTarget.value)}
               ><option value="system">{t($language, '跟随系统')}</option><option value="light"
@@ -1858,8 +2007,9 @@
               ><option value="dark">{t($language, '深色')}</option></select
             ></label
           >
-          <label class="setting-row"
+          <label class="setting-row" data-fh-component="setting-row"
             ><span>{t($language, '默认语言')}{@render saveState('ui.default_locale')}</span><select
+              class="ui-select ui-select--sm"
               value={String(setting('ui.default_locale') ?? 'zh-CN')}
               onchange={(event) => queueSetting('ui.default_locale', event.currentTarget.value)}
               ><option value="zh-CN">{t($language, '中文')}</option><option value="en"
@@ -1867,10 +2017,11 @@
               ></select
             ></label
           >
-          <label class="setting-row"
+          <label class="setting-row" data-fh-component="setting-row"
             ><span
               >{t($language, '上传同名文件')}{@render saveState('upload_conflict_default')}</span
             ><select
+              class="ui-select ui-select--sm"
               value={String(setting('upload_conflict_default') ?? 'rename')}
               onchange={(event) =>
                 queueSetting('upload_conflict_default', event.currentTarget.value)}
@@ -1881,7 +2032,7 @@
           >
         </div>
       </div>
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('上传', UPLOAD_KEYS)}
         <div class="setting-grid">
           {#each uploadNumberFields as field (field.key)}{@render numberRow(field)}{/each}
@@ -1889,7 +2040,7 @@
         </div>
       </div>
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('解压限制', UNZIP_KEYS)}
         <p class="settings-warning">
           {t($language, '风险：上限过大可能让恶意 ZIP 占满磁盘/内存。建议总大小 ≤2GB、单文件 ≤2GB、压缩比 ≤200。')}
@@ -1900,7 +2051,7 @@
         </div>
       </div>
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('索引', INDEX_KEYS)}
         <p class="settings-hint">
           {t($language, '扫描线程建议 2–4；HDD 用 2，SSD 可用 4。忽略项每行一个目录名。')}
@@ -1912,7 +2063,7 @@
         </div>
       </div>
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('缩略图、媒体与转码', MEDIA_KEYS)}
         <p class="settings-hint">
           {t($language, '视频转码需要 ffmpeg；修改开关或 worker 后需重启。')}
@@ -1926,7 +2077,7 @@
         </div>
       </div>
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('任务与资源', JOB_KEYS)}
         <p class="settings-warning">
           {t($language, '风险：提高 worker/队列会抢占 CPU、内存和磁盘 IO；8 核机器建议 worker 总数不超过 8，队列建议 128–1024。worker 和队列修改后需重启。')}
@@ -1938,7 +2089,7 @@
         </div>
       </div>
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         <div class="group-heading">
           <h3>{t($language, '安全与外部链接')}</h3>
           {#if highRiskUnlocked}
@@ -2007,7 +2158,7 @@
         {/if}
       </div>
 
-      <div class="settings-group">
+      <div class="settings-group" data-fh-component="setting-group">
         <h3>{t($language, '服务器')}</h3>
         <p class="settings-warning">
           {t($language, '重启会中断所有请求和正在运行的任务。只在确认没有任务运行时操作。')}
@@ -2059,7 +2210,18 @@
     {paths}
     assigned={(roots[assignUser.id] ?? []).map((root) => root.real_path)}
     onClose={() => (assignUser = null)}
-    onAssign={assignPath}
+    onAssign={assignPaths}
+  />{/if}
+{#if roleChange}<ConfirmDialog
+    open
+    title={t($language, '切换角色')}
+    message={t($language, '将「{username}」设为管理员？', {
+      username: roleChange.user.username,
+    })}
+    confirmLabel={t($language, '设为管理员')}
+    danger
+    onConfirm={confirmRoleChange}
+    onCancel={() => (roleChange = null)}
   />{/if}
 {#if removeRootTarget}<ConfirmDialog
     open
@@ -2129,10 +2291,10 @@
   }
   .audit-button,
   .add-button {
-    height: 34px;
+    height: var(--control-h);
     padding: 0 12px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-control);
     background: var(--surface);
     color: var(--text);
   }
@@ -2216,18 +2378,15 @@
   }
   .high-risk-form input {
     width: 220px;
-    height: 32px;
+    height: var(--control-h-sm);
     padding: 0 8px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-control);
     background: var(--surface);
     color: var(--text);
   }
   .setting-restart {
     margin-left: 6px;
-    padding: 1px 6px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
     color: var(--text-2);
     font-size: var(--fs-11);
   }
@@ -2337,9 +2496,57 @@
     font-size: var(--fs-12);
     resize: vertical;
   }
+  .css-editor {
+    display: flex;
+    height: 320px;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+  }
   .css-actions {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 8px;
+  }
+  .css-size {
+    margin-left: auto;
+    color: var(--text-2);
+    font-size: var(--fs-11);
+    font-variant-numeric: tabular-nums;
+  }
+  .css-reference {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    background: var(--surface-2);
+    color: var(--text-2);
+    font-size: var(--fs-12);
+  }
+  .css-reference summary {
+    cursor: pointer;
+    color: var(--text);
+    font-weight: var(--fw-medium);
+  }
+  .css-reference p {
+    margin: 8px 0 0;
+  }
+  .css-reference pre {
+    margin: 10px 0 0;
+    overflow: auto;
+    padding: 10px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: var(--fs-11);
+  }
+  .css-reference a {
+    display: inline-block;
+    margin-top: 8px;
+    color: var(--accent-text);
   }
   .small.ghost {
     background: transparent;
@@ -2349,8 +2556,7 @@
     font-size: var(--fs-16);
     font-weight: var(--fw-semibold);
   }
-  .user-card,
-  .path-card {
+  .user-card {
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -2441,46 +2647,43 @@
     cursor: pointer;
   }
 
-  .tag {
-    padding: 1px 6px;
-    border-radius: 99px;
-    background: var(--surface-2);
-    color: var(--text-2);
-    font-size: var(--fs-11);
-  }
-
   .feature-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.75rem 1.25rem;
-    margin-top: 0.5rem;
-    font-size: var(--fs-14);
+    align-items: center;
+    gap: 10px 28px;
+    margin-top: 8px;
+    font-size: var(--fs-13);
   }
 
-  .feature-row label {
+  .feature-toggle {
     display: inline-flex;
+    min-height: var(--control-h-sm);
     align-items: center;
-    gap: 0.35rem;
+    gap: 8px;
+    color: var(--text);
     cursor: pointer;
+    white-space: nowrap;
   }
 
   .user-meta {
     display: flex;
     gap: 16px;
   }
-  .pill-button,
-  .quota-button,
-  .permission {
-    height: 28px;
-    padding: 0 9px;
-    border: 1px solid var(--border);
-    border-radius: 99px;
-    background: var(--surface-2);
-    color: var(--text);
-    font-size: var(--fs-12);
+  .role-select {
+    width: 112px;
   }
   .quota-button {
-    border-color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--accent-text);
+    font-size: var(--fs-12);
+  }
+  .quota-button:hover:not(:disabled) {
     color: var(--accent-text);
   }
   .text-button {
@@ -2499,27 +2702,39 @@
   .roots {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     padding-top: 8px;
     border-top: 1px solid var(--border);
   }
-  .root-row,
+  .path-list,
+  .root-list {
+    display: grid;
+    gap: 8px;
+  }
   .path-card {
     display: flex;
     align-items: center;
     gap: 10px;
+    padding: 10px 12px;
   }
-  .root-alias {
-    width: 110px;
-    overflow: hidden;
-    color: var(--text);
-    font-size: var(--fs-13);
-    font-weight: var(--fw-regular);
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .path-main {
+    display: flex;
+    min-width: 0;
+    flex: 1;
+    align-items: center;
+    gap: 10px;
+  }
+  .path-main .inline-name,
+  .path-main .path-alias-input {
+    width: 160px;
+    flex: 0 0 160px;
+  }
+  .path-card .root-path {
+    flex: 1;
   }
   .root-path {
     min-width: 0;
+    flex: 1;
     overflow: hidden;
     color: var(--text-2);
     font-family: var(--font-mono);
@@ -2527,70 +2742,30 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .root-row .root-path {
-    flex: 1;
-  }
-  .permission {
-    flex: 0 0 auto;
-  }
   .assign-button {
     align-self: flex-start;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--accent-text);
-    font-size: var(--fs-12);
   }
-  .path-card {
-    flex-direction: row;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 12px;
-  }
-  .path-alias {
+  .inline-name {
     display: inline-flex;
-    width: 140px;
+    max-width: 100%;
     align-items: center;
     gap: 4px;
     padding: 0;
     border: 0;
     background: transparent;
     color: var(--text);
+    cursor: pointer;
+    font: inherit;
     font-size: var(--fs-13);
-    font-weight: var(--fw-regular);
-    text-align: left;
   }
-
-  .path-alias-text {
+  .inline-text {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-
-  .path-alias:hover {
+  .inline-name:hover {
     color: var(--accent-text);
-  }
-
-  .path-alias-form {
-    display: flex;
-    width: 230px;
-    gap: 6px;
-  }
-
-  .path-alias-form input {
-    min-width: 0;
-    flex: 1;
-    height: 30px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--text);
-  }
-
-  .path-card .root-path {
-    flex: 1;
   }
   .setting-grid {
     display: grid;
@@ -2650,27 +2825,14 @@
 
   .zip-field input {
     width: 72px;
-    height: 32px;
+    height: var(--control-h-sm);
     padding: 0 8px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-control);
     background: var(--surface-2);
     color: var(--text);
   }
 
-  .setting-row select {
-    height: 32px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--text);
-  }
-  .setting-row input[type='checkbox'] {
-    width: 18px;
-    height: 18px;
-    accent-color: var(--accent);
-  }
   .quota-setting {
     display: flex;
     align-items: center;
@@ -2678,10 +2840,10 @@
   }
   .quota-setting input {
     width: 112px;
-    height: 32px;
+    height: var(--control-h-sm);
     padding: 0 8px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-control);
     background: var(--surface-2);
     color: var(--text);
   }
@@ -2697,7 +2859,7 @@
     width: 36px;
     height: 36px;
     place-items: center;
-    border-radius: 10px;
+    border-radius: var(--radius);
     object-fit: cover;
   }
 
@@ -2718,16 +2880,33 @@
   }
 
   .small {
-    height: 30px;
+    height: var(--control-h-sm);
     padding: 0 10px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-control);
     background: var(--surface);
     color: var(--text);
   }
   .danger-text {
     color: var(--danger);
   }
+  @media (max-width: 640px) {
+    .path-card {
+      flex-wrap: wrap;
+    }
+    .path-main {
+      flex-basis: 100%;
+    }
+    .path-main .inline-name,
+    .path-main .path-alias-input {
+      width: auto;
+      flex: 1;
+    }
+    .feature-toggle {
+      white-space: normal;
+    }
+  }
+
   @media (max-width: 520px) {
     .admin-header {
       align-items: flex-start;

@@ -16,6 +16,10 @@
   import CollapseToggle from './CollapseToggle.svelte';
   import DirectoryPicker from './DirectoryPicker.svelte';
   import RootSelect from './RootSelect.svelte';
+  import Checkbox from './Checkbox.svelte';
+  import ModeSwitch from './ModeSwitch.svelte';
+  import Switch from './Switch.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
   const collapseDuration =
     typeof window !== 'undefined' &&
@@ -68,6 +72,26 @@
   let editingTokenId = $state<number | null>(null);
   let editingTokenName = $state('');
   let expandedTokens = $state<Record<number, boolean>>({});
+  let pendingGrants = $state<Record<number, boolean>>({});
+  let pendingTokens = $state<Record<number, boolean>>({});
+  let revokeGrantTarget = $state<RemoteGrantInfo | null>(null);
+  let revokeTokenTarget = $state<RemoteTokenInfo | null>(null);
+
+  function grantPending(id: number): boolean {
+    return pendingGrants[id] === true;
+  }
+
+  function tokenPending(id: number): boolean {
+    return pendingTokens[id] === true;
+  }
+
+  function setGrantPending(id: number, value: boolean): void {
+    pendingGrants = { ...pendingGrants, [id]: value };
+  }
+
+  function setTokenPending(id: number, value: boolean): void {
+    pendingTokens = { ...pendingTokens, [id]: value };
+  }
 
   let detailsToken = $state<RemoteTokenInfo | null>(null);
   let details = $state<
@@ -95,6 +119,10 @@
       editingGrantId = null;
       editingTokenId = null;
       expandedTokens = {};
+      pendingGrants = {};
+      pendingTokens = {};
+      revokeGrantTarget = null;
+      revokeTokenTarget = null;
       error = '';
       return;
     }
@@ -217,19 +245,21 @@
     }
   }
 
-  async function toggleGrantMode(grant: RemoteGrantInfo): Promise<void> {
-    busy = true;
+  async function updateGrantMode(grant: RemoteGrantInfo, mode: 'ro' | 'rw'): Promise<void> {
+    if (grant.mode === mode || grantPending(grant.id)) return;
     error = '';
+    const previous = grant.mode;
+    setGrantPending(grant.id, true);
+    grants = grants.map((item) => (item.id === grant.id ? { ...item, mode } : item));
     try {
-      const mode = grant.mode === 'rw' ? 'ro' : 'rw';
       await api.remoteUpdateGrantMode(grant.id, mode, csrf);
-      grants = grants.map((item) =>
-        item.id === grant.id ? { ...item, mode } : item,
-      );
     } catch (value) {
+      grants = grants.map((item) =>
+        item.id === grant.id ? { ...item, mode: previous } : item,
+      );
       error = message(value);
     } finally {
-      busy = false;
+      setGrantPending(grant.id, false);
     }
   }
 
@@ -241,41 +271,59 @@
     return grant.allow_chain_grant ?? grant.allow_chain_share;
   }
 
-  async function toggleGrantPermission(
+  async function updateGrantPermission(
     grant: RemoteGrantInfo,
     permission: 'public' | 'grant',
+    allowed: boolean,
   ): Promise<void> {
-    busy = true;
+    if (grantPending(grant.id)) return;
     error = '';
-    const allowPublicShare =
-      permission === 'public' ? !grantAllowsPublicShare(grant) : grantAllowsPublicShare(grant);
-    const allowChainGrant =
-      permission === 'grant' ? !grantAllowsChainGrant(grant) : grantAllowsChainGrant(grant);
+    const previousPublic = grantAllowsPublicShare(grant);
+    const previousChain = grantAllowsChainGrant(grant);
+    const allowPublicShare = permission === 'public' ? allowed : previousPublic;
+    const allowChainGrant = permission === 'grant' ? allowed : previousChain;
+    setGrantPending(grant.id, true);
+    grants = grants.map((item) =>
+      item.id === grant.id
+        ? {
+            ...item,
+            allow_public_share: allowPublicShare,
+            allow_chain_grant: allowChainGrant,
+            allow_chain_share: allowPublicShare || allowChainGrant,
+          }
+        : item,
+    );
     try {
       await api.remoteUpdateGrantPermissions(
         grant.id,
         { allowPublicShare, allowChainGrant },
         csrf,
       );
+    } catch (value) {
       grants = grants.map((item) =>
         item.id === grant.id
           ? {
               ...item,
-              allow_public_share: allowPublicShare,
-              allow_chain_grant: allowChainGrant,
-              allow_chain_share: allowPublicShare || allowChainGrant,
+              allow_public_share: previousPublic,
+              allow_chain_grant: previousChain,
+              allow_chain_share: previousPublic || previousChain,
             }
           : item,
       );
-    } catch (value) {
       error = message(value);
     } finally {
-      busy = false;
+      setGrantPending(grant.id, false);
     }
   }
 
   function grantLabelOf(id: number): string {
     return grants.find((grant) => grant.id === id)?.label ?? `#${id}`;
+  }
+
+  function tokenCountLabel(count: number): string {
+    return count === 1
+      ? t($language, '1 个令牌')
+      : t($language, '{count} 个令牌', { count });
   }
 
   function grantModeOf(id: number): 'ro' | 'rw' {
@@ -316,16 +364,19 @@
     }
   }
 
-  async function revokeGrant(id: number): Promise<void> {
-    busy = true;
+  async function revokeGrant(): Promise<void> {
+    const grant = revokeGrantTarget;
+    revokeGrantTarget = null;
+    if (!grant) return;
     error = '';
+    setGrantPending(grant.id, true);
     try {
-      await api.remoteRevokeGrant(id, csrf);
+      await api.remoteRevokeGrant(grant.id, csrf);
       await load();
     } catch (value) {
       error = message(value);
     } finally {
-      busy = false;
+      setGrantPending(grant.id, false);
     }
   }
 
@@ -358,16 +409,19 @@
     }
   }
 
-  async function revokeToken(id: number): Promise<void> {
-    busy = true;
+  async function revokeToken(): Promise<void> {
+    const token = revokeTokenTarget;
+    revokeTokenTarget = null;
+    if (!token) return;
     error = '';
+    setTokenPending(token.id, true);
     try {
-      await api.remoteRevokeToken(id, csrf);
+      await api.remoteRevokeToken(token.id, csrf);
       await load();
     } catch (value) {
       error = message(value);
     } finally {
-      busy = false;
+      setTokenPending(token.id, false);
     }
   }
 
@@ -438,8 +492,9 @@
       error = t($language, '令牌至少需要一个共享目录');
       return;
     }
-    busy = true;
+    if (tokenPending(token.id)) return;
     error = '';
+    setTokenPending(token.id, true);
     try {
       await api.remoteUpdateTokenGrants(
         token.id,
@@ -450,7 +505,7 @@
     } catch (value) {
       error = message(value);
     } finally {
-      busy = false;
+      setTokenPending(token.id, false);
     }
   }
 
@@ -507,6 +562,7 @@
       tabindex="-1"
       aria-modal="true"
       aria-label={t($language, '远程共享设置')}
+      data-fh-component="remote-share-settings"
       onclick={(event) => event.stopPropagation()}
       onkeydown={(event) => event.stopPropagation()}
     >
@@ -528,82 +584,93 @@
           + {t($language, '添加共享目录')}
         </button>
       </div>
-      <div class="list">
-        {#each grants as grant (grant.id)}
-          <div class="grant-row ui-card">
-            <div class="meta">
-              {#if editingGrantId === grant.id}
-                <input
-                  class="inline-input grant-name-input"
-                  bind:value={editingGrantLabel}
-                  use:focusInput
-                  onblur={() => void finishGrantRename(grant)}
-                  onkeydown={(event) => {
-                    if (event.key === 'Enter') event.currentTarget.blur();
-                    if (event.key === 'Escape') editingGrantId = null;
-                  }}
-                />
-              {:else}
-                <button
-                  type="button"
-                  class="inline-name grant-name"
-                  title={t($language, '重命名')}
-                  onclick={() => beginGrantRename(grant)}
-                >
-                  <span class="inline-text">{grant.label}</span><PencilHint size={11} />
-                </button>
-              {/if}
-              <div class="meta-sub">
-                <span class="path">{displayPath(grant)}</span>
-                {#if grant.chain_depth > 0}
-                  <span class="chain-depth" title={grant.chain_path.join(' ← ')}
-                    >{t($language, '多级共享 {depth} 级', { depth: grant.chain_depth })}</span
+      {#if grants.length > 0}
+        <div class="list" data-fh-component="remote-grant-list">
+          {#each grants as grant (grant.id)}
+            <article class="grant-card ui-card" data-fh-component="remote-grant">
+              <div class="grant-head">
+                <div class="grant-title">
+                  {#if editingGrantId === grant.id}
+                    <input
+                      class="ui-input ui-input--sm inline-input grant-name-input"
+                      bind:value={editingGrantLabel}
+                      use:focusInput
+                      onblur={() => void finishGrantRename(grant)}
+                      onkeydown={(event) => {
+                        if (event.key === 'Enter') event.currentTarget.blur();
+                        if (event.key === 'Escape') editingGrantId = null;
+                      }}
+                    />
+                  {:else}
+                    <button
+                      type="button"
+                      class="inline-name grant-name"
+                      title={t($language, '重命名')}
+                      data-fh-part="name"
+                      onclick={() => beginGrantRename(grant)}
+                    >
+                      <span class="inline-text">{grant.label}</span><PencilHint size={11} />
+                    </button>
+                  {/if}
+                  <span class="grant-path" title={displayPath(grant)} data-fh-part="path"
+                    >{displayPath(grant)}</span
                   >
-                {/if}
+                </div>
+                <div class="grant-meta">
+                  <span class="count" data-fh-part="count">{tokenCountLabel(grant.token_count)}</span>
+                  {#if grant.chain_depth > 0}
+                    <span class="ui-status" title={grant.chain_path.join(' ← ')}
+                      >{t($language, '多级共享 {depth} 级', {
+                        depth: grant.chain_depth,
+                      })}</span
+                    >
+                  {/if}
+                  <button
+                    type="button"
+                    class="ui-action ui-action-danger"
+                    disabled={grantPending(grant.id)}
+                    onclick={() => (revokeGrantTarget = grant)}
+                  >
+                    {t($language, '撤销')}
+                  </button>
+                </div>
               </div>
-              <div class="meta-perms">
-                <button
-                  type="button"
-                  class="chain-link"
-                  class:on={grantAllowsPublicShare(grant)}
-                  disabled={busy}
-                  onclick={() => void toggleGrantPermission(grant, 'public')}
-                >
-                  {grantAllowsPublicShare(grant)
-                    ? t($language, '下游可分享')
-                    : t($language, '允许下游分享')}
-                </button>
-                <button
-                  type="button"
-                  class="chain-link"
-                  class:on={grantAllowsChainGrant(grant)}
-                  disabled={busy}
-                  onclick={() => void toggleGrantPermission(grant, 'grant')}
-                >
-                  {grantAllowsChainGrant(grant)
-                    ? t($language, '下游可继续共享')
-                    : t($language, '允许下游继续共享')}
-                </button>
+              <div class="grant-options">
+                <label class="grant-toggle" data-fh-part="permission">
+                  <span>{t($language, '允许下游分享')}</span>
+                  <Switch
+                    checked={grantAllowsPublicShare(grant)}
+                    disabled={grantPending(grant.id)}
+                    onchange={(checked) =>
+                      void updateGrantPermission(grant, 'public', checked)}
+                  />
+                </label>
+                <label class="grant-toggle" data-fh-part="permission">
+                  <span>{t($language, '允许下游继续共享')}</span>
+                  <Switch
+                    checked={grantAllowsChainGrant(grant)}
+                    disabled={grantPending(grant.id)}
+                    onchange={(checked) =>
+                      void updateGrantPermission(grant, 'grant', checked)}
+                  />
+                </label>
+                <label class="grant-toggle" data-fh-part="mode">
+                  <span>{t($language, '读写')}</span>
+                  <Switch
+                    checked={grant.mode === 'rw'}
+                    disabled={grantPending(grant.id)}
+                    label={`${grant.label} · ${t($language, '读写')}`}
+                    onchange={(checked) =>
+                      void updateGrantMode(grant, checked ? 'rw' : 'ro')}
+                  />
+                </label>
               </div>
-            </div>
-            <button
-              type="button"
-              class="mode-toggle"
-              disabled={busy}
-              title={t($language, '切换只读/读写')}
-              onclick={() => void toggleGrantMode(grant)}
-            >
-              {grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}
-            </button>
-            <span class="count">{grant.token_count} {t($language, '个令牌')}</span>
-            <button type="button" class="danger" disabled={busy} onclick={() => void revokeGrant(grant.id)}>
-              {t($language, '撤销')}
-            </button>
-          </div>
-        {:else}
-          {#if !loading}<p class="hint">{t($language, '还没有共享目录。')}</p>{/if}
-        {/each}
-      </div>
+            </article>
+          {/each}
+        </div>
+      {:else}
+        {#if !loading}<p class="ui-empty">{t($language, '还没有共享目录。')}</p>{/if}
+      {/if}
 
       <div class="section-head ui-section-header">
         <h3>{t($language, '访问令牌')}</h3>
@@ -613,7 +680,7 @@
       </div>
       <div class="list">
         {#each tokens as token (token.id)}
-          <div class="token-card ui-card">
+          <div class="token-card ui-card" data-fh-component="remote-token">
             <div class="token-head">
               <div class="token-title">
                 {#if editingTokenId === token.id}
@@ -642,7 +709,7 @@
               <div class="token-head-actions">
                 {#if editingExpiryId === token.id}
                   <input
-                    class="days-input"
+                    class="ui-input ui-input--sm days-input"
                     type="number"
                     min="0"
                     bind:value={editingDays}
@@ -655,17 +722,27 @@
                   />
                   <span class="count">{t($language, '天，0 为永久')}</span>
                 {:else}
-                  <button type="button" class="link" onclick={() => beginExpiry(token)}>
+                  <button type="button" class="ui-action" onclick={() => beginExpiry(token)}>
                     {expiryLabel(token)}
                   </button>
                 {/if}
-                <button type="button" class="link" onclick={() => void openDetails(token)}>
+                <button type="button" class="ui-action" onclick={() => void openDetails(token)}>
                   {t($language, '详情')}
                 </button>
-                <button type="button" class="link" disabled={busy} onclick={() => void rotateToken(token.id)}>
+                <button
+                  type="button"
+                  class="ui-action"
+                  disabled={busy || tokenPending(token.id)}
+                  onclick={() => void rotateToken(token.id)}
+                >
                   {t($language, '轮换')}
                 </button>
-                <button type="button" class="danger" disabled={busy} onclick={() => void revokeToken(token.id)}>
+                <button
+                  type="button"
+                  class="ui-action ui-action-danger"
+                  disabled={busy || tokenPending(token.id)}
+                  onclick={() => (revokeTokenTarget = token)}
+                >
                   {t($language, '撤销')}
                 </button>
                 <CollapseToggle
@@ -678,21 +755,46 @@
             </div>
             {#if expandedTokens[token.id]}
               <div class="token-grants" id={`token-grants-${token.id}`} transition:slide={{ duration: collapseDuration }}>
-              {#each token.grant_ids as grantId (grantId)}
-                <div class="token-grant">
-                  <span class="token-grant-name">{grantLabelOf(grantId)}</span>
-                  <div class="token-grant-actions">
-                    <span class="mode">{grantModeOf(grantId) === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
-                    <button
-                      type="button"
-                      class="danger"
-                      disabled={busy}
-                      onclick={() => void removeTokenGrant(token, grantId)}
-                    >{t($language, '删除')}</button>
-                  </div>
+                <div class="ui-access-list">
+                  {#each token.grant_ids as grantId (grantId)}
+                    {@const grant = grants.find((item) => item.id === grantId)}
+                    <div class="ui-access-row" data-fh-component="token-grant">
+                      <div class="ui-access-main">
+                        <div class="ui-access-title">
+                          <span class="ui-access-name">{grantLabelOf(grantId)}</span>
+                          {#if grant}
+                            <span class="ui-access-path" title={displayPath(grant)}
+                              >{displayPath(grant)}</span
+                            >
+                          {/if}
+                        </div>
+                      </div>
+                      <div class="ui-access-actions">
+                        {#if grant}
+                          <ModeSwitch
+                            value={grant.mode}
+                            disabled={grantPending(grant.id) || tokenPending(token.id)}
+                            label={`${grant.label} · ${t($language, '读写')}`}
+                            onChange={(mode) => void updateGrantMode(grant, mode)}
+                          />
+                        {:else}
+                          <span class="ui-status"
+                            >{grantModeOf(grantId) === 'rw'
+                              ? t($language, '读写')
+                              : t($language, '只读')}</span
+                          >
+                        {/if}
+                        <button
+                          type="button"
+                          class="ui-action ui-action-danger"
+                          disabled={busy || tokenPending(token.id)}
+                          onclick={() => void removeTokenGrant(token, grantId)}
+                        >{t($language, '删除')}</button>
+                      </div>
+                    </div>
+                  {/each}
                 </div>
-              {/each}
-                <button type="button" class="add-dir" onclick={() => openAddDir(token)}>
+                <button type="button" class="ui-action add-dir" onclick={() => openAddDir(token)}>
                   + {t($language, '添加目录')}
                 </button>
               </div>
@@ -717,7 +819,15 @@
       onpointerdown={backdropDown}
       onclick={(event) => backdropClick(event, () => (grantOpen = false))}
     >
-      <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+      <div
+        class="dialog small"
+        role="dialog"
+        tabindex="-1"
+        aria-modal="true"
+        data-fh-component="dialog"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => e.stopPropagation()}
+      >
         <header><h2>{t($language, '添加共享目录')}</h2></header>
         <div class="field">
           <span>{t($language, '根目录')}</span>
@@ -765,27 +875,38 @@
           </div>
         {/if}
         <label class="field"><span>{t($language, '名称')}</span>
-          <input bind:value={grantLabel} />
+          <input class="ui-input" bind:value={grantLabel} />
         </label>
-        <label class="field"><span>{t($language, '权限')}</span>
-          <select bind:value={grantMode} disabled={grantRootReadOnly || busy}>
-            <option value="ro">{t($language, '只读')}</option>
-            <option value="rw" disabled={grantRootReadOnly}>{t($language, '读写')}</option>
-          </select>
-        </label>
+        <div class="field">
+          <span>{t($language, '权限')}</span>
+          <div class="ui-switch-row">
+            <ModeSwitch
+              value={grantMode}
+              disabled={grantRootReadOnly || busy}
+              label={t($language, '权限')}
+              onChange={(mode) => (grantMode = mode)}
+            />
+          </div>
+        </div>
         {#if grantRootReadOnly}
           <p class="hint">{t($language, '上游目录只读，只能创建只读共享。')}</p>
         {/if}
-        <label class="check-row">
-          <input type="checkbox" bind:checked={grantPublicShare} />
+        <label class="ui-switch-row">
           <span>{t($language, '允许下游分享此目录')}</span>
+          <Switch
+            checked={grantPublicShare}
+            onchange={(checked) => (grantPublicShare = checked)}
+          />
         </label>
         <p class="hint">
           {t($language, '允许下游为这个远程目录创建公开分享链接。默认关闭。')}
         </p>
-        <label class="check-row">
-          <input type="checkbox" bind:checked={grantChainGrant} />
+        <label class="ui-switch-row">
           <span>{t($language, '允许下游继续共享此目录')}</span>
+          <Switch
+            checked={grantChainGrant}
+            onchange={(checked) => (grantChainGrant = checked)}
+          />
         </label>
         <p class="hint">
           {t($language, '允许下游为这个远程目录创建新的共享目录。默认关闭。')}
@@ -807,18 +928,37 @@
       onpointerdown={backdropDown}
       onclick={(event) => backdropClick(event, () => (tokenOpen = false))}
     >
-      <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+      <div
+        class="dialog small"
+        role="dialog"
+        tabindex="-1"
+        aria-modal="true"
+        data-fh-component="dialog"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => e.stopPropagation()}
+      >
         <header><h2>{t($language, '添加访问令牌')}</h2></header>
-        <label class="field"><span>{t($language, '名称')}</span><input bind:value={tokenName} /></label>
+        <label class="field"><span>{t($language, '名称')}</span
+          ><input class="ui-input" bind:value={tokenName} /></label>
         <label class="field"><span>{t($language, '有效期（天，0 为永久）')}</span>
-          <input type="number" min="0" bind:value={tokenDays} />
+          <input class="ui-input" type="number" min="0" bind:value={tokenDays} />
         </label>
         <div class="grant-picker">
           {#each grants as grant (grant.id)}
-            <label class="check-row">
-              <input type="checkbox" bind:group={tokenGrants} value={grant.id} />
-              <span>{grant.label}</span>
-              <span class="mode">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
+            <label class="ui-check-row">
+              <Checkbox
+                checked={tokenGrants.includes(grant.id)}
+                label={grant.label}
+                onchange={(checked) => {
+                  tokenGrants = checked
+                    ? [...tokenGrants, grant.id]
+                    : tokenGrants.filter((id) => id !== grant.id);
+                }}
+              />
+              <span class="ui-check-row__name">{grant.label}</span>
+              <span class="ui-status"
+                >{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span
+              >
             </label>
           {/each}
         </div>
@@ -839,22 +979,32 @@
       onpointerdown={backdropDown}
       onclick={(event) => backdropClick(event, () => (addDirToken = null))}
     >
-      <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+      <div
+        class="dialog small"
+        role="dialog"
+        tabindex="-1"
+        aria-modal="true"
+        data-fh-component="dialog"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => e.stopPropagation()}
+      >
         <header><h2>{t($language, '添加目录')}</h2><span class="hint">{addDirToken.name}</span></header>
         <div class="grant-picker">
           {#each grants as grant (grant.id)}
             {@const authorized = addDirToken?.grant_ids.includes(grant.id) ?? false}
-            <label class="check-row" class:disabled={authorized}>
-              <input
-                type="checkbox"
-                disabled={authorized}
+            <label class="ui-check-row" class:is-disabled={authorized}>
+              <Checkbox
                 checked={authorized || addDirSelected.includes(grant.id)}
-                onchange={(event) => toggleAddDir(grant.id, event.currentTarget.checked)}
+                disabled={authorized}
+                label={`${grant.label} · ${displayPath(grant)}`}
+                onchange={(checked) => toggleAddDir(grant.id, checked)}
               />
-              <span class="check-name">{grant.label}</span>
-              <span class="check-path">{displayPath(grant)}</span>
-              <span class="mode">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
-              {#if authorized}<span class="tag">{t($language, '已包含')}</span>{/if}
+              <span class="ui-check-row__name">{grant.label}</span>
+              <span class="ui-check-row__path">{displayPath(grant)}</span>
+              <span class="ui-status"
+                >{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span
+              >
+              {#if authorized}<span class="ui-status">{t($language, '已包含')}</span>{/if}
             </label>
           {/each}
         </div>
@@ -875,7 +1025,15 @@
       onpointerdown={backdropDown}
       onclick={(event) => backdropClick(event, () => (detailsToken = null))}
     >
-      <div class="dialog small wide" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+      <div
+        class="dialog small wide"
+        role="dialog"
+        tabindex="-1"
+        aria-modal="true"
+        data-fh-component="dialog"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => e.stopPropagation()}
+      >
         <header>
           <h2>{t($language, '令牌详情')}</h2>
           <span class="hint">{detailsToken.name} · {detailsToken.prefix}…</span>
@@ -899,6 +1057,34 @@
         </footer>
       </div>
     </div>
+  {/if}
+
+  {#if revokeGrantTarget}
+    <ConfirmDialog
+      open
+      title={t($language, '撤销共享目录')}
+      message={t($language, '撤销后下游将无法再访问「{name}」，确定？', {
+        name: revokeGrantTarget.label,
+      })}
+      confirmLabel={t($language, '撤销')}
+      danger
+      onConfirm={() => void revokeGrant()}
+      onCancel={() => (revokeGrantTarget = null)}
+    />
+  {/if}
+
+  {#if revokeTokenTarget}
+    <ConfirmDialog
+      open
+      title={t($language, '撤销访问令牌')}
+      message={t($language, '撤销后该令牌立即失效：{name}', {
+        name: revokeTokenTarget.name,
+      })}
+      confirmLabel={t($language, '撤销')}
+      danger
+      onConfirm={() => void revokeToken()}
+      onCancel={() => (revokeTokenTarget = null)}
+    />
   {/if}
 
   {#if newToken}
@@ -933,68 +1119,111 @@
   .icon { margin-left: auto; border: none; background: transparent; color: var(--text-2); cursor: pointer; }
   .section-head { margin-top: 4px; }
   .section-head h3 { margin: 0; font-size: var(--fs-16); }
-  .add-button { height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
+  .add-button {
+    height: var(--control-h);
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+  }
   .list { display: grid; gap: 8px; }
-  .grant-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: 10px; padding: 10px 12px; }
-  .grant-row .meta { display: flex; flex-direction: column; align-items: stretch; gap: 2px; min-width: 0; overflow: hidden; }
-  .meta-sub { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-  .meta-perms { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
-  .inline-name { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 4px; min-width: 0; max-width: 100%; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer; }
+  .grant-card { display: grid; gap: 8px; padding: 10px 12px; }
+  .grant-head { display: flex; align-items: baseline; gap: 12px; }
+  .grant-title { display: flex; min-width: 0; flex: 1; align-items: baseline; gap: 8px; }
+  .grant-meta { display: flex; align-items: baseline; gap: 16px; margin-left: auto; white-space: nowrap; }
+  .grant-path {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    color: var(--text-2);
+    font-family: var(--font-mono);
+    font-size: var(--fs-12);
+    font-weight: var(--fw-regular);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .grant-options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; }
+  .grant-toggle {
+    display: inline-flex;
+    min-height: var(--control-h-sm);
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+    cursor: pointer;
+    font-size: var(--fs-13);
+    white-space: nowrap;
+  }
+  .grant-name { flex: 0 1 auto; font-weight: var(--fw-semibold); }
+  .inline-name {
+    display: inline-flex;
+    max-width: 100%;
+    align-items: center;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    font: inherit;
+    font-size: var(--fs-13);
+    font-weight: var(--fw-regular);
+  }
   .inline-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .grant-name { font-size: var(--fs-13); font-weight: var(--fw-regular); }
-  .inline-input { min-width: 0; width: 150px; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-13); }
-  .grant-name-input { width: 140px; }
-  .path, .count { color: var(--text-2); font-size: var(--fs-12); overflow-wrap: anywhere; }
-  .path { display: block; }
-  .grant-row .path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .chain-link { border: none; background: transparent; color: var(--text-2); cursor: pointer; font-size: var(--fs-12); padding: 0; }
-  .chain-link.on { color: var(--accent-text); }
-  .chain-depth { color: var(--text-2); font-size: var(--fs-11); }
-  .mode-toggle { border: 0; background: transparent; color: var(--success); cursor: pointer; font-size: var(--fs-12); padding: 0; }
-  .danger { border: none; background: transparent; color: var(--danger); cursor: pointer; font-size: var(--fs-12); }
+  .inline-input { width: 100%; }
+  .grant-name-input { width: 100%; font-weight: var(--fw-semibold); }
+  .token-name-input { width: 180px; }
+  .count { color: var(--text-2); font-size: var(--fs-12); white-space: nowrap; }
   .token-card { padding: 10px 12px; display: grid; gap: 8px; }
   .token-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
   .token-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
   .token-name { font-size: var(--fs-15); }
   .token-head-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
   code { font-size: var(--fs-12); color: var(--text-2); }
-  .link { border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: var(--fs-12); }
-  .days-input { width: 70px; padding: 3px 6px; border: 1px solid var(--accent); border-radius: 4px; background: var(--surface); color: var(--text); }
-  .token-grants { display: grid; gap: 4px; border-top: 1px solid var(--border); padding-top: 8px; }
-  .token-grant { display: flex; align-items: center; gap: 8px; font-size: var(--fs-12); }
-  .token-grant-name { flex: 1; min-width: 0; overflow: hidden; color: var(--text-2); text-overflow: ellipsis; white-space: nowrap; }
-  .token-grant-actions { display: flex; align-items: center; gap: 10px; margin-left: auto; }
-  .mode { color: var(--success); font-size: var(--fs-12); }
-  .add-dir { justify-self: start; border: none; background: transparent; color: var(--accent-text); cursor: pointer; font-size: var(--fs-12); padding: 2px 0; }
+  .days-input { width: 70px; }
+  .token-grants { display: grid; gap: 8px; border-top: 1px solid var(--border); padding-top: 8px; }
+  .add-dir { justify-self: start; }
   footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
   .loading { margin-right: auto; color: var(--text-2); font-size: var(--fs-12); }
-  footer button { padding: 8px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
+  footer button {
+    height: var(--control-h);
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+  }
   footer .secondary { border-color: var(--surface-2); background: var(--surface-2); }
   footer .primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
   .field { display: grid; gap: 6px; }
-  .path-input { display: flex; height: 36px; align-items: center; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
+  .path-input { display: flex; height: var(--control-h); align-items: center; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-2); overflow: hidden; }
   .path-input:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
   .path-input:focus-visible { outline: none; }
   .path-input input:focus-visible { outline: none; }
   .path-input input { height: 100%; flex: 1; padding: 0 10px; border: 0; background: transparent; cursor: pointer; }
   .chevron { display: inline-flex; align-items: center; padding-right: 10px; color: var(--text-2); }
   .field > span { color: var(--text-2); font-size: var(--fs-14); }
-  input, select { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; }
-  .grant-picker { display: grid; gap: 4px; max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
-  .check-row { display: flex; align-items: center; gap: 8px; padding: 6px; font-size: var(--fs-12); }
-  .check-row.disabled { opacity: .55; }
-  .check-name { font-size: var(--fs-13); }
-  .check-path { color: var(--text-2); font-size: var(--fs-11); overflow-wrap: anywhere; }
-  .tag { margin-left: auto; color: var(--text-2); font-size: var(--fs-11); }
-  .details { display: grid; gap: 2px; max-height: 320px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px; }
+  .grant-picker {
+    display: grid;
+    max-height: 240px;
+    gap: 0;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    padding: 4px;
+  }
+  .grant-picker .ui-check-row__name { flex: 0 1 auto; }
+  .grant-picker .ui-check-row__path { flex: 1 1 160px; }
+  .details { display: grid; gap: 2px; max-height: 320px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-control); padding: 6px; }
   .detail-row { display: grid; grid-template-columns: 120px 70px minmax(0, 1fr) 120px 80px; gap: 8px; font-size: var(--fs-11); color: var(--text-2); padding: 4px 6px; }
   .detail-op { color: var(--text); }
   .detail-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .detail-bytes { text-align: right; font-variant-numeric: tabular-nums; }
   .token-value { padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow-wrap: anywhere; }
   .token-actions { display: flex; gap: 8px; justify-content: flex-end; }
-  .token-actions button { padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
+  .token-actions button { height: var(--control-h); padding: 0 14px; border: 1px solid var(--border); border-radius: var(--radius-control); cursor: pointer; }
   .token-actions .primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
   .token-actions .secondary { background: var(--surface); color: var(--text); }
 
@@ -1012,13 +1241,13 @@
     .dialog > footer { margin-top: auto; }
     .dialog.small, .dialog.small.wide { width: 100%; height: auto; max-height: 100dvh; border-radius: 0; }
     .section-head { align-items: flex-start; gap: 8px; }
-    .grant-row { gap: 6px; padding: 9px 10px; }
-    .grant-row .meta { gap: 5px; }
-    .grant-row .count { white-space: nowrap; }
+    .grant-head { flex-wrap: wrap; align-items: flex-start; }
+    .grant-title { flex: 1 1 100%; }
+    .grant-meta { width: 100%; justify-content: flex-end; }
+    .grant-options { gap: 8px 16px; }
+    .grant-toggle { white-space: normal; }
     .token-head { align-items: flex-start; }
     .token-head-actions { width: 100%; margin-left: 0; gap: 10px; }
-    .token-grant { align-items: center; gap: 6px; }
-    .token-grant-actions { gap: 8px; }
     .detail-row {
       grid-template-columns: minmax(0, 1fr) auto;
       grid-template-areas:
@@ -1036,8 +1265,8 @@
     .detail-time { grid-area: time; }
     .detail-ip { grid-area: ip; }
     .details { max-height: none; border: 0; padding: 0; }
-    .check-row { align-items: flex-start; flex-wrap: wrap; }
-    .check-path { width: 100%; }
+    .grant-picker .ui-check-row { flex-wrap: wrap; }
+    .grant-picker .ui-check-row__path { flex-basis: 100%; padding-left: 26px; }
     footer { flex-wrap: wrap; }
     footer button { flex: 1; min-width: 120px; }
   }

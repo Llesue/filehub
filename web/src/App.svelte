@@ -469,6 +469,7 @@
   });
 
   function toggleEditorPreview(): void {
+    if (editorReadOnly) return;
     editorPreview = !editorPreview;
     if (!editorPreview) return;
     if (editorContent.length > LIVE_PREVIEW_LIMIT) {
@@ -828,7 +829,8 @@
         event.shiftKey &&
         event.key.toLowerCase() === 'p' &&
         editorOpen &&
-        isMarkdown(editorName)
+        isMarkdown(editorName) &&
+        !editorReadOnly
       ) {
         event.preventDefault();
         toggleEditorPreview();
@@ -2495,6 +2497,18 @@
     return currentReadOnlyReason === 'filesystem'
       ? t($language, '当前目录只读（文件系统权限不足）')
       : t($language, '当前目录只读');
+  }
+
+  function entryReadOnlyTitle(): string {
+    if (currentReadOnlyReason === 'offline') return t($language, '离线（只读）');
+    if (activeRoot?.kind === 'remote') {
+      return activeRemoteMount?.mode !== 'rw' || activeRoot.read_only
+        ? t($language, '只读（远程）')
+        : t($language, '只读（权限不足）');
+    }
+    if (currentReadOnlyReason === 'filesystem') return t($language, '只读（系统）');
+    if (currentReadOnlyReason === 'policy') return t($language, '只读');
+    return t($language, '只读（权限不足）');
   }
 
   function handleFilesError(error: unknown): void {
@@ -4990,7 +5004,9 @@
 />
 
 {#if shareToken}
-  <SharePage token={shareToken} />
+  <div class="ui-view" data-fh-view="share">
+    <SharePage token={shareToken} />
+  </div>
   <TransferStatusCard />
 {:else if loading}
   <div class="boot-screen" aria-label={t($language, '正在加载')}>
@@ -5001,23 +5017,31 @@
     {/if}
   </div>
 {:else if !initialized}
-  <AuthScreen mode="setup" onSuccess={handleAuth} />
+  <div class="ui-view" data-fh-view="auth">
+    <AuthScreen mode="setup" onSuccess={handleAuth} />
+  </div>
 {:else if !user}
-  <AuthScreen mode="login" onSuccess={handleAuth} />
+  <div class="ui-view" data-fh-view="auth">
+    <AuthScreen mode="login" onSuccess={handleAuth} />
+  </div>
 {:else if user.must_change_password}
-  <ForcePasswordChange
-    {csrf}
-    onSuccess={handleAuth}
-    onLogout={() => void logout()}
-  />
+  <div class="ui-view" data-fh-view="auth">
+    <ForcePasswordChange
+      {csrf}
+      onSuccess={handleAuth}
+      onLogout={() => void logout()}
+    />
+  </div>
 {:else}
   <div
     class="app"
     role="application"
+    data-fh-view={appView}
+    data-fh-component="app"
     ondragover={(event) => event.preventDefault()}
     ondrop={(event) => void handleAppDrop(event)}
   >
-    <header class="topbar">
+    <header class="topbar" data-fh-component="topbar">
       <button
         type="button"
         class="icon-button mobile-menu"
@@ -5212,7 +5236,12 @@
     </header>
 
     <div class="workspace">
-      <aside class:open={sidebarOpen} class="sidebar" aria-label={t($language, '主导航')}>
+      <aside
+        class:open={sidebarOpen}
+        class="sidebar"
+        data-fh-component="sidebar"
+        aria-label={t($language, '主导航')}
+      >
         <nav class="nav" aria-label={t($language, '文件导航')}>
           {#each localRoots as root (root.id)}
             <button
@@ -5233,7 +5262,7 @@
               ondrop={onRootDrop}
               ondragend={onRootDragEnd}
             >
-              <Icon name="folder" size={18} />
+              <Icon name="server" size={18} />
               {#if root.shared}
                 <span class="nav-shared" title={t($language, '已共享给远程实例')}>
                   <Icon name="share" size={14} />
@@ -5288,7 +5317,7 @@
                     style={`background:${avatarColor(remote.owner_name ?? '')}`}
                   >{avatarInitial(remote.owner_name ?? '')}</span>
                 {:else}
-                  <Icon name="server" size={18} />
+                  <Icon name="globe" size={18} />
                 {/if}
                 <span class="nav-label">{rootLabel(root.alias)}</span>
                 {#if remoteStateBadge(root)}
@@ -5357,7 +5386,7 @@
                       style={`background:${avatarColor(remote.owner_name ?? '')}`}
                     >{avatarInitial(remote.owner_name ?? '')}</span>
                   {:else}
-                    <Icon name="server" size={18} />
+                    <Icon name="globe" size={18} />
                   {/if}
                   <span class="nav-label">{rootLabel(root.alias)}</span>
                   <span
@@ -5438,7 +5467,7 @@
             </div>
           {/each}
         </div>
-        <div class="app-version">
+        <div class="app-version" data-fh-component="app-version">
           <a
             class="version-link"
             href={versionInfo?.repository ?? 'https://github.com/Llesue/filehub'}
@@ -5488,7 +5517,7 @@
         ></button>
       {/if}
 
-      <div class="main">
+      <div class="main" data-fh-component="main">
         {#if appView === 'files'}
           <div class="pathbar">
             {#if !searchActive}
@@ -6090,7 +6119,11 @@
                   </section>
                 {:else if view === 'list'}
                   <div class="browser" class:refreshing={filesRefreshing}>
-                    <table class="file-table" bind:this={fileTable}>
+                    <table
+                      class="file-table"
+                      bind:this={fileTable}
+                      data-fh-component="file-table"
+                    >
                       <thead>
                         <tr>
                           <th class="check"></th>
@@ -6168,6 +6201,7 @@
                           {@const nameParts = splitFileName(entry.name, { isDir: entry.is_dir })}
                           <tr
                             data-entry-name={entry.name}
+                            data-fh-component="file-row"
                             class:selected={isSelected(entry.name)}
                             class:hidden-entry={isHiddenEntry(entry)}
                             class:drag-source={isDragSource(entry)}
@@ -6240,7 +6274,14 @@
                                 {#if entry.readable === false}
                                   <span class="perm-badge">{t($language, '无权限')}</span>
                                 {:else if entry.writable === false}
-                                  <span class="perm-badge">{t($language, '只读')}</span>
+                                  <span
+                                    class="perm-badge perm-badge--icon"
+                                    role="img"
+                                    aria-label={entryReadOnlyTitle()}
+                                    title={entryReadOnlyTitle()}
+                                  >
+                                    <Icon name="lock" size={11} />
+                                  </span>
                                 {/if}
                                 {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
                                 <span class="name-stem">{nameParts.stem}</span><span
@@ -6323,6 +6364,7 @@
                         <div
                           class="file-card"
                           data-entry-name={entry.name}
+                          data-fh-component="file-row"
                           class:selected={isSelected(entry.name)}
                           class:hidden-entry={isHiddenEntry(entry)}
                           class:drag-source={isDragSource(entry)}
@@ -6417,7 +6459,14 @@
                             {#if entry.readable === false}
                               <span class="perm-badge">{t($language, '无权限')}</span>
                             {:else if entry.writable === false}
-                              <span class="perm-badge">{t($language, '只读')}</span>
+                              <span
+                                class="perm-badge perm-badge--icon"
+                                role="img"
+                                aria-label={entryReadOnlyTitle()}
+                                title={entryReadOnlyTitle()}
+                              >
+                                <Icon name="lock" size={11} />
+                              </span>
                             {/if}
                             {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
                             <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
@@ -6451,6 +6500,7 @@
                         <div
                           class="file-tile"
                           data-entry-name={entry.name}
+                          data-fh-component="file-row"
                           class:selected={isSelected(entry.name)}
                           class:hidden-entry={isHiddenEntry(entry)}
                           class:drag-source={isDragSource(entry)}
@@ -6546,7 +6596,14 @@
                               {#if entry.readable === false}
                                 <span class="perm-badge">{t($language, '无权限')}</span>
                               {:else if entry.writable === false}
-                                <span class="perm-badge">{t($language, '只读')}</span>
+                                <span
+                                  class="perm-badge perm-badge--icon"
+                                  role="img"
+                                  aria-label={entryReadOnlyTitle()}
+                                  title={entryReadOnlyTitle()}
+                                >
+                                  <Icon name="lock" size={11} />
+                                </span>
                               {/if}
                               {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
                               <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
@@ -6675,7 +6732,10 @@
             : t($language, '预览')}</button
         >
       {/if}
-      {#if menuTargets.length === 1 && menuWritable && isSvgName(contextMenu.entry.name)}
+      {#if menuTargets.length === 1 &&
+      !currentReadOnly &&
+      menuWritable &&
+      isSvgName(contextMenu.entry.name)}
         <button type="button" role="menuitem" onclick={() => runContextAction('edit-source')}
           >{t($language, '编辑源码')}</button
         >
@@ -6997,10 +7057,12 @@
         preview = preview ? { ...preview, index } : null;
       }}
       previewEdge={systemFeatures.preview_edge ?? 2048}
-      onEditSource={(entry) => {
-        closePreview();
-        void openEditor(entry);
-      }}
+      onEditSource={currentReadOnly
+        ? undefined
+        : (entry) => {
+            closePreview();
+            void openEditor(entry);
+          }}
       onShare={sharePreviewEntry}
       onDetails={detailsPreviewEntry}
       onDelete={deletePreviewEntry}
@@ -7176,7 +7238,7 @@
             </span>
           {/if}
           <div class="editor-actions">
-            {#if isMarkdown(editorName)}
+            {#if isMarkdown(editorName) && !editorReadOnly}
               <button
                 type="button"
                 class="ghost"
@@ -8310,6 +8372,16 @@
     white-space: nowrap;
   }
 
+  .perm-badge--icon {
+    display: inline-flex;
+    width: 18px;
+    height: 16px;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    line-height: 1;
+  }
+
   .name-ext {
     flex: 0 0 auto;
     max-width: 45%;
@@ -8845,67 +8917,6 @@
     display: none;
   }
 
-  :global(.confirm-panel),
-  :global(.notice-dialog),
-  :global(.share-panel),
-  :global(.assign-dialog),
-  :global(.user-dialog),
-  :global(.path-dialog),
-  :global(.edit-dialog),
-  :global(.quota-dialog),
-  :global(.account-dialog) {
-    max-height: min(85dvh, 720px);
-    overflow-y: auto;
-  }
-
-  :global(.dialog-overlay),
-  :global(.notice-overlay),
-  :global(.share-overlay),
-  :global(.confirm-overlay) {
-    padding-bottom: max(24px, env(safe-area-inset-bottom, 24px));
-  }
-
-  @media (pointer: coarse) {
-    :global(.confirm-panel button),
-    :global(.notice-dialog button) {
-      min-height: 44px;
-    }
-  }
-
-  @media (max-width: 640px) {
-    :global(.confirm-overlay),
-    :global(.notice-overlay),
-    :global(.share-overlay),
-    :global(.dialog-overlay),
-    :global(.qr-overlay) {
-      align-items: end;
-      padding: 0;
-    }
-
-    :global(.confirm-panel),
-    :global(.notice-dialog),
-    :global(.share-panel),
-    :global(.assign-dialog),
-    :global(.user-dialog),
-    :global(.path-dialog),
-    :global(.edit-dialog),
-    :global(.quota-dialog),
-    :global(.account-dialog),
-    :global(.qr-dialog) {
-      width: 100%;
-      max-height: 88dvh;
-      border-radius: 16px 16px 0 0;
-      padding-bottom: max(20px, env(safe-area-inset-bottom, 20px));
-    }
-
-    :global(.confirm-panel button),
-    :global(.notice-dialog button),
-    :global(.share-panel button),
-    :global(.qr-dialog button) {
-      min-height: 44px;
-    }
-  }
-
   .card-menu {
     position: absolute;
     top: 8px;
@@ -8935,11 +8946,7 @@
   }
 
   :global(textarea),
-  :global(.markdown-preview),
-  :global(.dialog-overlay),
-  :global(.notice-overlay),
-  :global(.share-overlay),
-  :global(.confirm-overlay) {
+  :global(.markdown-preview) {
     overscroll-behavior: contain;
   }
 
@@ -9265,6 +9272,7 @@
     background: var(--surface-2);
     border-radius: var(--radius-sm);
     font-family: var(--font-mono);
+    tab-size: 4;
   }
 
   .markdown-preview :global(pre) {
@@ -9331,6 +9339,16 @@
     border: 1px solid var(--border);
     text-align: left;
     white-space: nowrap;
+  }
+
+  .markdown-preview :global(th[align='center']),
+  .markdown-preview :global(td[align='center']) {
+    text-align: center;
+  }
+
+  .markdown-preview :global(th[align='right']),
+  .markdown-preview :global(td[align='right']) {
+    text-align: right;
   }
 
   .markdown-preview :global(thead th) {

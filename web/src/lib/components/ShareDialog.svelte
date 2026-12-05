@@ -6,6 +6,7 @@
   import { copyText } from '../clipboard';
   import { language, t } from '../i18n';
   import { overlayGuard } from '../overlayGuard';
+  import ModeSwitch from './ModeSwitch.svelte';
 
   let {
     root,
@@ -85,19 +86,20 @@
   }
 </script>
 
-<div class="share-overlay" role="presentation" use:overlayGuard={onClose}>
+<div class="ui-dialog-overlay" role="presentation" use:overlayGuard={onClose}>
   <dialog
     open
-    class="share-panel"
+    class="ui-dialog ui-dialog--sm"
+    data-fh-component="share-dialog"
     aria-labelledby="share-title"
     onclick={(event) => event.stopPropagation()}
   >
-    <header>
+    <header class="ui-dialog__header">
       <div>
         <h2 id="share-title">{t($language, '分享')}</h2>
         <span class="share-name"><FileName name={name} isDir={isDir} /></span>
       </div>
-      <button type="button" class="icon-button" aria-label={t($language, '关闭')} onclick={onClose}>
+      <button type="button" class="ui-icon-button" aria-label={t($language, '关闭')} onclick={onClose}>
         <Icon name="close" size={20} />
       </button>
     </header>
@@ -106,10 +108,10 @@
       <div class="created">
         <p>{t($language, '分享已创建：')}</p>
         <code>{window.location.origin}{created.url}</code>
-        <div class="actions">
-          <button type="button" onclick={() => void copyLink()}>{t($language, '复制链接')}</button>
-          <button type="button" onclick={() => (qrOpen = true)}>{t($language, '二维码')}</button>
-          <button type="button" class="primary" onclick={onClose}>{t($language, '完成')}</button>
+        <div class="ui-dialog__footer">
+          <button type="button" class="ui-button ui-button--sm" onclick={() => void copyLink()}>{t($language, '复制链接')}</button>
+          <button type="button" class="ui-button ui-button--sm" onclick={() => (qrOpen = true)}>{t($language, '二维码')}</button>
+          <button type="button" class="ui-button ui-button--primary ui-button--sm" onclick={onClose}>{t($language, '完成')}</button>
         </div>
       </div>
     {:else}
@@ -122,6 +124,7 @@
         <label>
           <span>{t($language, '密码（可选）')}</span>
           <input
+            class="ui-input"
             bind:value={password}
             type="password"
             placeholder={t($language, '留空表示无密码')}
@@ -129,7 +132,7 @@
         </label>
         <label>
           <span>{t($language, '有效期')}</span>
-          <select bind:value={expiresDays}>
+          <select class="ui-select" bind:value={expiresDays}>
             <option value="0">{t($language, '永久')}</option>
             <option value="1">{t($language, '1 天')}</option>
             <option value="7">{t($language, '7 天')}</option>
@@ -137,15 +140,15 @@
           </select>
         </label>
         {#if isDir && paths.length === 1}
-          <label class="check">
-            <input
-              type="checkbox"
-              checked={readOnly}
+          <div class="ui-switch-row">
+            <span>{t($language, '权限')}</span>
+            <ModeSwitch
+              value={readOnly ? 'ro' : 'rw'}
               disabled={forcedReadOnly}
-              onchange={(event) => (readOnlyOverride = event.currentTarget.checked)}
+              label={t($language, '分享权限')}
+              onChange={(mode) => (readOnlyOverride = mode === 'ro')}
             />
-            {t($language, '只读分享')}
-          </label>
+          </div>
         {/if}
         {#if remote}
           <p class="hint">
@@ -153,9 +156,9 @@
           </p>
         {/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
-        <div class="actions">
-          <button type="button" onclick={onClose}>{t($language, '取消')}</button>
-          <button type="submit" class="primary" disabled={busy}
+        <div class="ui-dialog__footer">
+          <button type="button" class="ui-button ui-button--ghost" onclick={onClose}>{t($language, '取消')}</button>
+          <button type="submit" class="ui-button ui-button--primary" disabled={busy}
             >{busy ? t($language, '创建中…') : t($language, '创建分享')}</button
           >
         </div>
@@ -175,37 +178,8 @@
 {/if}
 
 <style>
-  .share-overlay {
-    position: fixed;
-    inset: 0;
-    z-index: var(--z-modal);
-    display: grid;
-    place-items: center;
-    padding: 24px;
-    background: var(--scrim);
-  }
-
-  .share-panel {
-    width: min(460px, 100%);
-    padding: 22px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
-    color: var(--text);
-    box-shadow: var(--shadow-2);
-  }
-
-  header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 18px;
-  }
-
-  header > div {
-    min-width: 0;
-    flex: 1;
+  .ui-dialog {
+    width: min(var(--modal-sm), 100%);
   }
 
   .share-name {
@@ -238,48 +212,6 @@
     font-size: var(--fs-13);
   }
 
-  input,
-  select {
-    height: 36px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    color: var(--text);
-  }
-
-  .check {
-    flex-direction: row;
-    align-items: center;
-  }
-
-  .check input {
-    width: auto;
-    height: auto;
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 6px;
-  }
-
-  .actions button {
-    height: 34px;
-    padding: 0 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    color: var(--text);
-  }
-
-  .actions .primary {
-    border-color: var(--accent);
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-
   .created p {
     margin: 0 0 8px;
     color: var(--text-2);
@@ -309,14 +241,4 @@
     font-size: var(--fs-13);
   }
 
-  .icon-button {
-    display: grid;
-    width: 34px;
-    height: 34px;
-    place-items: center;
-    border: 0;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--text-2);
-  }
 </style>

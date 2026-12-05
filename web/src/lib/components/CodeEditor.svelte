@@ -91,14 +91,19 @@
           indentWithTab,
           indentLess,
         } = commandsModule;
-        const { syntaxHighlighting, defaultHighlightStyle, bracketMatching, indentOnInput } =
-          languageModule;
+        const {
+          syntaxHighlighting,
+          defaultHighlightStyle,
+          bracketMatching,
+          indentOnInput,
+          indentUnit,
+        } = languageModule;
         readOnlyCompartment = new Compartment();
         makeReadOnlyExtensions = (locked) => [
           EditorView.editable.of(!locked),
           EditorState.readOnly.of(locked),
         ];
-        const textFile = /\.(txt|tsv)$/i.test(filename);
+        const textFile = /\.(txt|tsv|md|markdown)$/i.test(filename);
         const insertTabText: import('@codemirror/state').StateCommand = ({ state, dispatch }) => {
           const shouldIndent = state.selection.ranges.some((range) => {
             if (range.empty) return false;
@@ -122,6 +127,8 @@
           drawSelection(),
           dropCursor(),
           indentOnInput(),
+          EditorState.tabSize.of(4),
+          ...(textFile ? [indentUnit.of('\t')] : []),
           bracketMatching(),
           highlightActiveLine(),
           syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
@@ -218,6 +225,17 @@
       readonly={readonly}
       spellcheck="false"
       oninput={(event) => onchange(event.currentTarget.value)}
+      onkeydown={(event) => {
+        if (event.key !== 'Tab' || event.shiftKey || readonly) return;
+        event.preventDefault();
+        event.currentTarget.setRangeText(
+          '\t',
+          event.currentTarget.selectionStart,
+          event.currentTarget.selectionEnd,
+          'end',
+        );
+        onchange(event.currentTarget.value);
+      }}
     ></textarea>
   {/if}
   {#if failed}

@@ -133,7 +133,7 @@
 
     <div class="types">
       {#each summary.types as [label, count] (label)}
-        <span class="tag">{label} {count}</span>
+        <span class="ui-status">{label} {count}</span>
       {/each}
     </div>
 
@@ -230,13 +230,6 @@
     margin-bottom: 12px;
   }
 
-  .tag {
-    padding: 2px 8px;
-    border-radius: 99px;
-    background: var(--surface-2);
-    color: var(--text-2);
-    font-size: var(--fs-12);
-  }
 
   .lists {
     display: grid;

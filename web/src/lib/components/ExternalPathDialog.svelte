@@ -25,28 +25,31 @@
   }
 </script>
 
-<div class="dialog-overlay" role="presentation" use:overlayGuard={onClose}>
+<div class="ui-dialog-overlay" role="presentation" use:overlayGuard={onClose}>
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <form
-    class="path-dialog"
+    class="ui-dialog ui-dialog--sm path-dialog"
+    data-fh-component="external-path-dialog"
     onsubmit={(event) => void submit(event)}
     onclick={(event) => event.stopPropagation()}
   >
-    <header>
+    <header class="ui-dialog__header">
       <h2>{t($language, '添加外部路径')}</h2>
-      <button type="button" class="icon-button" aria-label={t($language, '关闭')} onclick={onClose}
+      <button type="button" class="ui-icon-button" aria-label={t($language, '关闭')} onclick={onClose}
         ><Icon name="close" size={18} /></button
       >
     </header>
-    <label
+    <label class="ui-field"
       ><span>{t($language, '服务器目录')}</span><input
+        class="ui-input"
         bind:value={path}
         placeholder="/mnt/red"
       /></label
     >
-    <label
+    <label class="ui-field"
       ><span>{t($language, '别名')}</span><input
+        class="ui-input"
         bind:value={alias}
         placeholder={t($language, '红盘')}
       /></label
@@ -55,10 +58,10 @@
       {t($language, '目录必须已存在且可读；添加后到用户卡片的“分配外部路径”中授权。')}
     </p>
     {#if error}<p class="error">{error}</p>{/if}
-    <footer>
-      <button type="button" class="ghost" onclick={onClose}>{t($language, '取消')}</button><button
-        type="submit"
-        disabled={busy || !path.trim() || !alias.trim()}
+    <footer class="ui-dialog__footer">
+      <button type="button" class="ui-button ui-button--ghost" onclick={onClose}
+        >{t($language, '取消')}</button
+      ><button type="submit" class="ui-button ui-button--primary" disabled={busy || !path.trim() || !alias.trim()}
         >{busy ? t($language, '添加中…') : t($language, '添加')}</button
       >
     </footer>
@@ -66,84 +69,17 @@
 </div>
 
 <style>
-  .dialog-overlay {
-    position: fixed;
-    inset: 0;
-    z-index: var(--z-modal);
-    display: grid;
-    place-items: center;
-    padding: 24px;
-    background: var(--scrim);
-  }
   .path-dialog {
-    display: grid;
     width: min(var(--modal-sm), 100%);
-    gap: 12px;
-    padding: 20px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
-    box-shadow: var(--shadow-2);
-  }
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  h2 {
-    margin: 0;
-    font-size: var(--fs-20);
-  }
-  label {
-    display: grid;
-    gap: 5px;
-    color: var(--text-2);
-    font-size: var(--fs-13);
-  }
-  input {
-    height: 38px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--text);
   }
   .hint {
     margin: 0;
     color: var(--text-2);
     font-size: var(--fs-12);
   }
-  .icon-button {
-    display: grid;
-    width: 30px;
-    height: 30px;
-    place-items: center;
-    border: 0;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--text-2);
-  }
   .error {
     margin: 0;
     color: var(--danger);
     font-size: var(--fs-13);
-  }
-  footer {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-  footer button {
-    height: 34px;
-    padding: 0 14px;
-    border: 1px solid var(--accent);
-    border-radius: var(--radius-sm);
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-  footer button.ghost {
-    border-color: var(--border);
-    background: transparent;
-    color: var(--text);
   }
 </style>

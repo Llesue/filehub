@@ -27,7 +27,7 @@
 
 {#if root.kind !== 'remote'}
   <span class="root-badge" style={`--root-badge-size:${size}px`}>
-    <Icon name="folder" size={size} />
+    <Icon name="server" size={size} />
   </span>
 {:else if mount && mount.avatar_version && !failed}
   <span class="root-badge avatar" style={`--root-badge-size:${size}px`}>
@@ -47,7 +47,7 @@
   </span>
 {:else}
   <span class="root-badge" style={`--root-badge-size:${size}px`}>
-    <Icon name="server" size={size} />
+    <Icon name="globe" size={size} />
   </span>
 {/if}
 

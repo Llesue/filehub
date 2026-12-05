@@ -7,6 +7,7 @@
   import Icon from './Icon.svelte';
   import PasswordDialog from './PasswordDialog.svelte';
   import RemoteShareSettings from './RemoteShareSettings.svelte';
+  import Switch from './Switch.svelte';
 
   let {
     user,
@@ -32,7 +33,7 @@
   let sharingOpen = $state(false);
   let avatarInput = $state<HTMLInputElement | null>(null);
   let avatarCropSrc = $state('');
-  let saving = $state(false);
+  let pending = $state<Record<string, boolean>>({});
   let shareActivityNotify = $state(true);
 
   onMount(() => {
@@ -52,15 +53,23 @@
     }
   }
 
-  async function persist(patch: Parameters<typeof api.updatePreferences>[0]): Promise<void> {
-    saving = true;
+  async function persist(
+    patch: Parameters<typeof api.updatePreferences>[0],
+    key?: string,
+  ): Promise<void> {
+    if (key && pending[key]) return;
+    if (key) pending = { ...pending, [key]: true };
     try {
       const result = await api.updatePreferences(patch, csrf);
       onPreferences(result.preferences);
     } catch (error) {
       showNotice(error instanceof Error ? error.message : t($language, '偏好保存失败'));
     } finally {
-      saving = false;
+      if (key) {
+        const next = { ...pending };
+        delete next[key];
+        pending = next;
+      }
     }
   }
 
@@ -89,7 +98,7 @@
   }
 </script>
 
-<section class="preferences-page">
+<section class="preferences-page" data-fh-component="preferences-page">
   <header class="page-header">
     <div>
       <h1>{t($language, '个人设置')}</h1>
@@ -138,9 +147,10 @@
 
   <section class="pref-card ui-card">
     <h2>{t($language, '外观')}</h2>
-    <label class="pref-row">
+    <label class="pref-row" data-fh-component="setting-row">
       <span>{t($language, '主题')}</span>
       <select
+        class="ui-select"
         value={preferences.theme}
         onchange={(event) =>
           void persist({
@@ -152,9 +162,10 @@
         <option value="dark">{t($language, '深色')}</option>
       </select>
     </label>
-    <label class="pref-row">
+    <label class="pref-row" data-fh-component="setting-row">
       <span>{t($language, '语言')}</span>
       <select
+        class="ui-select"
         value={preferences.language}
         onchange={(event) =>
           void persist({ language: (event.currentTarget as HTMLSelectElement).value as Lang })}
@@ -164,70 +175,66 @@
       </select>
     </label>
     {#if system.editor}
-      <div class="pref-row">
+      <label class="pref-row" data-fh-component="setting-row">
         <span>{t($language, '启用文本文件编辑')}</span>
-        <input
-          type="checkbox"
+        <Switch
           checked={preferences.editor_enabled}
-          onchange={(event) => void persist({ editor_enabled: event.currentTarget.checked })}
+          disabled={pending.editor_enabled}
+          onchange={(checked) => void persist({ editor_enabled: checked }, 'editor_enabled')}
         />
-      </div>
+      </label>
     {/if}
     {#if system.terminal && capabilities.terminal}
-      <div class="pref-row">
+      <label class="pref-row" data-fh-component="setting-row">
         <span>{t($language, '启用终端')}</span>
-        <input
-          type="checkbox"
+        <Switch
           checked={preferences.terminal_enabled}
-          onchange={(event) => void persist({ terminal_enabled: event.currentTarget.checked })}
+          disabled={pending.terminal_enabled}
+          onchange={(checked) => void persist({ terminal_enabled: checked }, 'terminal_enabled')}
         />
-      </div>
+      </label>
     {/if}
   </section>
 
   <section class="pref-card ui-card">
     <h2>{t($language, '文件浏览')}</h2>
     {#if canMountRemote}
-      <div class="pref-row">
+      <label class="pref-row" data-fh-component="setting-row">
         <span>{t($language, '启用远程目录挂载')}</span>
-        <input
-          type="checkbox"
+        <Switch
           checked={preferences.remote_mount_enabled}
-          disabled={saving}
-          onchange={(event) =>
-            void persist({ remote_mount_enabled: event.currentTarget.checked })}
+          disabled={pending.remote_mount_enabled}
+          onchange={(checked) =>
+            void persist({ remote_mount_enabled: checked }, 'remote_mount_enabled')}
         />
-      </div>
+      </label>
     {/if}
-    <label class="pref-row">
+    <label class="pref-row" data-fh-component="setting-row">
       <span>{t($language, '显示隐藏文件')}</span>
-      <input
-        type="checkbox"
+      <Switch
         checked={preferences.show_hidden}
-        onchange={(event) => void persist({ show_hidden: event.currentTarget.checked })}
+        disabled={pending.show_hidden}
+        onchange={(checked) => void persist({ show_hidden: checked }, 'show_hidden')}
       />
     </label>
     {#if system.thumbnails}
-      <div class="pref-row">
+      <label class="pref-row" data-fh-component="setting-row">
         <span>{t($language, '显示缩略图')}</span>
-        <input
-          type="checkbox"
+        <Switch
           checked={preferences.show_thumbnails}
-          onchange={(event) => void persist({ show_thumbnails: event.currentTarget.checked })}
+          disabled={pending.show_thumbnails}
+          onchange={(checked) => void persist({ show_thumbnails: checked }, 'show_thumbnails')}
         />
-      </div>
+      </label>
     {/if}
-    <div class="pref-row">
+    <label class="pref-row" data-fh-component="setting-row">
       <span>{t($language, '分享访问通知')}</span>
-      <input
-        type="checkbox"
-        checked={shareActivityNotify}
-        onchange={(event) => setShareActivityNotify(event.currentTarget.checked)}
-      />
-    </div>
-    <label class="pref-row">
+      <Switch checked={shareActivityNotify} onchange={setShareActivityNotify} />
+    </label>
+    <label class="pref-row" data-fh-component="setting-row">
       <span>{t($language, '上传同名文件')}</span>
       <select
+        class="ui-select"
         value={preferences.upload_conflict}
         onchange={(event) =>
           void persist({
@@ -242,7 +249,7 @@
     </label>
   </section>
 
-  {#if saving}<p class="saving">{t($language, '保存中…')}</p>{/if}
+  {#if Object.keys(pending).length > 0}<p class="saving">{t($language, '保存中…')}</p>{/if}
 </section>
 
 <PasswordDialog
@@ -362,9 +369,10 @@
   }
   .pref-action {
     align-self: flex-start;
-    padding: 7px 12px;
+    height: var(--control-h);
+    padding: 0 12px;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--radius-control);
     background: var(--surface-2);
     color: var(--text);
     cursor: pointer;
@@ -379,19 +387,8 @@
     color: var(--text);
     font-size: var(--fs-13);
   }
-  .pref-row select {
+  .pref-row .ui-select {
     width: min(220px, 50%);
-    height: 34px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--text);
-  }
-  .pref-row input[type='checkbox'] {
-    width: 18px;
-    height: 18px;
-    accent-color: var(--accent);
   }
   .saving {
     color: var(--text-2);

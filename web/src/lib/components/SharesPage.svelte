@@ -9,7 +9,10 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import FileTypeIcon from './FileTypeIcon.svelte';
   import Icon from './Icon.svelte';
+  import ModeSwitch from './ModeSwitch.svelte';
+  import PencilHint from './PencilHint.svelte';
   import ShareQrDialog from './ShareQrDialog.svelte';
+  import Switch from './Switch.svelte';
 
   let { csrf }: { csrf: string } = $props();
   let shares = $state<ShareInfo[]>([]);
@@ -29,7 +32,12 @@
   let passwordEditId = $state<number | null>(null);
   let passwordDraft = $state('');
   let refreshing = $state(false);
+  let pendingShares = $state<Record<number, boolean>>({});
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
+
+  function setSharePending(id: number, value: boolean): void {
+    pendingShares = { ...pendingShares, [id]: value };
+  }
 
   function fileName(path: string): string {
     return path.split(/[\\/]/).pop() ?? path;
@@ -110,6 +118,8 @@
     share: ShareInfo,
     patch: Parameters<typeof api.updateShare>[1],
   ): Promise<boolean> {
+    if (pendingShares[share.id]) return false;
+    setSharePending(share.id, true);
     try {
       await api.updateShare(share.id, patch, csrf);
       await refresh();
@@ -117,6 +127,8 @@
     } catch (error) {
       showNotice(error instanceof Error ? error.message : t($language, '修改分享失败'));
       return false;
+    } finally {
+      setSharePending(share.id, false);
     }
   }
 
@@ -208,7 +220,7 @@
   }
 </script>
 
-<section class="shares-page">
+<section class="shares-page" data-fh-component="shares-page">
   <header>
     <div>
       <h1>{t($language, '分享管理')}</h1>
@@ -219,11 +231,11 @@
   {#if loading}<p class="muted">{t($language, '加载中…')}</p>{:else}
     <div class="share-list">
       {#each shares as share (share.id)}
-        <article class="share-card ui-card" class:revoked={isStopped(share)}>
+        <article class="share-card ui-card" data-fh-component="share-row" class:revoked={isStopped(share)}>
           <div class="share-head">
             <FileTypeIcon name={shareLabel(share)} isDir={share.is_dir} size={24} />
             <strong>{shareLabel(share)}</strong>
-            {#if share.remote}<span class="remote-badge">{t($language, '远程')}</span>{/if}
+            {#if share.remote}<span class="ui-status">{t($language, '远程')}</span>{/if}
             <div class="share-actions">
               {#if !isStopped(share)}
                 {#if passwordEditId === share.id}
@@ -235,6 +247,7 @@
                     }}
                   >
                     <input
+                      class="ui-input ui-input--sm"
                       bind:value={passwordDraft}
                       placeholder={t($language, '新密码，留空清除')}
                     />
@@ -247,27 +260,30 @@
                   <button
                     type="button"
                     class="inline-control"
+                    disabled={pendingShares[share.id]}
                     onclick={() => {
                       passwordEditId = share.id;
                       passwordDraft = '';
-                    }}>{share.has_password ? t($language, '有密码') : t($language, '无密码')}</button
+                    }}
+                    >{share.has_password ? t($language, '有密码') : t($language, '无密码')}<PencilHint
+                      size={11}
+                    /></button
                   >
                 {/if}
                 {#if share.is_dir}
-                  <select
-                    value={share.read_only ? 'read' : 'write'}
-                    aria-label={t($language, '权限')}
-                    onchange={(event) =>
-                      void update(share, { read_only: event.currentTarget.value === 'read' })}
-                  >
-                    <option value="write" disabled={share.remote && share.upstream_writable === false}
-                      >{t($language, '读写')}</option
-                    >
-                    <option value="read">{t($language, '只读')}</option>
-                  </select>
+                  <ModeSwitch
+                    value={share.read_only ? 'ro' : 'rw'}
+                    disabled={pendingShares[share.id] ||
+                      (share.remote && share.upstream_writable === false)}
+                    label={`${shareLabel(share)} · ${t($language, '权限')}`}
+                    onChange={(mode) =>
+                      void update(share, { read_only: mode === 'ro' })}
+                  />
                 {/if}
                 <select
+                  class="ui-select ui-select--sm"
                   value=""
+                  disabled={pendingShares[share.id]}
                   aria-label={t($language, '过期时间')}
                   onchange={(event) => {
                     const select = event.currentTarget;
@@ -291,11 +307,20 @@
                   >{t($language, '重置链接')}</button
                 >
               {/if}
-              <button type="button" class="small" onclick={() => void toggleShare(share)}>
-                {isStopped(share) ? t($language, '启用分享') : t($language, '停止分享')}
-              </button>
-              <button type="button" class="small danger" onclick={() => (deleteTarget = share)}
-                >{t($language, '删除')}</button
+              <span class="share-toggle">
+                <span class="ui-status">{t($language, '分享')}</span>
+                <Switch
+                  checked={!isStopped(share)}
+                  disabled={pendingShares[share.id]}
+                  label={t($language, '启用分享')}
+                  onchange={() => void toggleShare(share)}
+                />
+              </span>
+              <button
+                type="button"
+                class="small danger"
+                disabled={pendingShares[share.id]}
+                onclick={() => (deleteTarget = share)}>{t($language, '删除')}</button
               >
             </div>
           </div>
@@ -422,7 +447,6 @@
     align-items: center;
     gap: 8px;
   }
-  .remote-badge { padding: 2px 7px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: var(--fs-11); }
   .share-head strong {
     overflow: hidden;
     min-width: 0;
@@ -454,15 +478,19 @@
     font-size: var(--fs-12);
   }
   .small,
-  .inline-control,
-  select {
-    height: 30px;
+  .inline-control {
+    height: var(--control-h-sm);
     padding: 0 8px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-control);
     background: var(--surface);
     color: var(--text);
     font-size: var(--fs-12);
+  }
+  .share-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
   .inline-control {
     padding: 0;
@@ -477,14 +505,8 @@
     display: flex;
     gap: 4px;
   }
-  .inline-password input {
+  .inline-password .ui-input {
     width: 150px;
-    height: 30px;
-    padding: 0 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--text);
   }
   .danger-text {
     color: var(--danger);
@@ -512,8 +534,8 @@
 
     .small,
     .inline-control,
-    select {
-      height: 40px;
+    .ui-select {
+      height: 44px;
     }
 
     .inline-password {

@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.3.1 - 2026-12-06
+
+### Added
+
+- Remote sharing settings show each shared folder as a card with downstream-sharing switches, a read/write switch, token count and revoke action.
+- Assigning external paths supports multi-select and per-path read/write permissions.
+- The custom CSS editor now has CSS syntax highlighting, `.css` upload, a byte counter and a variables/selectors reference.
+- Stable CSS variables and `data-fh-*` hooks for custom CSS; see `docs/custom-css.md`.
+
+### Changed
+
+- Settings controls are unified: capsule switches for on/off settings, square checkboxes for multi-select and permission matrices, and capsule read/write switches.
+- Status-only information is rendered as gray text instead of pill-shaped controls.
+- External paths, user roots and remote mounts use compact access-row cards; remote shares use a card list.
+- Revoking a shared directory or access token, and promoting a user to admin, now require confirmation; row-level pending states prevent double submits.
+- Shared `ui-*` primitives replace duplicated dialog, button, input and table styles.
+- Tab in Markdown and plain-text editors inserts a real tab at the cursor instead of indenting the whole line, with four-column tab stops; Markdown preview uses the same tab size.
+- Local roots use the server icon; remote roots without an avatar use the globe icon.
+
+### Fixed
+
+- English token counts showed “1 tokens”; Chinese could display an internal singular key. Counts are now correct in both languages.
+- Editable controls and read-only status looked the same on remote mount and settings screens.
+- Read-only file entries show a lock icon with a reason tooltip instead of a text badge, freeing filename space; read-only text files no longer expose edit actions.
+- Markdown preview now honors table center and right alignment markers.
+- Custom branding icons are rounded in the browser tab favicon.
+
 ## v0.3.0 - 2026-12-05
 
 ### Added

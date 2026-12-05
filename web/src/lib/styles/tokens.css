@@ -76,9 +76,22 @@
 
   --radius-sm: 4px;
   --radius: 8px;
+  --radius-control: 8px;
   --radius-pill: 20px;
   --shadow-1: 0 1px 3px rgba(60, 64, 67, 0.18);
   --shadow-2: 0 8px 24px rgba(60, 64, 67, 0.2);
+
+  --control-h: 36px;
+  --control-h-sm: 32px;
+  --switch-w: 36px;
+  --switch-h: 20px;
+  --switch-thumb: 16px;
+  --switch-on: var(--accent);
+  --switch-off: #cdd1d6;
+  --switch-thumb-color: #ffffff;
+  --status-fs: var(--fs-12);
+  --status-color: var(--text-2);
+  --table-row-h: 44px;
 
   --motion-fast: 120ms;
   --motion-base: 180ms;
@@ -137,4 +150,6 @@
 
   --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.4);
   --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --switch-off: #5f6368;
+  --switch-thumb-color: #e8eaed;
 }

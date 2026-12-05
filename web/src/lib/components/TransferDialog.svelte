@@ -4,6 +4,7 @@
   import { type RemoteMount, type Root } from '../api';
   import { language, rootAlias, t } from '../i18n';
   import DirectoryPicker from './DirectoryPicker.svelte';
+  import Switch from './Switch.svelte';
 
   let {
     open,
@@ -46,7 +47,7 @@
 
 {#if open}
   <div
-    class="dialog-overlay"
+    class="ui-dialog-overlay"
     role="presentation"
     onpointerdown={(event) => (overlayPressed = event.target === event.currentTarget)}
     onclick={(event) => {
@@ -56,7 +57,7 @@
   >
     <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
     <form
-      class="transfer-dialog"
+      class="ui-dialog transfer-dialog" data-fh-component="transfer-dialog"
       role="dialog"
       aria-modal="true"
       aria-label={mode === 'copy' ? t($language, '复制到') : t($language, '移动到')}
@@ -86,94 +87,42 @@
       {#if targetReadOnly}
         <p class="readonly-hint">{t($language, '目标目录不可写')}</p>
       {/if}
-      <label class="option">
-        <input type="checkbox" bind:checked={preserveMtime} />
+      <label class="option ui-switch-row">
         <span>{t($language, '保留修改时间')}</span>
+        <Switch checked={preserveMtime} onchange={(checked) => (preserveMtime = checked)} />
       </label>
-      <div class="dialog-actions">
-        <button type="button" class="ghost" onclick={onClose}>{t($language, '取消')}</button>
-        <button type="submit" disabled={targetReadOnly}
+      <footer class="ui-dialog__footer">
+        <button type="button" class="ui-button ui-button--ghost" onclick={onClose}>{t($language, '取消')}</button>
+        <button type="submit" class="ui-button ui-button--primary" disabled={targetReadOnly}
           >{mode === 'copy' ? t($language, '复制到这里') : t($language, '移动到这里')}</button
         >
-      </div>
+      </footer>
     </form>
   </div>
 {/if}
 
 <style>
-  .dialog-overlay {
-    position: fixed;
-    inset: 0;
-    z-index: var(--z-modal);
-    display: grid;
-    place-items: center;
-    padding: 24px;
-    background: var(--scrim);
-  }
-
   .transfer-dialog {
-    display: grid;
     width: min(var(--modal-md), 100%);
-    gap: 12px;
-    padding: var(--modal-padding);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
-    box-shadow: var(--shadow-2);
   }
-
   h2 {
     margin: 0;
     font-size: var(--fs-20);
     font-weight: 600;
   }
-
   .hint {
     margin: 0;
     color: var(--text-2);
     font-size: var(--fs-13);
   }
-
   .readonly-hint {
     margin: 0;
     color: var(--danger);
     font-size: var(--fs-13);
   }
-
   .option {
-    display: flex;
-    align-items: center;
-    gap: 8px;
     color: var(--text-2);
-    font-size: var(--fs-13);
     cursor: pointer;
-  }
-
-  .option input {
-    width: 15px;
-    height: 15px;
-    margin: 0;
-    accent-color: var(--accent);
-  }
-
-  .dialog-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-
-  .dialog-actions button {
-    height: 38px;
-    padding: 0 16px;
-    border: 1px solid var(--accent);
-    border-radius: var(--radius-sm);
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-
-  .dialog-actions button.ghost {
-    border-color: var(--border);
-    background: transparent;
-    color: var(--text);
+    font-size: var(--fs-13);
   }
 </style>
