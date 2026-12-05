@@ -42,7 +42,8 @@
   let grantPath = $state('');
   let grantLabel = $state('');
   let grantMode = $state<'ro' | 'rw'>('ro');
-  let grantChain = $state(false);
+  let grantPublicShare = $state(false);
+  let grantChainGrant = $state(false);
   let grantPickerOpen = $state(false);
   let grantRootReadOnly = $derived(
     roots.find((root) => root.id === grantRoot)?.read_only === true,
@@ -85,7 +86,8 @@
       rotated = false;
       copied = false;
       grantOpen = false;
-      grantChain = false;
+      grantPublicShare = false;
+      grantChainGrant = false;
       tokenOpen = false;
       addDirToken = null;
       detailsToken = null;
@@ -150,7 +152,7 @@
       tokens = tokenResult.tokens.filter((token) => !token.revoked);
       const chainAllowed = new Set(
         mountResult.mounts
-          .filter((mount) => mount.allow_chain_share)
+          .filter((mount) => mount.allow_chain_grant ?? mount.allow_chain_share)
           .map((mount) => mount.root_id),
       );
       roots = rootResult.roots.filter(
@@ -231,13 +233,39 @@
     }
   }
 
-  async function toggleGrantChain(grant: RemoteGrantInfo): Promise<void> {
+  function grantAllowsPublicShare(grant: RemoteGrantInfo): boolean {
+    return grant.allow_public_share ?? grant.allow_chain_share;
+  }
+
+  function grantAllowsChainGrant(grant: RemoteGrantInfo): boolean {
+    return grant.allow_chain_grant ?? grant.allow_chain_share;
+  }
+
+  async function toggleGrantPermission(
+    grant: RemoteGrantInfo,
+    permission: 'public' | 'grant',
+  ): Promise<void> {
     busy = true;
     error = '';
+    const allowPublicShare =
+      permission === 'public' ? !grantAllowsPublicShare(grant) : grantAllowsPublicShare(grant);
+    const allowChainGrant =
+      permission === 'grant' ? !grantAllowsChainGrant(grant) : grantAllowsChainGrant(grant);
     try {
-      await api.remoteUpdateGrantChain(grant.id, !grant.allow_chain_share, csrf);
+      await api.remoteUpdateGrantPermissions(
+        grant.id,
+        { allowPublicShare, allowChainGrant },
+        csrf,
+      );
       grants = grants.map((item) =>
-        item.id === grant.id ? { ...item, allow_chain_share: !grant.allow_chain_share } : item,
+        item.id === grant.id
+          ? {
+              ...item,
+              allow_public_share: allowPublicShare,
+              allow_chain_grant: allowChainGrant,
+              allow_chain_share: allowPublicShare || allowChainGrant,
+            }
+          : item,
       );
     } catch (value) {
       error = message(value);
@@ -270,14 +298,16 @@
         grantPath.trim(),
         grantLabel.trim(),
         grantMode,
-        grantChain,
+        grantPublicShare,
+        grantChainGrant,
         csrf,
       );
       grantOpen = false;
       grantPath = '';
       grantLabel = '';
       grantMode = 'ro';
-      grantChain = false;
+      grantPublicShare = false;
+      grantChainGrant = false;
       await load();
     } catch (value) {
       error = message(value);
@@ -405,7 +435,7 @@
 
   async function removeTokenGrant(token: RemoteTokenInfo, grantId: number): Promise<void> {
     if (token.grant_ids.length <= 1) {
-      error = t($language, '令牌至少需要一个授权目录');
+      error = t($language, '令牌至少需要一个共享目录');
       return;
     }
     busy = true;
@@ -483,7 +513,7 @@
       <header>
         <div>
           <h2>{t($language, '远程共享设置')}</h2>
-          <p>{t($language, '允许其他 FileHub 实例挂载你授权的目录。')}</p>
+          <p>{t($language, '允许其他 FileHub 实例挂载你共享的目录。')}</p>
         </div>
         <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={onClose}>
           <Icon name="close" size={16} />
@@ -493,9 +523,9 @@
       {#if error}<p class="error">{error}</p>{/if}
 
       <div class="section-head ui-section-header">
-        <h3>{t($language, '授权目录')}</h3>
+        <h3>{t($language, '共享目录')}</h3>
         <button type="button" class="add-button" onclick={() => { grantOpen = true; grantPickerOpen = false; }}>
-          + {t($language, '添加授权目录')}
+          + {t($language, '添加共享目录')}
         </button>
       </div>
       <div class="list">
@@ -523,23 +553,38 @@
                   <span class="inline-text">{grant.label}</span><PencilHint size={11} />
                 </button>
               {/if}
-              <span class="path">{displayPath(grant)}</span>
-              {#if grant.chain_depth > 0}
-                <span class="chain-depth" title={grant.chain_path.join(' ← ')}
-                  >{t($language, '链式 {depth} 级', { depth: grant.chain_depth })}</span
+              <div class="meta-sub">
+                <span class="path">{displayPath(grant)}</span>
+                {#if grant.chain_depth > 0}
+                  <span class="chain-depth" title={grant.chain_path.join(' ← ')}
+                    >{t($language, '多级共享 {depth} 级', { depth: grant.chain_depth })}</span
+                  >
+                {/if}
+              </div>
+              <div class="meta-perms">
+                <button
+                  type="button"
+                  class="chain-link"
+                  class:on={grantAllowsPublicShare(grant)}
+                  disabled={busy}
+                  onclick={() => void toggleGrantPermission(grant, 'public')}
                 >
-              {/if}
-              <button
-                type="button"
-                class="chain-link"
-                class:on={grant.allow_chain_share}
-                disabled={busy}
-                onclick={() => void toggleGrantChain(grant)}
-              >
-                {grant.allow_chain_share
-                  ? t($language, '链式已开')
-                  : t($language, '允许链式')}
-              </button>
+                  {grantAllowsPublicShare(grant)
+                    ? t($language, '下游可分享')
+                    : t($language, '允许下游分享')}
+                </button>
+                <button
+                  type="button"
+                  class="chain-link"
+                  class:on={grantAllowsChainGrant(grant)}
+                  disabled={busy}
+                  onclick={() => void toggleGrantPermission(grant, 'grant')}
+                >
+                  {grantAllowsChainGrant(grant)
+                    ? t($language, '下游可继续共享')
+                    : t($language, '允许下游继续共享')}
+                </button>
+              </div>
             </div>
             <button
               type="button"
@@ -556,7 +601,7 @@
             </button>
           </div>
         {:else}
-          {#if !loading}<p class="hint">{t($language, '还没有授权目录。')}</p>{/if}
+          {#if !loading}<p class="hint">{t($language, '还没有共享目录。')}</p>{/if}
         {/each}
       </div>
 
@@ -673,7 +718,7 @@
       onclick={(event) => backdropClick(event, () => (grantOpen = false))}
     >
       <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
-        <header><h2>{t($language, '添加授权目录')}</h2></header>
+        <header><h2>{t($language, '添加共享目录')}</h2></header>
         <div class="field">
           <span>{t($language, '根目录')}</span>
           <RootSelect
@@ -729,14 +774,21 @@
           </select>
         </label>
         {#if grantRootReadOnly}
-          <p class="hint">{t($language, '上游目录只读，只能创建只读授权。')}</p>
+          <p class="hint">{t($language, '上游目录只读，只能创建只读共享。')}</p>
         {/if}
         <label class="check-row">
-          <input type="checkbox" bind:checked={grantChain} />
-          <span>{t($language, '允许链式分享')}</span>
+          <input type="checkbox" bind:checked={grantPublicShare} />
+          <span>{t($language, '允许下游分享此目录')}</span>
         </label>
         <p class="hint">
-          {t($language, '允许对方把这个目录挂载后再分享给其他 FileHub。默认关闭。')}
+          {t($language, '允许下游为这个远程目录创建公开分享链接。默认关闭。')}
+        </p>
+        <label class="check-row">
+          <input type="checkbox" bind:checked={grantChainGrant} />
+          <span>{t($language, '允许下游继续共享此目录')}</span>
+        </label>
+        <p class="hint">
+          {t($language, '允许下游为这个远程目录创建新的共享目录。默认关闭。')}
         </p>
         <footer>
           <button type="button" onclick={() => { grantOpen = false; grantPickerOpen = false; }}>{t($language, '取消')}</button>
@@ -802,7 +854,7 @@
               <span class="check-name">{grant.label}</span>
               <span class="check-path">{displayPath(grant)}</span>
               <span class="mode">{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span>
-              {#if authorized}<span class="tag">{t($language, '已授权')}</span>{/if}
+              {#if authorized}<span class="tag">{t($language, '已包含')}</span>{/if}
             </label>
           {/each}
         </div>
@@ -884,7 +936,9 @@
   .add-button { height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); cursor: pointer; }
   .list { display: grid; gap: 8px; }
   .grant-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: 10px; padding: 10px 12px; }
-  .grant-row .meta { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
+  .grant-row .meta { display: flex; flex-direction: column; align-items: stretch; gap: 2px; min-width: 0; overflow: hidden; }
+  .meta-sub { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+  .meta-perms { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
   .inline-name { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 4px; min-width: 0; max-width: 100%; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer; }
   .inline-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

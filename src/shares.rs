@@ -115,7 +115,7 @@ pub async fn create(
             .await
             .map_err(AppError::internal)?
             .ok_or(AppError::GrantRevoked)?;
-        if !mount.allow_chain_share {
+        if !mount.allow_public_share {
             return Err(AppError::ChainSharingDisabled);
         }
         let path = candidates[0].trim_matches(['/', '\\']).to_owned();
@@ -1551,7 +1551,13 @@ pub async fn rtc(
 
 async fn share_rtc_session(state: Arc<AppState>, share: Share, path: String, socket: WebSocket) {
     let mut signal = crate::federation::data::ServerWsLink::new(socket);
-    let stun = state.settings().settings.federation.stun_servers.clone();
+    let mut stun = state.settings().settings.federation.stun_servers.clone();
+    if !stun.is_empty() {
+        stun = crate::stun::select_first_cached(&stun, crate::stun::PROBE_TIMEOUT)
+            .await
+            .map(|server| vec![server])
+            .unwrap_or_default();
+    }
     let Some(init) = crate::browser_rtc::recv_json(&mut signal, Duration::from_secs(15)).await
     else {
         return;
@@ -1598,7 +1604,7 @@ async fn share_rtc_session(state: Arc<AppState>, share: Share, path: String, soc
                 return;
             }
         };
-        if !mount.allow_chain_share {
+        if !mount.allow_public_share {
             crate::browser_rtc::fail(&mut signal, &AppError::ChainSharingDisabled).await;
             return;
         }

@@ -1379,6 +1379,9 @@ async fn transfer_job_copies_many_files_with_parallel_workers() {
     let body = json_body(response).await;
     let job = wait_job(&app, body["job_id"].as_str().unwrap()).await;
     assert_eq!(job["status"], "completed", "{job}");
+    let files = job["files"].as_array().expect("job files missing");
+    assert_eq!(files.len(), 1, "one selected directory is one row: {job}");
+    assert_eq!(files[0]["status"], "done", "{job}");
     for dir in 0..4 {
         for file in 0..10 {
             assert_eq!(
@@ -1386,6 +1389,47 @@ async fn transfer_job_copies_many_files_with_parallel_workers() {
                 format!("{dir}-{file}").as_bytes()
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn transfer_job_exposes_each_selected_file() {
+    let app = setup_app().await;
+    std::fs::create_dir_all(app.home.join("rows")).unwrap();
+    std::fs::write(app.home.join("one.txt"), b"one").unwrap();
+    std::fs::write(app.home.join("two.txt"), b"two").unwrap();
+    let response = send_json(
+        &app.router,
+        Method::POST,
+        "/api/v1/fs/transfer-jobs",
+        Some(&app.cookie),
+        Some(&app.csrf),
+        json!({
+            "source_root": app.root_id,
+            "paths": ["one.txt", "two.txt"],
+            "dest_root": app.root_id,
+            "dest_path": "rows",
+            "move_items": false,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let job = wait_job(&app, body["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "completed", "{job}");
+    let files = job["files"].as_array().expect("job files missing");
+    assert_eq!(
+        files.len(),
+        2,
+        "both selected files should have rows: {job}"
+    );
+    for name in ["one.txt", "two.txt"] {
+        let row = files
+            .iter()
+            .find(|file| file["name"] == name)
+            .unwrap_or_else(|| panic!("missing row for {name}: {job}"));
+        assert_eq!(row["status"], "done", "{job}");
+        assert_eq!(row["bytes_total"], 3, "{job}");
     }
 }
 

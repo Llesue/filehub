@@ -27,6 +27,24 @@ fn require_outbound(state: &Arc<AppState>, user: &User) -> Result<(), AppError> 
     Ok(())
 }
 
+/// Read the split permissions from a grant JSON. Older peers only expose the
+/// legacy `allow_chain_share`; map it to both new permissions for compatibility.
+fn grant_permissions(grant: &Value) -> (bool, bool) {
+    let legacy = grant
+        .get("allow_chain_share")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let public_share = grant
+        .get("allow_public_share")
+        .and_then(Value::as_bool)
+        .unwrap_or(legacy);
+    let chain_grant = grant
+        .get("allow_chain_grant")
+        .and_then(Value::as_bool)
+        .unwrap_or(legacy);
+    (public_share, chain_grant)
+}
+
 async fn target_for(state: &Arc<AppState>, url: &str) -> Result<ssrf::ResolvedTarget, AppError> {
     let settings = state.settings();
     ssrf::resolve(
@@ -77,7 +95,7 @@ async fn client_for_mount(
 
 /// Refresh the cached grant metadata (mode, label, chain flags) from the peer.
 /// Mounts are created with a snapshot of the grant; the source can change its
-/// `allow_chain_share` later without remounting.
+/// permissions later, so every health pass updates the local cache.
 pub(crate) async fn refresh_mount_grant(
     state: &Arc<AppState>,
     mount: &FederationMount,
@@ -97,10 +115,7 @@ pub(crate) async fn refresh_mount_grant(
     };
     let label = grant.get("label").and_then(Value::as_str);
     let mode = grant.get("mode").and_then(Value::as_str).unwrap_or("ro");
-    let allow_chain_share = grant
-        .get("allow_chain_share")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let (allow_public_share, allow_chain_grant) = grant_permissions(grant);
     let chain_depth = grant
         .get("chain_depth")
         .and_then(Value::as_i64)
@@ -115,7 +130,7 @@ pub(crate) async fn refresh_mount_grant(
     if label.is_some() {
         let _ = state
             .db
-            .federation_update_mount_grant(mount.id, mount.user_id, label, None)
+            .federation_update_mount_grant(mount.id, mount.user_id, label)
             .await;
     }
     if let Some(capabilities) = grant.get("capabilities") {
@@ -137,6 +152,11 @@ pub(crate) async fn refresh_mount_grant(
             || !change.downgraded_shares.is_empty()
         {
             crate::federation::proxy::invalidate_root(state, mount.root_id);
+            state.events.publish(
+                "roots.changed",
+                Some(mount.user_id),
+                json!({ "user_id": mount.user_id, "root_id": mount.root_id }),
+            );
         }
     }
     state
@@ -144,30 +164,34 @@ pub(crate) async fn refresh_mount_grant(
         .federation_update_mount_chain(
             mount.id,
             mount.user_id,
-            allow_chain_share,
+            allow_public_share,
+            allow_chain_grant,
             chain_depth,
             &chain_path,
         )
         .await
         .map_err(AppError::internal)?;
-    if !allow_chain_share {
-        revoke_mount_downstream(state, mount.user_id, mount.root_id).await?;
+    if !allow_public_share {
+        revoke_mount_shares(state, mount.user_id, mount.root_id).await?;
+    }
+    if !allow_chain_grant {
+        revoke_mount_grants(state, mount.user_id, mount.root_id).await?;
     }
     Ok(())
 }
 
-/// Revoke all local downstream grants/shares when chained sharing is disabled.
-pub(crate) async fn revoke_mount_downstream(
+/// Revoke all local downstream grants under a remote root.
+pub(crate) async fn revoke_mount_grants(
     state: &Arc<AppState>,
     user_id: i64,
     root_id: i64,
 ) -> Result<(), AppError> {
     let revoked = state
         .db
-        .federation_revoke_root_downstream(user_id, root_id)
+        .federation_revoke_root_grants(user_id, root_id)
         .await
         .map_err(AppError::internal)?;
-    for grant_id in &revoked.grants {
+    for grant_id in &revoked {
         crate::federation::presence::notify_grant(
             state,
             user_id,
@@ -176,7 +200,28 @@ pub(crate) async fn revoke_mount_downstream(
             json!({ "grant": grant_id }),
         );
     }
-    for share_id in &revoked.shares {
+    if !revoked.is_empty() {
+        state.events.publish(
+            "roots.changed",
+            Some(user_id),
+            json!({ "user_id": user_id, "root_id": root_id }),
+        );
+    }
+    Ok(())
+}
+
+/// Revoke all local public shares under a remote root.
+pub(crate) async fn revoke_mount_shares(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root_id: i64,
+) -> Result<(), AppError> {
+    let revoked = state
+        .db
+        .federation_revoke_root_shares(user_id, root_id)
+        .await
+        .map_err(AppError::internal)?;
+    for share_id in &revoked {
         state
             .events
             .publish("share.revoked", Some(user_id), json!({ "id": share_id }));
@@ -184,7 +229,7 @@ pub(crate) async fn revoke_mount_downstream(
             .events
             .publish_share("share.revoked", *share_id, json!({ "id": share_id }));
     }
-    if !revoked.grants.is_empty() || !revoked.shares.is_empty() {
+    if !revoked.is_empty() {
         state.events.publish(
             "roots.changed",
             Some(user_id),
@@ -305,13 +350,22 @@ pub async fn remote_root_online(state: &Arc<AppState>, user_id: i64, root_id: i6
     let Ok(Some(mount)) = state.db.federation_mount_by_root(root_id, user_id).await else {
         return false;
     };
-    if mount.last_error_code.is_some() {
-        return false;
+    if let Some(code) = mount.last_error_code.as_deref() {
+        if is_auth_code(code) {
+            let _ = remove_mount(state, user_id, &mount, Some(code)).await;
+            return false;
+        }
+        // Only an upstream-offline state can recover without a new health
+        // cycle; transport errors keep the fast false path.
+        if code != "UPSTREAM_OFFLINE" {
+            return false;
+        }
     }
     let now = crate::db::unix_now();
-    if mount
-        .last_ok_at
-        .is_some_and(|at| now.saturating_sub(at) <= 120)
+    if mount.last_error_code.is_none()
+        && mount
+            .last_ok_at
+            .is_some_and(|at| now.saturating_sub(at) <= 120)
     {
         return true;
     }
@@ -326,6 +380,16 @@ pub async fn remote_root_online(state: &Arc<AppState>, user_id: i64, root_id: i6
     let probe = async {
         let (client, mount) = client_for_root(state, user_id, root_id).await.ok()?;
         let grants = client.grants().await.ok()?;
+        if let Some(error) = grant_root_error(&grants, mount.grant_id)
+            && is_auth_code(&error)
+        {
+            let _ = remove_mount(state, user_id, &mount, Some(&error)).await;
+            return Some(false);
+        }
+        if !has_grant(&grants, mount.grant_id) {
+            let _ = remove_mount(state, user_id, &mount, Some("GRANT_REVOKED")).await;
+            return Some(false);
+        }
         Some(grant_usable(&grants, mount.grant_id))
     };
     tokio::time::timeout(timeout, probe)
@@ -651,10 +715,7 @@ async fn mount_inner(
         .get("avatar_version")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let allow_chain_share = grant
-        .get("allow_chain_share")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let (allow_public_share, allow_chain_grant) = grant_permissions(grant);
     let chain_depth = grant
         .get("chain_depth")
         .and_then(Value::as_i64)
@@ -717,11 +778,18 @@ async fn mount_inner(
             .federation_update_mount_chain(
                 existing.id,
                 user.id,
-                allow_chain_share,
+                allow_public_share,
+                allow_chain_grant,
                 chain_depth,
                 &chain_path,
             )
             .await;
+        if !allow_public_share {
+            let _ = revoke_mount_shares(state, user.id, existing.root_id).await;
+        }
+        if !allow_chain_grant {
+            let _ = revoke_mount_grants(state, user.id, existing.root_id).await;
+        }
         let active = if working.contains_key(&existing.base_url) {
             existing.base_url.clone()
         } else {
@@ -793,7 +861,8 @@ async fn mount_inner(
                 &owner_name,
                 avatar_version,
                 &peer_instance_id,
-                allow_chain_share,
+                allow_public_share,
+                allow_chain_grant,
                 chain_depth,
                 &chain_path,
             )
@@ -852,6 +921,7 @@ pub async fn create(
         Some(current.user.id),
         json!({ "user_id": current.user.id }),
     );
+    state.clear_data_path_cache();
     let mount = state
         .db
         .federation_mount(mount_id, current.user.id)
@@ -865,6 +935,8 @@ pub async fn create(
         "mode": mode,
         "grant_id": request.grant_id,
         "allow_chain_share": mount.allow_chain_share,
+        "allow_public_share": mount.allow_public_share,
+        "allow_chain_grant": mount.allow_chain_grant,
         "chain_depth": mount.chain_depth,
         "chain_path": serde_json::from_str::<Value>(&mount.chain_path)
             .unwrap_or_else(|_| json!([])),
@@ -970,6 +1042,7 @@ pub async fn attach_grant(
         Some(current.user.id),
         json!({ "user_id": current.user.id }),
     );
+    state.clear_data_path_cache();
     Ok(Json(json!({
         "id": mount_id,
         "root_id": root_id,
@@ -1059,6 +1132,14 @@ fn grant_root_offline(value: &Value, grant_id: i64) -> bool {
         })
 }
 
+fn grant_root_error(value: &Value, grant_id: i64) -> Option<String> {
+    grant_for(value, grant_id)
+        .and_then(|grant| grant.get("root_error"))
+        .and_then(Value::as_str)
+        .filter(|error| !error.is_empty())
+        .map(str::to_owned)
+}
+
 fn grant_usable(value: &Value, grant_id: i64) -> bool {
     has_grant(value, grant_id) && !grant_root_offline(value, grant_id)
 }
@@ -1110,6 +1191,20 @@ async fn check_mount_endpoint(
     match tokio::time::timeout(std::time::Duration::from_secs(10), client.grants()).await {
         Ok(Ok(value)) => {
             if has_grant(&value, mount.grant_id) {
+                // A chained grant can carry the upstream's auth error. That is
+                // a permanent revocation, not a transient outage: propagate it
+                // so the downstream mount is removed immediately.
+                if let Some(error) = grant_root_error(&value, mount.grant_id)
+                    && is_auth_code(&error)
+                {
+                    return EndpointCheck {
+                        url: url.to_owned(),
+                        grants: None,
+                        code: error,
+                        message: "the upstream grant is revoked".to_owned(),
+                        latency_ms: started.elapsed().as_millis() as i64,
+                    };
+                }
                 // The peer still lists the grant, but a chained grant can be
                 // unusable because its own upstream is offline. Trust the
                 // peer's root state instead of marking the mount online and
@@ -1664,6 +1759,8 @@ pub async fn list(
             "last_error": mount.last_error,
             "last_error_code": mount.last_error_code,
             "allow_chain_share": mount.allow_chain_share,
+            "allow_public_share": mount.allow_public_share,
+            "allow_chain_grant": mount.allow_chain_grant,
             "chain_depth": mount.chain_depth,
             "chain_path": serde_json::from_str::<Value>(&mount.chain_path)
                 .unwrap_or_else(|_| json!([])),
@@ -1918,6 +2015,7 @@ pub async fn update_addresses(
         Some(current.user.id),
         json!({ "user_id": current.user.id }),
     );
+    state.clear_data_path_cache();
     Ok(Json(json!({ "ok": true, "active_url": active })))
 }
 
@@ -1989,6 +2087,7 @@ pub async fn delete(
     if !deleted {
         return Err(AppError::NotFound);
     }
+    state.clear_data_path_cache();
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -2092,6 +2191,7 @@ pub async fn test(
             }
         }
     }
+    state.clear_data_path_cache();
     Ok(Json(json!({
         "ok": ok,
         "removed": outcome.removed,
@@ -2179,6 +2279,7 @@ pub async fn reauth(
         .map_err(AppError::internal)?;
     state.federation_clients.lock().remove(&mount.root_id);
     crate::federation::presence::ensure(&state, id);
+    state.clear_data_path_cache();
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2312,6 +2413,7 @@ pub async fn update_mode(
         Some(current.user.id),
         json!({ "user_id": current.user.id, "root_id": mount.root_id }),
     );
+    state.clear_data_path_cache();
     Ok(Json(json!({ "id": id, "mode": request.mode })))
 }
 

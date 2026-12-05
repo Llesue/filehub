@@ -51,6 +51,7 @@ pub const CAPABILITIES: &[&str] = &[
     "webrtc",
     "delegate",
     "direct-session",
+    "probe-upload-rx",
 ];
 
 struct PeerAuth {
@@ -370,6 +371,8 @@ async fn presence_session(
 #[derive(Debug, Deserialize)]
 pub struct DataQuery {
     grant: i64,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 async fn data_socket(
@@ -406,6 +409,12 @@ async fn data_session(
     serve_data(state, &mut link, headers, grant, user_id, token_id).await;
 }
 
+struct RtcAnswerConfig {
+    stun: Vec<String>,
+    bind_addrs: Option<Vec<String>>,
+    prefer_public: bool,
+}
+
 async fn rtc_socket(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DataQuery>,
@@ -424,6 +433,34 @@ async fn rtc_socket(
     let token_id = auth.token.id;
     let stun = state.settings().settings.federation.stun_servers.clone();
     let enabled = state.settings().settings.federation.webrtc;
+    let mode = query.mode.clone();
+    let (mut stun, bind_addrs, prefer_public) = match mode.as_deref() {
+        Some("public") => {
+            let bind = crate::federation::webrtc::default_bind_addr().map(|addr| vec![addr]);
+            if bind.is_none() {
+                tracing::warn!("webrtc public mode requested without a default-route address");
+            }
+            (stun, bind, true)
+        }
+        Some("overlay") => (Vec::new(), None, false),
+        _ => (stun, None, false),
+    };
+    if prefer_public && !stun.is_empty() {
+        stun = crate::stun::select_first_cached(&stun, crate::stun::PROBE_TIMEOUT)
+            .await
+            .map(|server| vec![server])
+            .unwrap_or_default();
+        if stun.is_empty() {
+            tracing::warn!(
+                "no STUN server responded; public webrtc answer has no srflx candidates"
+            );
+        }
+    }
+    let answer = RtcAnswerConfig {
+        stun,
+        bind_addrs,
+        prefer_public,
+    };
     Ok(upgrade.on_upgrade(move |socket| async move {
         let mut link = crate::federation::data::ServerWsLink::new(socket);
         if !enabled {
@@ -439,7 +476,7 @@ async fn rtc_socket(
             query.grant,
             user_id,
             token_id,
-            &stun,
+            answer,
         )
         .await;
     }))
@@ -452,15 +489,23 @@ async fn rtc_session(
     grant: i64,
     user_id: i64,
     token_id: i64,
-    stun: &[String],
+    answer: RtcAnswerConfig,
 ) {
-    let mut peer = match crate::federation::webrtc::RtcPeer::new(stun).await {
-        Ok(peer) => peer,
-        Err(error) => {
-            data_error(signal, &error).await;
-            return;
-        }
-    };
+    let RtcAnswerConfig {
+        stun,
+        bind_addrs,
+        prefer_public,
+    } = answer;
+    let mut peer =
+        match crate::federation::webrtc::RtcPeer::new(&stun, bind_addrs.as_deref(), prefer_public)
+            .await
+        {
+            Ok(peer) => peer,
+            Err(error) => {
+                data_error(signal, &error).await;
+                return;
+            }
+        };
     let offer = loop {
         match signal.recv().await {
             crate::federation::data::LinkMessage::Text(text) => {
@@ -608,7 +653,18 @@ pub async fn serve_data(
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
                     .min(PROBE_MAX_BYTES);
-                if let Err(error) = data_probe_upload(link, bytes).await {
+                let warmup = value
+                    .get("warmup")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(PROBE_MAX_BYTES);
+                let window = value
+                    .get("window")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(PROBE_MAX_BYTES);
+                let rx = value.get("rx").and_then(Value::as_bool).unwrap_or(false);
+                if let Err(error) = data_probe_upload(link, bytes, warmup, window, rx).await {
                     data_error(link, &error).await;
                     break;
                 }
@@ -936,7 +992,41 @@ async fn data_probe_download(
 async fn data_probe_upload(
     link: &mut dyn crate::federation::data::DataLink,
     bytes: u64,
+    warmup: u64,
+    window: u64,
+    rx: bool,
 ) -> Result<(), AppError> {
+    if rx {
+        if window == 0 || warmup.saturating_add(window.saturating_mul(2)) > bytes {
+            return Err(AppError::bad_request("invalid upload probe windows"));
+        }
+        let mut pending: Option<Bytes> = None;
+        let mut remaining = warmup;
+        while remaining > 0 {
+            let take = probe_take(link, &mut pending, remaining.min(CHUNK as u64) as usize).await?;
+            remaining -= take as u64;
+        }
+        let mut rates = [0.0_f64; 2];
+        for rate in &mut rates {
+            let started = Instant::now();
+            let mut got = 0_u64;
+            while got < window {
+                let take = probe_take(
+                    link,
+                    &mut pending,
+                    (window - got).min(CHUNK as u64) as usize,
+                )
+                .await?;
+                got += take as u64;
+            }
+            let seconds = started.elapsed().as_secs_f64().max(0.001);
+            *rate = (window as f64 / 1_048_576.0) / seconds;
+        }
+        link.send_text(json!({ "type": "probe_result", "rates": rates }).to_string())
+            .await?;
+        return Ok(());
+    }
+
     let mut remaining = bytes;
     while remaining > 0 {
         match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
@@ -957,6 +1047,43 @@ async fn data_probe_upload(
     link.send_text(json!({ "type": "probe_done", "bytes": bytes }).to_string())
         .await?;
     Ok(())
+}
+
+async fn probe_take(
+    link: &mut dyn crate::federation::data::DataLink,
+    pending: &mut Option<Bytes>,
+    want: usize,
+) -> Result<usize, AppError> {
+    if want == 0 {
+        return Ok(0);
+    }
+    if let Some(data) = pending.take() {
+        let take = want.min(data.len());
+        if take < data.len() {
+            *pending = Some(data.slice(take..));
+        }
+        return Ok(take);
+    }
+    loop {
+        match tokio::time::timeout(Duration::from_secs(30), link.recv()).await {
+            Ok(crate::federation::data::LinkMessage::Binary(data)) => {
+                let take = want.min(data.len());
+                if take < data.len() {
+                    *pending = Some(data.slice(take..));
+                }
+                return Ok(take);
+            }
+            Ok(crate::federation::data::LinkMessage::Text(text)) => {
+                let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                if value.get("type").and_then(Value::as_str) == Some("error") {
+                    return Err(AppError::RemoteOffline);
+                }
+            }
+            Ok(crate::federation::data::LinkMessage::Closed) | Err(_) => {
+                return Err(AppError::RemoteOffline);
+            }
+        }
+    }
 }
 
 const CHUNK: usize = 64 * 1024;
@@ -1377,7 +1504,42 @@ pub async fn avatar(
     Query(query): Query<AvatarQuery>,
 ) -> Result<Response, AppError> {
     let auth = authenticate(&state, &headers).await?;
-    let _grant = auth.grant(&state, query.grant).await?;
+    let grant = auth.grant(&state, query.grant).await?;
+    let root = state
+        .db
+        .find_root(grant.root_id, grant.user_id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::GrantRevoked)?;
+    // A chained grant must show the origin's avatar, not this middle instance's
+    // avatar. Proxy the request upstream with our own mount grant.
+    if root.is_remote() {
+        let (client, mount) =
+            crate::federation::mounts::client_for_root(&state, grant.user_id, root.id).await?;
+        let response = client
+            .avatar(mount.grant_id)
+            .await
+            .map_err(|error| error.into_app())?;
+        if !response.status().is_success() {
+            return Err(AppError::NotFound);
+        }
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .to_owned();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, "private, max-age=300")
+            .body(axum::body::Body::from(bytes))
+            .map_err(|error| AppError::internal(anyhow::anyhow!(error)));
+    }
     let preferences = state
         .db
         .get_user_preferences(auth.token.user_id)
@@ -1473,6 +1635,7 @@ async fn issue_delegated(
             &resolved.absolute.to_string_lossy(),
             &label,
             mode,
+            false,
             false,
             depth,
             &chain_json,
@@ -1679,6 +1842,11 @@ pub async fn grants(
             .collect();
         let mut root_online = true;
         let mut root_error: Option<String> = None;
+        let mut owner_name = owner
+            .as_ref()
+            .map(|user| user.username.clone())
+            .unwrap_or_default();
+        let mut avatar_version = preferences.avatar_version;
         if let Some(root) = root
             && root.is_remote()
         {
@@ -1695,6 +1863,11 @@ pub async fn grants(
                     }
                     root_online = mount.last_error_code.is_none();
                     root_error = mount.last_error_code;
+                    // A chained grant belongs to the origin directory, not to
+                    // this middle instance. Expose the origin owner metadata
+                    // that was cached when the mount was created.
+                    owner_name = mount.owner_name;
+                    avatar_version = mount.avatar_version;
                 }
                 _ => {
                     root_online = false;
@@ -1708,9 +1881,11 @@ pub async fn grants(
             "mode": grant.mode,
             "root_online": root_online,
             "root_error": root_error,
-            "owner_name": owner.as_ref().map(|user| user.username.clone()).unwrap_or_default(),
-            "avatar_version": preferences.avatar_version,
+            "owner_name": owner_name,
+            "avatar_version": avatar_version,
             "allow_chain_share": grant.allow_chain_share,
+            "allow_public_share": grant.allow_public_share,
+            "allow_chain_grant": grant.allow_chain_grant,
             "chain_depth": grant.chain_depth,
             "chain_path": serde_json::from_str::<Vec<String>>(&grant.chain_path)
                 .unwrap_or_default(),
@@ -3977,5 +4152,75 @@ async fn transfer(
             Json(json!({ "done": done, "failed": failed })),
         )
             .into_response())
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::federation::data::{DataLink, LinkMessage};
+
+    struct FakeLink {
+        incoming: VecDeque<LinkMessage>,
+        sent: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl DataLink for FakeLink {
+        async fn send_text(&mut self, text: String) -> Result<(), AppError> {
+            self.sent.push(text);
+            Ok(())
+        }
+
+        async fn send_binary(&mut self, _data: Bytes) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> LinkMessage {
+            self.incoming.pop_front().unwrap_or(LinkMessage::Closed)
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_probe_reports_receiver_side_rates() {
+        let warmup = 64 * 1024;
+        let window = 64 * 1024;
+        let mut incoming = VecDeque::new();
+        incoming.push_back(LinkMessage::Binary(Bytes::from(vec![0_u8; warmup])));
+        incoming.push_back(LinkMessage::Binary(Bytes::from(vec![0_u8; window])));
+        incoming.push_back(LinkMessage::Binary(Bytes::from(vec![0_u8; window])));
+        let mut link = FakeLink {
+            incoming,
+            sent: Vec::new(),
+        };
+
+        data_probe_upload(
+            &mut link,
+            (warmup + window * 2) as u64,
+            warmup as u64,
+            window as u64,
+            true,
+        )
+        .await
+        .expect("probe should finish");
+
+        let result = link
+            .sent
+            .iter()
+            .find(|text| text.contains("probe_result"))
+            .expect("probe_result frame");
+        let value: Value = serde_json::from_str(result).expect("valid result");
+        let rates = value
+            .get("rates")
+            .and_then(Value::as_array)
+            .expect("two rates");
+        assert_eq!(rates.len(), 2);
+        assert!(
+            rates
+                .iter()
+                .all(|rate| rate.as_f64().is_some_and(|rate| rate > 0.0))
+        );
     }
 }

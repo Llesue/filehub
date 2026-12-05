@@ -72,6 +72,7 @@ fn send_to(peer: &PresencePeer, event: &str, data: Value) {
 }
 
 pub fn notify_grant(state: &Arc<AppState>, user_id: i64, grant_id: i64, event: &str, data: Value) {
+    state.clear_data_path_cache();
     let peers = state.presence_peers.lock();
     for peer in peers.values() {
         if peer.user_id == user_id && peer.grant_id == Some(grant_id) {
@@ -90,6 +91,7 @@ pub fn notify_user(state: &Arc<AppState>, user_id: i64, event: &str, data: Value
 }
 
 pub fn notify_token(state: &Arc<AppState>, token_id: i64, event: &str, data: Value) {
+    state.clear_data_path_cache();
     let peers = state.presence_peers.lock();
     for peer in peers.values() {
         if peer.token_id == token_id {
@@ -99,6 +101,7 @@ pub fn notify_token(state: &Arc<AppState>, token_id: i64, event: &str, data: Val
 }
 
 pub fn notify_all(state: &Arc<AppState>, event: &str, data: Value) {
+    state.clear_data_path_cache();
     let peers = state.presence_peers.lock();
     for peer in peers.values() {
         send_to(peer, event, data.clone());
@@ -250,6 +253,12 @@ async fn run_mount(state: Arc<AppState>, mount: super::db::FederationMount) {
 }
 
 async fn apply_owner(state: &Arc<AppState>, mount: &super::db::FederationMount, value: &Value) {
+    // For a chained mount this event comes from the middle instance, not the
+    // origin. The origin owner metadata is refreshed through the grant health
+    // check; letting the middle instance win would show its avatar.
+    if mount.chain_depth > 0 {
+        return;
+    }
     let Some(name) = value.get("owner_name").and_then(Value::as_str) else {
         return;
     };
@@ -472,12 +481,7 @@ async fn run_once(
                                 let mode = value.get("mode").and_then(Value::as_str);
                                 let _ = state
                                     .db
-                                    .federation_update_mount_grant(
-                                        mount.id,
-                                        mount.user_id,
-                                        label,
-                                        mode,
-                                    )
+                                    .federation_update_mount_grant(mount.id, mount.user_id, label)
                                     .await;
                                 if let Some(mode) = mode
                                     && let Ok(Some(change)) = state
@@ -504,19 +508,47 @@ async fn run_once(
                                         );
                                     }
                                 }
-                                if let Some(allow) =
-                                    value.get("allow_chain_share").and_then(Value::as_bool)
-                                {
+                                let legacy = value
+                                    .get("allow_chain_share")
+                                    .and_then(Value::as_bool);
+                                let public_share = value
+                                    .get("allow_public_share")
+                                    .and_then(Value::as_bool)
+                                    .or(legacy);
+                                let chain_grant = value
+                                    .get("allow_chain_grant")
+                                    .and_then(Value::as_bool)
+                                    .or(legacy);
+                                if public_share.is_some() || chain_grant.is_some() {
+                                    let current = state
+                                        .db
+                                        .federation_mount_any(mount.id)
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                    let next_public = public_share
+                                        .unwrap_or_else(|| current.as_ref().is_none_or(|m| m.allow_public_share));
+                                    let next_chain = chain_grant
+                                        .unwrap_or_else(|| current.as_ref().is_none_or(|m| m.allow_chain_grant));
                                     let _ = state
                                         .db
-                                        .federation_update_mount_allow_chain(
+                                        .federation_update_mount_permissions(
                                             mount.id,
                                             mount.user_id,
-                                            allow,
+                                            next_public,
+                                            next_chain,
                                         )
                                         .await;
-                                    if !allow {
-                                        let _ = crate::federation::mounts::revoke_mount_downstream(
+                                    if public_share == Some(false) {
+                                        let _ = crate::federation::mounts::revoke_mount_shares(
+                                            state,
+                                            mount.user_id,
+                                            mount.root_id,
+                                        )
+                                        .await;
+                                    }
+                                    if chain_grant == Some(false) {
+                                        let _ = crate::federation::mounts::revoke_mount_grants(
                                             state,
                                             mount.user_id,
                                             mount.root_id,

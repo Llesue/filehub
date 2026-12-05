@@ -118,6 +118,9 @@
     if (reason.includes('connect_failed')) {
       return t($language, 'WebRTC 连接失败，已切换 HTTP');
     }
+    if (reason.includes('http_failed')) {
+      return t($language, 'HTTP 传输中断，正在重试');
+    }
     if (reason.includes('http_fallback') || reason.includes('midstream') || reason.includes('stalled')) {
       return t($language, 'WebRTC 中断，已切换 HTTP');
     }
@@ -133,6 +136,22 @@
   function itemPercentage(item: UploadItem): number {
     if (item.size === 0) return item.status === 'queued' || item.status === 'error' ? 0 : 100;
     return Math.min(100, Math.round(((item.receivedBytes + item.currentBytes) / item.size) * 100));
+  }
+
+  function filePercent(file: { bytesDone: number; bytesTotal: number; status: string }): number {
+    if (file.bytesTotal > 0) {
+      return Math.min(100, Math.round((file.bytesDone / file.bytesTotal) * 100));
+    }
+    return file.status === 'done' ? 100 : 0;
+  }
+
+  function fileStatus(file: { bytesDone: number; bytesTotal: number; status: string }): string {
+    if (file.status === 'done') return t($language, '完成');
+    if (file.status === 'failed') return t($language, '失败');
+    if (file.status === 'running') {
+      return `${filePercent(file)}% · ${formatBytes(file.bytesDone)} / ${formatBytes(file.bytesTotal)}`;
+    }
+    return t($language, '等待中');
   }
 
   function itemStatus(item: UploadItem): string {
@@ -194,6 +213,19 @@
         <div class="transfer-track" role="progressbar" aria-valuenow={singlePercent} aria-valuemin="0" aria-valuemax="100">
           <div class="transfer-fill" style={`width:${singlePercent}%`}></div>
         </div>
+        {#if $progress.files.length > 1}
+          <ul class="transfer-list file-list">
+            {#each $progress.files as file (file.path + file.name)}
+              <li class={`transfer-row file-row ${file.status}`} title={file.path}>
+                <span class="transfer-name">{file.name}</span>
+                <span class="transfer-row-track" aria-hidden="true">
+                  <span class="transfer-row-fill" style={`width:${filePercent(file)}%`}></span>
+                </span>
+                <span class="transfer-row-status">{fileStatus(file)}</span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
         {#if $progress.status === 'running' && $progress.onCancel}
           <div class="transfer-actions">
             <button type="button" onclick={() => $progress.onCancel?.()}>{t($language, '取消')}</button>
@@ -442,6 +474,18 @@
     grid-template-columns: minmax(0, 1fr) minmax(64px, 1.1fr) 8em 72px;
     gap: 8px;
     border-top: 1px solid var(--border);
+  }
+
+  .file-row {
+    grid-template-columns: minmax(0, 1fr) minmax(64px, 1.1fr) 9em;
+  }
+
+  .file-list {
+    max-height: 180px;
+  }
+
+  .file-row.failed .transfer-row-fill {
+    background: var(--danger);
   }
 
   .transfer-row:first-child {

@@ -3884,6 +3884,11 @@ async fn execute_transfer_job(
         let source_path = source.absolute.clone();
         let target_path = target.clone();
         let expected = source_sizes.get(index).copied().unwrap_or(0);
+        ctx.file_started(
+            &source.relative,
+            &dest.absolute.join(name).to_string_lossy(),
+            expected,
+        );
         let job_cancel = ctx.token();
         let base_done = bytes_done_total;
         let move_items = payload.move_items;
@@ -3936,6 +3941,7 @@ async fn execute_transfer_job(
 
         match result {
             Ok(()) => {
+                ctx.file_finished("done");
                 bytes_done_total = bytes_done_total.saturating_add(expected);
                 ctx.report(index + 1, total_items, bytes_done_total, total_bytes);
                 let target_relative = target
@@ -3954,8 +3960,12 @@ async fn execute_transfer_job(
                     "size": expected,
                 }));
             }
-            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Err(AppError::Cancelled) => {
+                ctx.file_finished("failed");
+                return Err(AppError::Cancelled);
+            }
             Err(error) => {
+                ctx.file_finished("failed");
                 failed += 1;
                 tracing::warn!(
                     path = %source.relative,

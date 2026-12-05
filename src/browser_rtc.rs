@@ -74,7 +74,7 @@ pub(crate) async fn negotiate(
         return None;
     }
     let sdp = offer.get("sdp").cloned().unwrap_or(Value::Null);
-    let mut peer = match RtcPeer::new(stun).await {
+    let mut peer = match RtcPeer::new(stun, None, false).await {
         Ok(peer) => peer,
         Err(error) => {
             fail(signal, &error).await;
@@ -151,7 +151,13 @@ async fn session(
         .get("mode")
         .and_then(Value::as_str)
         .unwrap_or("download");
-    let stun = state.settings().settings.federation.stun_servers.clone();
+    let mut stun = state.settings().settings.federation.stun_servers.clone();
+    if !stun.is_empty() {
+        stun = crate::stun::select_first_cached(&stun, crate::stun::PROBE_TIMEOUT)
+            .await
+            .map(|server| vec![server])
+            .unwrap_or_default();
+    }
 
     if mode == "upload" {
         let filename = init

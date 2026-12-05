@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -67,6 +67,15 @@ impl JobKind {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct JobFileProgress {
+    pub name: String,
+    pub path: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Job {
     pub id: String,
     pub user_id: i64,
@@ -84,6 +93,9 @@ pub struct Job {
     pub total: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    /// Per-file runtime progress for batch copy/move. Kept small so a job
+    /// with tens of thousands of files does not grow without bound.
+    pub files: Vec<JobFileProgress>,
     /// Data plane chosen for the current phase: `local`, `http`, `webrtc`.
     pub transport: Option<String>,
     /// `probe`, `connect`, `selected`, `transfer`, `fallback`, `done`, `error`.
@@ -128,6 +140,7 @@ impl Job {
             total: record.total.max(0) as usize,
             bytes_done: record.bytes_done.max(0) as u64,
             bytes_total: record.bytes_total.max(0) as u64,
+            files: Vec::new(),
             transport: None,
             phase: None,
             fallback_reason: None,
@@ -608,6 +621,7 @@ impl JobManager {
             manager: Arc::clone(&self),
             id: id.clone(),
             cancel: token.clone(),
+            file_base: Arc::new(AtomicU64::new(0)),
         };
         let mut cancelled_by_user = false;
         let outcome = {
@@ -784,9 +798,16 @@ impl JobManager {
         if let Some(job) = final_job {
             self.notify_waiters(&id, &job);
             // Thumbnail notifiers often attach after a fast job has already
-            // finished. Keep the result briefly so wait_for can still see it;
-            // these jobs are in-memory only and are evicted shortly after.
-            if kind == JobKind::Thumbnail {
+            // finished. Batch copy/move also keep their per-file rows briefly
+            // so the status card does not lose the list at completion.
+            let keep_seconds = if kind == JobKind::Thumbnail {
+                Some(30)
+            } else if !job.files.is_empty() {
+                Some(60)
+            } else {
+                None
+            };
+            if let Some(seconds) = keep_seconds {
                 let manager = Arc::clone(&self);
                 let keep_id = id.clone();
                 {
@@ -794,7 +815,7 @@ impl JobManager {
                     inner.jobs.insert(keep_id.clone(), job);
                 }
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
                     manager.inner.lock().jobs.remove(&keep_id);
                 });
             }
@@ -1124,6 +1145,8 @@ pub struct JobContext {
     manager: Arc<JobManager>,
     id: String,
     cancel: CancellationToken,
+    /// Global byte count when the current file started.
+    file_base: Arc<AtomicU64>,
 }
 
 impl JobContext {
@@ -1155,6 +1178,12 @@ impl JobContext {
                 job.total = total;
                 job.bytes_done = bytes_done;
                 job.bytes_total = bytes_total;
+                if let Some(file) = job.files.last_mut()
+                    && file.status == "running"
+                {
+                    let base = self.file_base.load(Ordering::Relaxed);
+                    file.bytes_done = bytes_done.saturating_sub(base).min(file.bytes_total);
+                }
             }
             let now = Instant::now();
             inner.last_progress.insert(self.id.clone(), now);
@@ -1202,6 +1231,45 @@ impl JobContext {
             job.transport = transport.map(str::to_owned);
             job.phase = Some(phase.to_owned());
             job.fallback_reason = fallback_reason.map(str::to_owned);
+        }
+    }
+
+    /// Start a per-file progress row. The aggregate `report` calls then update
+    /// this row using the global byte counter minus `file_base`.
+    pub fn file_started(&self, name: &str, path: &str, bytes_total: u64) {
+        let base = {
+            let mut inner = self.manager.inner.lock();
+            let base = inner
+                .jobs
+                .get(&self.id)
+                .map(|job| job.bytes_done)
+                .unwrap_or(0);
+            if let Some(job) = inner.jobs.get_mut(&self.id) {
+                if job.files.len() >= 100 {
+                    job.files.remove(0);
+                }
+                job.files.push(JobFileProgress {
+                    name: name.to_owned(),
+                    path: path.to_owned(),
+                    bytes_done: 0,
+                    bytes_total,
+                    status: "running".to_owned(),
+                });
+            }
+            base
+        };
+        self.file_base.store(base, Ordering::Relaxed);
+    }
+
+    pub fn file_finished(&self, status: &str) {
+        let mut inner = self.manager.inner.lock();
+        if let Some(job) = inner.jobs.get_mut(&self.id)
+            && let Some(file) = job.files.last_mut()
+        {
+            file.status = status.to_owned();
+            if status == "done" {
+                file.bytes_done = file.bytes_total;
+            }
         }
     }
 

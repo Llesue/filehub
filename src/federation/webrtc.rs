@@ -32,6 +32,26 @@ pub const CAPABILITY: &str = "webrtc";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Do not let one unreachable interface hold the SDP answer hostage. The
+/// public srflx candidate is normally gathered in well under a second; host
+/// candidates are immediate. Overlay/TUN STUN transactions can take the full
+/// transaction timeout, which used to delay every answer by ~10s.
+const GATHER_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathMode {
+    Public,
+    Overlay,
+}
+
+impl PathMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Overlay => "overlay",
+        }
+    }
+}
 
 struct Handler {
     channels: mpsc::UnboundedSender<Arc<dyn DataChannel>>,
@@ -59,10 +79,15 @@ pub struct RtcPeer {
     pc: Arc<dyn PeerConnection>,
     channels: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
     gathering: mpsc::UnboundedReceiver<()>,
+    prefer_public: bool,
 }
 
 impl RtcPeer {
-    pub async fn new(stun_servers: &[String]) -> Result<Self, AppError> {
+    pub async fn new(
+        stun_servers: &[String],
+        bind_addrs: Option<&[String]>,
+        prefer_public: bool,
+    ) -> Result<Self, AppError> {
         let mut media_engine = MediaEngine::default();
         media_engine
             .register_default_codecs()
@@ -86,12 +111,16 @@ impl RtcPeer {
             channels: channel_tx,
             gathering: gather_tx,
         });
+        let udp_addrs = match bind_addrs {
+            Some(addrs) if !addrs.is_empty() => addrs.to_vec(),
+            _ => vec!["0.0.0.0:0".to_owned(), "[::]:0".to_owned()],
+        };
         let pc = PeerConnectionBuilder::new()
             .with_configuration(config)
             .with_media_engine(media_engine)
             .with_interceptor_registry(registry)
             .with_handler(handler)
-            .with_udp_addrs(vec!["0.0.0.0:0".to_owned(), "[::]:0".to_owned()])
+            .with_udp_addrs(udp_addrs)
             .with_data_channel_send_buffer_limit(16 * 1024 * 1024)
             .build()
             .await
@@ -101,11 +130,17 @@ impl RtcPeer {
             pc,
             channels: channel_rx,
             gathering: gather_rx,
+            prefer_public,
         })
     }
 
     async fn wait_gathering(&mut self) {
-        let _ = tokio::time::timeout(CONNECT_TIMEOUT, self.gathering.recv()).await;
+        if tokio::time::timeout(GATHER_TIMEOUT, self.gathering.recv())
+            .await
+            .is_err()
+        {
+            tracing::debug!("ICE gathering deadline reached; using candidates gathered so far");
+        }
     }
 
     pub async fn create_offer(&mut self) -> Result<Value, AppError> {
@@ -119,11 +154,14 @@ impl RtcPeer {
             .await
             .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
         self.wait_gathering().await;
-        let local = self
+        let mut local = self
             .pc
             .local_description()
             .await
             .ok_or_else(|| AppError::internal(anyhow::anyhow!("webrtc produced no offer")))?;
+        if self.prefer_public {
+            local.sdp = strip_host_candidates(&local.sdp);
+        }
         serde_json::to_value(local).map_err(|error| AppError::internal(anyhow::anyhow!(error)))
     }
 
@@ -144,11 +182,14 @@ impl RtcPeer {
             .await
             .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
         self.wait_gathering().await;
-        let local = self
+        let mut local = self
             .pc
             .local_description()
             .await
             .ok_or_else(|| AppError::internal(anyhow::anyhow!("webrtc produced no answer")))?;
+        if self.prefer_public {
+            local.sdp = strip_host_candidates(&local.sdp);
+        }
         serde_json::to_value(local).map_err(|error| AppError::internal(anyhow::anyhow!(error)))
     }
 
@@ -270,7 +311,7 @@ impl DataLink for RtcLink {
     }
 }
 
-fn signaling_url(base: &str, grant: i64) -> Option<String> {
+fn signaling_url(base: &str, grant: i64, mode: Option<&str>) -> Option<String> {
     let trimmed = base.trim_end_matches('/');
     let ws = trimmed
         .strip_prefix("https://")
@@ -280,7 +321,40 @@ fn signaling_url(base: &str, grant: i64) -> Option<String> {
                 .strip_prefix("http://")
                 .map(|rest| format!("ws://{rest}"))
         })?;
-    Some(format!("{ws}/api/federation/v1/rtc?grant={grant}"))
+    let mode = mode.map(|mode| format!("&mode={mode}")).unwrap_or_default();
+    Some(format!("{ws}/api/federation/v1/rtc?grant={grant}{mode}"))
+}
+
+/// Remove host candidates before they are sent to the peer. A wildcard bind
+/// exposes LAN and overlay addresses; those candidates usually win ICE's
+/// priority comparison against public srflx candidates and silently route the
+/// "direct" path back through the overlay. Host sockets are still used locally
+/// as the base for srflx checks; the fallback overlay attempt advertises them.
+fn strip_host_candidates(sdp: &str) -> String {
+    let mut output = String::with_capacity(sdp.len());
+    for line in sdp.lines() {
+        if line.starts_with("a=candidate:") && line.contains(" typ host") {
+            continue;
+        }
+        output.push_str(line);
+        output.push_str("\r\n");
+    }
+    output
+}
+
+/// Best-effort IPv4 address of the default route. The public-path attempt uses
+/// this to bind one physical interface only; a wildcard bind would also expose
+/// overlay/TUN host candidates, which ICE prefers and which are usually a
+/// slower TCP tunnel than a direct public UDP path.
+pub fn default_bind_addr() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // UDP connect only selects a route; it does not send a packet.
+    socket.connect("1.1.1.1:53").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(format!("{ip}:0"))
 }
 
 async fn signal_send(
@@ -331,9 +405,11 @@ pub async fn connect(
     token: &str,
     grant: i64,
     stun_servers: &[String],
+    bind_addrs: Option<&[String]>,
+    mode: PathMode,
 ) -> Result<Option<Box<dyn DataLink>>, AppError> {
-    let url =
-        signaling_url(base, grant).ok_or_else(|| AppError::bad_request("unsupported peer URL"))?;
+    let url = signaling_url(base, grant, Some(mode.as_str()))
+        .ok_or_else(|| AppError::bad_request("unsupported peer URL"))?;
     let mut request = url
         .into_client_request()
         .map_err(|_| AppError::bad_request("invalid webrtc URL"))?;
@@ -353,7 +429,7 @@ pub async fn connect(
                 AppError::RemoteOffline
             })?;
 
-    let mut peer = RtcPeer::new(stun_servers).await?;
+    let mut peer = RtcPeer::new(stun_servers, bind_addrs, mode == PathMode::Public).await?;
     let mut link = peer.create_channel("filehub-data").await?;
     let offer = peer.create_offer().await?;
     signal_send(&mut socket, json!({ "type": "offer", "sdp": offer })).await?;
@@ -386,8 +462,8 @@ pub async fn relay_offer(
     grant: i64,
     offer: &Value,
 ) -> Result<Value, AppError> {
-    let url =
-        signaling_url(base, grant).ok_or_else(|| AppError::bad_request("unsupported peer URL"))?;
+    let url = signaling_url(base, grant, None)
+        .ok_or_else(|| AppError::bad_request("unsupported peer URL"))?;
     let mut request = url
         .into_client_request()
         .map_err(|_| AppError::bad_request("invalid webrtc URL"))?;
@@ -433,5 +509,24 @@ impl DataLink for RtcBridge {
 
     async fn recv(&mut self) -> LinkMessage {
         self.link.recv().await
+    }
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::strip_host_candidates;
+
+    #[test]
+    fn strips_host_candidates_but_keeps_srflx() {
+        let sdp = concat!(
+            "v=0\r\n",
+            "a=candidate:1 1 udp 2130706431 192.0.2.10 5000 typ host\r\n",
+            "a=candidate:2 1 udp 1694498815 203.0.113.7 6000 typ srflx raddr 192.0.2.10 rport 5000\r\n",
+            "a=end-of-candidates\r\n"
+        );
+        let filtered = strip_host_candidates(sdp);
+        assert!(!filtered.contains(" typ host"));
+        assert!(filtered.contains(" typ srflx"));
+        assert!(filtered.contains("a=end-of-candidates"));
     }
 }

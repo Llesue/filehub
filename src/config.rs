@@ -352,6 +352,10 @@ pub struct FederationSettings {
     pub webrtc: bool,
     /// Probe actual WebRTC goodput before using it for a large transfer.
     pub webrtc_probe: bool,
+    /// Try a public srflx path over the default-route interface before falling
+    /// back to the wildcard bind used for LAN and overlay host candidates.
+    /// Requires at least one STUN server.
+    pub webrtc_public_first: bool,
     /// Jobs below this size never probe or use WebRTC; WS/HTTP is cheaper.
     pub webrtc_min_job_bytes: u64,
     /// How much faster the direct WebRTC path must be than the best relay
@@ -397,13 +401,17 @@ impl Default for FederationSettings {
             data_ws: true,
             webrtc: true,
             webrtc_probe: true,
+            webrtc_public_first: true,
             webrtc_min_job_bytes: 16 * 1024 * 1024,
             webrtc_advantage: 1.3,
             webrtc_min_mbps: 1.0,
             transfer_stall_seconds: 15,
             transfer_min_kbps: 128,
             direct_failure_seconds: 600,
-            stun_servers: Vec::new(),
+            stun_servers: vec![
+                "stun:stun.miwifi.com:3478".to_owned(),
+                "stun:stun.cloudflare.com:3478".to_owned(),
+            ],
             public_share_direct: true,
             max_spool_bytes: 2 * 1024 * 1024 * 1024,
         }
@@ -564,6 +572,14 @@ impl Settings {
         }
         if self.federation.direct_failure_seconds > 86_400 {
             bail!("federation.direct_failure_seconds must be between 0 and 86400");
+        }
+        if self.federation.stun_servers.len() > 10 {
+            bail!("federation.stun_servers may contain at most 10 entries");
+        }
+        for server in &self.federation.stun_servers {
+            crate::stun::parse_url(server).map_err(|error| {
+                anyhow::anyhow!("invalid federation.stun_servers entry {server}: {error}")
+            })?;
         }
         if !(1..=168).contains(&self.updates.check_interval_hours) {
             bail!("updates.check_interval_hours must be between 1 and 168");

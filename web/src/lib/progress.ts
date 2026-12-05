@@ -2,6 +2,14 @@ import { get, writable } from 'svelte/store';
 import { language, t } from './i18n';
 
 export type ProgressStatus = 'running' | 'done' | 'error';
+
+export interface ProgressFile {
+  name: string;
+  path: string;
+  bytesDone: number;
+  bytesTotal: number;
+  status: string;
+}
 export type TransportKind = 'local' | 'http' | 'webrtc';
 export type TransferPhase =
   | 'probe'
@@ -28,6 +36,7 @@ export interface ProgressState {
   transport: TransportKind | null;
   phase: TransferPhase;
   fallbackReason: string;
+  files: ProgressFile[];
 }
 
 const initial: ProgressState = {
@@ -46,6 +55,7 @@ const initial: ProgressState = {
   transport: null,
   phase: 'transfer',
   fallbackReason: '',
+  files: [],
 };
 
 export const progress = writable<ProgressState>(initial);
@@ -73,6 +83,7 @@ export function startProgress(
     transport,
     phase,
     fallbackReason: '',
+    files: [],
   });
 }
 
@@ -91,6 +102,10 @@ export function setProgressTransport(
     phase,
     fallbackReason: phase === 'fallback' ? fallbackReason : '',
   }));
+}
+
+export function setProgressFiles(files: ProgressFile[]): void {
+  progress.update((value) => ({ ...value, files }));
 }
 
 export function updateProgress(

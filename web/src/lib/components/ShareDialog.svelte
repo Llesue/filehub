@@ -60,7 +60,7 @@
       if (err instanceof ApiError) {
         switch (err.code) {
           case 'CHAIN_SHARING_DISABLED':
-            error = t($language, '上游未允许链式分享，无法创建分享');
+            error = t($language, '上游未允许下游分享此目录，无法创建分享');
             break;
           case 'REMOTE_OFFLINE':
             error = t($language, '上游离线，暂时无法创建分享');
@@ -149,7 +149,7 @@
         {/if}
         {#if remote}
           <p class="hint">
-            {t($language, '此目录来自远程挂载，访问会经由本机代理；上游撤销后自动失效。')}
+            {t($language, '此目录来自远程挂载，访问会经由本机代理；上游共享撤销后自动失效。')}
           </p>
         {/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}

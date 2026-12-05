@@ -135,6 +135,11 @@ async fn sync_mode(
             || !change.downgraded_shares.is_empty()
         {
             invalidate_root(state, mount.root_id);
+            state.events.publish(
+                "roots.changed",
+                Some(mount.user_id),
+                serde_json::json!({ "user_id": mount.user_id, "root_id": mount.root_id }),
+            );
         }
     }
 }

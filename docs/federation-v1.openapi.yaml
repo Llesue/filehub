@@ -81,6 +81,8 @@ components:
         label: { type: string }
         mode: { type: string, enum: [ro, rw] }
         allow_chain_share: { type: boolean }
+        allow_public_share: { type: boolean }
+        allow_chain_grant: { type: boolean }
         chain_depth: { type: integer }
         chain_path:
           type: array
@@ -183,7 +185,7 @@ paths:
 
   /grants:
     get:
-      summary: 当前令牌可见的授权目录
+      summary: 当前令牌可见的共享目录
       responses:
         "200":
           description: OK
@@ -542,7 +544,7 @@ paths:
   /zip:
     post:
       summary: 流式下载 ZIP
-      description: 由数据所在实例直接从本地文件生成 ZIP 流，链式分享只转发字节，不在中间实例落盘或重新压缩。
+      description: 由数据所在实例直接从本地文件生成 ZIP 流，远程目录的分享只转发字节，不在中间实例落盘或重新压缩。
       requestBody:
         required: true
         content:

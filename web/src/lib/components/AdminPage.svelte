@@ -692,7 +692,7 @@
   };
   type ByteField = { key: string; label: string; min: number; max: number; hint?: string };
   type BoolField = { key: string; label: string; hint?: string };
-  type ListField = { key: string; label: string; hint?: string };
+  type ListField = { key: string; label: string; hint?: string; check?: boolean };
 
   const NUMBER_DEFAULTS: Record<string, number> = {
     'thumbnails.workers': 5,
@@ -734,8 +734,12 @@
   let listSettings = $state<Record<string, string>>({
     'index.ignore': '.git\nnode_modules\n@eaDir',
     'security.trusted_proxies': '',
+    'federation.stun_servers': 'stun:stun.miwifi.com:3478\nstun:stun.cloudflare.com:3478',
   });
   let listReady = $state(false);
+  let stunChecking = $state(false);
+  let stunCheckError = $state('');
+  let stunCheck = $state<Awaited<ReturnType<typeof api.checkStun>> | null>(null);
 
   $effect(() => {
     if (!settings) return;
@@ -757,6 +761,10 @@
       listSettings['security.trusted_proxies'] = Array.isArray(proxies)
         ? proxies.join('\n')
         : String(proxies ?? '');
+      const stun = setting('federation.stun_servers');
+      listSettings['federation.stun_servers'] = Array.isArray(stun)
+        ? stun.join('\n')
+        : String(stun ?? '');
       listReady = true;
     }
   });
@@ -776,6 +784,27 @@
       .map((value) => value.trim())
       .filter(Boolean);
     queueSetting(field.key, values);
+    if (field.key === 'federation.stun_servers') {
+      stunCheck = null;
+      stunCheckError = '';
+    }
+  }
+
+  async function checkStun(field: ListField): Promise<void> {
+    const servers = (listSettings[field.key] ?? '')
+      .split(/[\n,]/)
+      .map((value) => value.trim())
+      .filter(Boolean);
+    stunChecking = true;
+    stunCheckError = '';
+    stunCheck = null;
+    try {
+      stunCheck = await api.checkStun(servers, csrf);
+    } catch (error) {
+      stunCheckError = error instanceof Error ? error.message : String(error);
+    } finally {
+      stunChecking = false;
+    }
   }
 
   function byteValue(key: string, fallback: number): number {
@@ -865,6 +894,14 @@
   const securityListFields: ListField[] = [
     { key: 'security.trusted_proxies', label: '可信代理 IP/CIDR', hint: '每行一个，仅填反向代理地址' },
   ];
+  const stunListFields: ListField[] = [
+    {
+      key: 'federation.stun_servers',
+      label: 'STUN 服务器',
+      hint: '每行一个，按从上到下顺序检测，使用第一个可用的地址。',
+      check: true,
+    },
+  ];
 
   const mediaByteFields: ByteField[] = [
     { key: 'media.audio_cache_max_bytes', label: '转码缓存上限', min: 0, max: 1024 ** 5 },
@@ -901,6 +938,7 @@
     'federation.max_grants_per_user',
     'federation.stream_concurrency',
     'federation.max_chain_depth',
+    'federation.stun_servers',
   ];
   const DOWNLOAD_KEYS = [
     'downloads.zip_max_bytes',
@@ -1001,6 +1039,10 @@
     listSettings['security.trusted_proxies'] = Array.isArray(proxies)
       ? proxies.join('\n')
       : '';
+    const stun = setting('federation.stun_servers');
+    listSettings['federation.stun_servers'] = Array.isArray(stun)
+      ? stun.join('\n')
+      : String(stun ?? '');
     previewEdge = Number(setting('thumbnails.preview_edge') ?? 2048);
     jpegMaxMp = Number(setting('thumbnails.jpeg_max_pixels') ?? 1_000_000_000) / 1_000_000;
     maxPixelsMp = Number(setting('thumbnails.max_pixels') ?? 50_000_000) / 1_000_000;
@@ -1154,6 +1196,48 @@
       onblur={() => saveListField(field)}
       spellcheck="false"
     ></textarea>
+    {#if field.check}
+      <div class="stun-tools">
+        <button
+          type="button"
+          class="small"
+          disabled={stunChecking}
+          onclick={() => void checkStun(field)}
+        >
+          {stunChecking ? t($language, '检测中…') : t($language, '检测可用性')}
+        </button>
+        {#if stunCheck}
+          {#if stunCheck.selected}
+            <span class="stun-selected">
+              {t($language, '将使用：{server}', { server: stunCheck.selected })}
+            </span>
+          {:else}
+            <span class="stun-failed">{t($language, '没有可用的 STUN 服务器')}</span>
+          {/if}
+        {/if}
+      </div>
+      {#if stunCheck}
+        <ul class="stun-results">
+          {#each stunCheck.results as result (result.server)}
+            <li
+              class:ok={result.ok}
+              class:fail={!result.ok}
+              class:selected={result.server === stunCheck.selected}
+            >
+              <span class="stun-server">{result.server}</span>
+              <span class="stun-status">
+                {#if result.ok}
+                  {t($language, '可用')} · {result.latency_ms ?? 0}ms
+                {:else}
+                  {t($language, '失败')}{result.error ? ` · ${result.error}` : ''}
+                {/if}
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+      {#if stunCheckError}<small class="settings-hint danger-text">{stunCheckError}</small>{/if}
+    {/if}
     {#if field.hint}<small class="settings-hint">{t($language, field.hint)}</small>{/if}
   </div>
 {/snippet}
@@ -1393,7 +1477,7 @@
                   onchange={(event) =>
                     void toggleFeature(user, 'federation_share', event.currentTarget.checked)}
                 />
-                {t($language, '允许对外授权')}
+                {t($language, '允许共享目录')}
               </label>
             {/if}
           </div>
@@ -1537,7 +1621,7 @@
       <div class="settings-group">
         {@render groupHeading('远程访问', FEDERATION_KEYS)}
         <p class="settings-hint">
-          {t($language, '控制远程目录挂载与对外授权。默认关闭，按用户另行开启。')}
+          {t($language, '控制远程目录的挂载与共享。默认关闭，按用户另行开启。')}
         </p>
         <div class="setting-grid">
           <label class="setting-row"
@@ -1554,7 +1638,7 @@
           >
           <label class="setting-row"
             ><span
-              >{t($language, '允许对外授权目录')}{@render saveState(
+              >{t($language, '允许共享目录给其他实例')}{@render saveState(
                 'federation.enabled_inbound',
               )}</span
             ><input
@@ -1590,7 +1674,7 @@
           >
           <label class="setting-row"
             ><span
-              >{t($language, '最大链式深度（0 不限，1-32）')}{@render saveState(
+              >{t($language, '最大共享层级（0 不限，1-32）')}{@render saveState(
                 'federation.max_chain_depth',
               )}</span
             ><input
@@ -1602,6 +1686,7 @@
                 queueSetting('federation.max_chain_depth', Number(event.currentTarget.value))}
             /></label
           >
+          {#each stunListFields as field (field.key)}{@render listRow(field)}{/each}
         </div>
       </div>
 
@@ -2191,6 +2276,54 @@
     margin: 0;
     color: var(--text-2);
     font-size: var(--fs-12);
+  }
+  .stun-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .stun-selected {
+    color: var(--accent-text);
+    font-size: var(--fs-12);
+  }
+  .stun-failed {
+    color: var(--danger);
+    font-size: var(--fs-12);
+  }
+  .stun-results {
+    display: grid;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .stun-results li {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-size: var(--fs-12);
+  }
+  .stun-results li.selected {
+    border-color: var(--accent);
+    background: var(--surface-2);
+  }
+  .stun-results li.ok .stun-status {
+    color: var(--accent-text);
+  }
+  .stun-results li.fail .stun-status {
+    color: var(--danger);
+  }
+  .stun-server {
+    overflow-wrap: anywhere;
+    font-family: var(--font-mono);
+  }
+  .stun-status {
+    color: var(--text-2);
+    text-align: right;
   }
   .settings-group textarea {
     width: 100%;

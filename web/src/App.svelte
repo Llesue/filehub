@@ -52,6 +52,7 @@
     failProgress,
     finishProgress,
     setProgressCancel,
+    setProgressFiles,
     setProgressTransport,
     startProgress,
     updateProgress,
@@ -572,9 +573,14 @@
   const remoteShareAllowed = $derived(
     activeRoot?.kind !== 'remote' ||
       (activeRemoteMount !== null &&
-        activeRemoteMount.allow_chain_share &&
+        (activeRemoteMount.allow_public_share ?? activeRemoteMount.allow_chain_share) &&
         !remoteStateBadge(activeRoot)),
   );
+  function remoteMountAllowsPublicShare(rootId: number | null): boolean {
+    if (rootId === null) return false;
+    const mount = remoteMounts[rootId];
+    return mount ? (mount.allow_public_share ?? mount.allow_chain_share) : false;
+  }
   function remoteCan(capability: string): boolean {
     return (
       activeRemoteCaps === null ||
@@ -597,7 +603,7 @@
     if (!remoteShareAllowed) {
       showToast(
         activeRoot.kind === 'remote'
-          ? t($language, '上游未允许链式分享，无法创建分享')
+          ? t($language, '上游未允许下游分享此目录，无法创建分享')
           : t($language, '当前目录暂不可分享'),
       );
       return;
@@ -643,7 +649,7 @@
     if (version) parts.push(`v${version.replace(/^v/, '')}`);
     parts.push(mount.mode === 'rw' ? t($language, '读写') : t($language, '只读'));
     if (mount.chain_depth > 0) {
-      parts.push(`${t($language, '链式')} ${mount.chain_depth}`);
+      parts.push(`${t($language, '多级共享')} ${mount.chain_depth}`);
     }
     if (mount.state === 'online') {
       const ping = remoteLatency.get(mountKey(mount));
@@ -668,7 +674,7 @@
       case 'token_invalid':
         return t($language, '令牌无效');
       case 'grant_revoked':
-        return t($language, '授权已撤销');
+        return t($language, '共享已撤销');
       case 'unsupported':
         return t($language, '对端不支持');
       case 'upstream_offline':
@@ -867,14 +873,18 @@
       if (event.type === 'remote.unmounted') {
         const alias = String(event.data.alias ?? '');
         const reason = String(event.data.reason ?? '');
+        const rootId = Number(event.data.root_id ?? 0);
+        const wasActive = rootId > 0 && activeRootId === rootId;
+        if (rootId > 0) roots = roots.filter((root) => root.id !== rootId);
         const label =
-          reason === 'GRANT_REVOKED' ? t($language, '授权已被撤销') : t($language, '令牌已失效');
+          reason === 'GRANT_REVOKED' ? t($language, '共享已被撤销') : t($language, '令牌已失效');
         const message = t($language, '远程目录「{alias}」已自动卸载：{reason}', {
           alias,
           reason: label,
         });
         addNotification('warning', message);
         showToast(message);
+        if (wasActive) void refreshRoots();
         return;
       }
       if (event.type === 'usage.updated') {
@@ -2492,7 +2502,7 @@
       error instanceof ApiError &&
       (error.code === 'REMOTE_TOKEN_INVALID' || error.code === 'REMOTE_GRANT_REVOKED')
     ) {
-      showToast(t($language, '远程目录的令牌或授权已失效，请在挂载设置中重新连接。'));
+      showToast(t($language, '远程目录的令牌或共享已失效，请在挂载设置中重新连接。'));
       void refreshRemoteCaps();
       void refreshRootStatus();
       return;
@@ -2796,12 +2806,12 @@
     const rootId = searchSelectedRoot;
     if (items.length === 0 || rootId === null || rootId === undefined) return;
     if (rootIsRemote(rootId)) {
-      if (!remoteMounts[rootId]?.allow_chain_share) {
-        showToast(t($language, '上游未允许链式分享，无法创建分享'));
+      if (!remoteMountAllowsPublicShare(rootId)) {
+        showToast(t($language, '上游未允许下游分享此目录，无法创建分享'));
         return;
       }
       if (items.length !== 1) {
-        showToast(t($language, '远程目录一次只能分享一项'));
+        showToast(t($language, '远程目录一次只能选择一个分享对象'));
         return;
       }
     }
@@ -3505,7 +3515,7 @@
 
   function sharePreviewEntry(entry: Entry): void {
     if (activeRoot?.kind === 'remote' && !remoteShareAllowed) {
-      showToast(t($language, '上游未允许链式分享，无法创建分享'));
+      showToast(t($language, '上游未允许下游分享此目录，无法创建分享'));
       return;
     }
     closePreview();
@@ -3611,11 +3621,11 @@
     if (action === 'share') {
       if (activeRoot?.kind === 'remote') {
         if (!remoteShareAllowed) {
-          showToast(t($language, '上游未允许链式分享，无法创建分享'));
+          showToast(t($language, '上游未允许下游分享此目录，无法创建分享'));
           return;
         }
         if (targets.length !== 1) {
-          showToast(t($language, '远程目录一次只能分享一项'));
+          showToast(t($language, '远程目录一次只能选择一个分享对象'));
           return;
         }
       }
@@ -3786,7 +3796,7 @@
       case 'REMOTE_TOKEN_INVALID':
         return t($language, '远程令牌已失效，请重新连接');
       case 'REMOTE_GRANT_REVOKED':
-        return t($language, '远端授权已被撤销');
+        return t($language, '远端共享已被撤销');
       case 'REMOTE_ROOT_UNSUPPORTED':
         return t($language, '对端不支持该操作');
       case 'PERMISSION_DENIED':
@@ -3810,7 +3820,7 @@
       return t($language, '远程令牌已失效，请重新连接');
     }
     if (text.includes('remote grant has been revoked')) {
-      return t($language, '远端授权已被撤销');
+      return t($language, '远端共享已被撤销');
     }
     if (text.includes('operation is not supported for remote directories')) {
       return t($language, '对端不支持该操作');
@@ -3874,6 +3884,17 @@
             job.transport,
             job.phase,
             job.fallback_reason ?? '',
+          );
+        }
+        if (job.files) {
+          setProgressFiles(
+            job.files.map((file) => ({
+              name: file.name,
+              path: file.path,
+              bytesDone: file.bytes_done,
+              bytesTotal: file.bytes_total,
+              status: file.status,
+            })),
           );
         }
         if (job.status === 'completed') {

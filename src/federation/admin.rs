@@ -37,7 +37,10 @@ pub struct CreateGrantRequest {
     path: Option<String>,
     label: String,
     mode: Option<String>,
+    /// Legacy switch: maps to both new permissions when the split fields are absent.
     allow_chain_share: Option<bool>,
+    allow_public_share: Option<bool>,
+    allow_chain_grant: Option<bool>,
 }
 
 fn join_virtual(base: &str, path: &str) -> String {
@@ -80,7 +83,9 @@ pub async fn create_grant(
         return Err(AppError::TooManyRequests);
     }
     let path = request.path.unwrap_or_default();
-    let allow_chain_share = request.allow_chain_share.unwrap_or(false);
+    let legacy = request.allow_chain_share;
+    let allow_public_share = request.allow_public_share.or(legacy).unwrap_or(false);
+    let allow_chain_grant = request.allow_chain_grant.or(legacy).unwrap_or(false);
     let root = state
         .db
         .find_root(request.root, current.user.id)
@@ -107,7 +112,7 @@ pub async fn create_grant(
             .await
             .map_err(AppError::internal)?
             .ok_or(AppError::GrantRevoked)?;
-        if !mount.allow_chain_share {
+        if !mount.allow_chain_grant {
             return Err(AppError::ChainSharingDisabled);
         }
         if mode == "rw" && (mount.mode != "rw" || root.read_only) {
@@ -170,7 +175,8 @@ pub async fn create_grant(
             &real_path,
             request.label.trim(),
             mode,
-            allow_chain_share,
+            allow_public_share,
+            allow_chain_grant,
             chain_depth,
             &chain_path,
         )
@@ -185,7 +191,9 @@ pub async fn create_grant(
         "id": id,
         "label": request.label.trim(),
         "mode": mode,
-        "allow_chain_share": allow_chain_share,
+        "allow_chain_share": allow_public_share || allow_chain_grant,
+        "allow_public_share": allow_public_share,
+        "allow_chain_grant": allow_chain_grant,
         "chain_depth": chain_depth,
         "created_at": unix_now(),
     })))
@@ -245,6 +253,8 @@ pub async fn list_grants(
             "revoked": grant.revoked,
             "available": available,
             "allow_chain_share": grant.allow_chain_share,
+            "allow_public_share": grant.allow_public_share,
+            "allow_chain_grant": grant.allow_chain_grant,
             "chain_depth": grant.chain_depth,
             "chain_path": chain_ids(&grant.chain_path),
             "token_count": tokens,
@@ -259,6 +269,8 @@ pub struct UpdateGrantRequest {
     label: Option<String>,
     mode: Option<String>,
     allow_chain_share: Option<bool>,
+    allow_public_share: Option<bool>,
+    allow_chain_grant: Option<bool>,
 }
 
 pub async fn update_grant(
@@ -283,22 +295,43 @@ pub async fn update_grant(
     if let Some(label) = label {
         validate_label(label)?;
     }
-    if label.is_none() && mode.is_none() && request.allow_chain_share.is_none() {
+    let permissions_changed = request.allow_chain_share.is_some()
+        || request.allow_public_share.is_some()
+        || request.allow_chain_grant.is_some();
+    if label.is_none() && mode.is_none() && !permissions_changed {
         return Err(AppError::bad_request("nothing to update"));
     }
-    if mode == Some("rw") {
-        let grant = state
-            .db
-            .federation_grant(id)
-            .await
-            .map_err(AppError::internal)?
-            .ok_or(AppError::NotFound)?;
-        if grant.user_id != current.user.id {
-            return Err(AppError::NotFound);
+
+    let existing = state
+        .db
+        .federation_grant(id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    if existing.user_id != current.user.id {
+        return Err(AppError::NotFound);
+    }
+    let mut allow_public_share = existing.allow_public_share;
+    let mut allow_chain_grant = existing.allow_chain_grant;
+    if let Some(legacy) = request.allow_chain_share {
+        if request.allow_public_share.is_none() {
+            allow_public_share = legacy;
         }
+        if request.allow_chain_grant.is_none() {
+            allow_chain_grant = legacy;
+        }
+    }
+    if let Some(value) = request.allow_public_share {
+        allow_public_share = value;
+    }
+    if let Some(value) = request.allow_chain_grant {
+        allow_chain_grant = value;
+    }
+
+    if mode == Some("rw") {
         let root = state
             .db
-            .find_root(grant.root_id, current.user.id)
+            .find_root(existing.root_id, current.user.id)
             .await
             .map_err(AppError::internal)?
             .ok_or(AppError::GrantRevoked)?;
@@ -324,10 +357,15 @@ pub async fn update_grant(
     if !changed {
         return Err(AppError::NotFound);
     }
-    if let Some(allow) = request.allow_chain_share {
+    if permissions_changed {
         let changed = state
             .db
-            .federation_update_grant_chain(id, current.user.id, allow)
+            .federation_update_grant_permissions(
+                id,
+                current.user.id,
+                allow_public_share,
+                allow_chain_grant,
+            )
             .await
             .map_err(AppError::internal)?;
         if !changed {
@@ -343,14 +381,18 @@ pub async fn update_grant(
             "grant": id,
             "label": label,
             "mode": mode,
-            "allow_chain_share": request.allow_chain_share,
+            "allow_chain_share": allow_public_share || allow_chain_grant,
+            "allow_public_share": allow_public_share,
+            "allow_chain_grant": allow_chain_grant,
         }),
     );
     Ok(Json(json!({
         "id": id,
         "label": label,
         "mode": mode,
-        "allow_chain_share": request.allow_chain_share,
+        "allow_chain_share": allow_public_share || allow_chain_grant,
+        "allow_public_share": allow_public_share,
+        "allow_chain_grant": allow_chain_grant,
     })))
 }
 

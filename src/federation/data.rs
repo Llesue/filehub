@@ -750,6 +750,52 @@ impl DataSession {
         Ok(rates)
     }
 
+    /// Upload probe that measures arrival goodput at the receiving peer. The
+    /// sender's local enqueue rate is meaningless once a 16 MiB SCTP send
+    /// buffer can absorb the whole probe; the peer reports the two window
+    /// rates instead.
+    pub async fn probe_upload_windows_rx(
+        &mut self,
+        warmup: u64,
+        window: u64,
+    ) -> Result<[f64; 2], AppError> {
+        if window == 0 {
+            return Ok([0.0, 0.0]);
+        }
+        let total = warmup.saturating_add(window.saturating_mul(2));
+        self.link
+            .send_text(
+                json!({
+                    "type": "probe_upload",
+                    "bytes": total,
+                    "warmup": warmup,
+                    "window": window,
+                    "rx": true,
+                })
+                .to_string(),
+            )
+            .await?;
+        self.send_zeroes(total).await?;
+        let result = next_control(self.link.as_mut()).await?;
+        if result.get("type").and_then(Value::as_str) != Some("probe_result") {
+            return Err(transport_error("probe result missing"));
+        }
+        let rates = result
+            .get("rates")
+            .and_then(Value::as_array)
+            .ok_or_else(|| transport_error("probe result has no rates"))?;
+        if rates.len() != 2 {
+            return Err(transport_error("probe result has wrong window count"));
+        }
+        let mut output = [0.0_f64; 2];
+        for (slot, value) in output.iter_mut().zip(rates) {
+            *slot = value
+                .as_f64()
+                .ok_or_else(|| transport_error("probe rate is not a number"))?;
+        }
+        Ok(output)
+    }
+
     /// Download counterpart of `probe_upload_windows`.
     pub async fn probe_download_windows(
         &mut self,

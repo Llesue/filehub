@@ -418,6 +418,12 @@ impl AppState {
         self.snapshot.load_full()
     }
 
+    /// Topology, authorization or token changes invalidate measured direct
+    /// paths; the next job must probe again instead of trusting stale results.
+    pub fn clear_data_path_cache(&self) {
+        self.data_path_cache.lock().clear();
+    }
+
     /// Directory-size status counts are informational. Scanning 200k rows on
     /// a slow disk can take seconds, so serve a short-lived cache and refresh
     /// in the background instead of blocking the admin page.

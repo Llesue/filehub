@@ -150,6 +150,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/admin/settings",
             get(get_settings).put(put_setting).patch(patch_settings),
         )
+        .route("/admin/federation/stun-check", post(check_stun))
         .route("/admin/settings/{key}", delete(delete_setting))
         .route("/admin/settings/reset", post(reset_settings))
         .route("/admin/verify-password", post(verify_admin_password))
@@ -1175,6 +1176,58 @@ async fn get_settings(
     let current = auth::current_user(&state, &headers).await?;
     auth::require_admin(&current)?;
     Ok(Json(settings_json(&state)))
+}
+
+#[derive(Debug, Deserialize)]
+struct StunCheckRequest {
+    servers: Option<Vec<String>>,
+}
+
+async fn check_stun(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    payload: Result<Json<StunCheckRequest>, JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    auth::require_admin(&current)?;
+    auth::require_csrf(&current, &headers)?;
+    let Json(request) = payload.map_err(json_rejection)?;
+    let servers = request
+        .servers
+        .unwrap_or_else(|| state.settings().settings.federation.stun_servers.clone());
+    if servers.len() > 10 {
+        return Err(AppError::bad_request(
+            "at most 10 STUN servers can be checked at once",
+        ));
+    }
+
+    let mut results = Vec::with_capacity(servers.len());
+    let mut selected = None;
+    for server in servers {
+        let server = server.trim().to_owned();
+        if server.is_empty() {
+            continue;
+        }
+        match crate::stun::check(&server, crate::stun::PROBE_TIMEOUT).await {
+            Ok(latency) => {
+                results.push(json!({
+                    "server": server,
+                    "ok": true,
+                    "latency_ms": latency.as_millis() as u64,
+                }));
+                if selected.is_none() {
+                    selected = Some(server);
+                }
+            }
+            Err(error) => results.push(json!({
+                "server": server,
+                "ok": false,
+                "error": error,
+            })),
+        }
+    }
+
+    Ok(Json(json!({ "results": results, "selected": selected })))
 }
 
 #[derive(Debug, Deserialize)]

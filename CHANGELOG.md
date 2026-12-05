@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.3.0 - 2026-12-05
+
+### Added
+
+- STUN servers in Admin → Settings: an ordered list checked from top to bottom, with the first reachable server used for WebRTC ICE.
+- A unified transfer status card for copy, move, upload, download and public-share transfers, with byte progress, speed, ETA, file counts and the data-plane phase (`probing`, `connecting`, `selected`, `fallback`, `done`).
+- Multi-hop direct sessions: recursive delegation lets D–E–F–G (and longer or branched chains) request a short-lived direct token from the origin instead of only the immediate peer.
+- Public-share direct downloads. Local shares connect the visitor to the share instance; remote and multi-hop shares connect the visitor to the origin instance while the share instance only authorizes and relays signaling. Add `federation.public_share_direct` (default `true`) to disable direct sharing when the origin must stay hidden.
+- `federation.webrtc_min_job_bytes` (default 16 MiB), `federation.webrtc_advantage` (default 1.3) and `federation.webrtc_public_first` (default `true`) for automatic path selection.
+
+### Changed
+
+- WebRTC is no longer the default data plane. WS/HTTP is the baseline; a direct path is probed over two consecutive windows after a warm-up, and is only selected when it is at least 1.3x faster. Slow direct paths are cached so the next job does not repeat the probe.
+- WebRTC data frames are 64 KiB instead of 16 KiB, raising sustained throughput from about 13 MiB/s to about 33 MiB/s.
+- Browser downloads start over HTTP and only compare WebRTC when HTTP is slow, resuming the partial file over the winning path. Browser uploads use HTTP by default and only fall back to WebRTC when HTTP fails.
+- Federation upload probes now measure arrival goodput at the receiving peer. Older peers that do not advertise receiver-side probing skip WebRTC upload selection instead of trusting local send-buffer speed.
+- The public WebRTC path binds the default-route interface and advertises srflx candidates first; overlay/LAN host candidates are stripped from the public attempt and remain available in the fallback.
+- Chained direct sessions now preserve the origin-side path scope, so A–C and longer chains actually use the direct channel instead of failing with `NOT_FOUND` and falling back.
+- Public-share uploads keep the existing HTTP chunk path; share downloads use the same automatic selection as federated transfers.
+- Unified UI terminology: 分享 is a public share link; 共享 is remote/federated sharing. Remote shares use “共享目录”, never “远程分享”.
+- Remote directory permissions are split into `allow_public_share` (create public share links) and `allow_chain_grant` (create further grants / remote sharing). The legacy `allow_chain_share` is still accepted and maps to both; existing grants keep both permissions until changed.
+- Remote mounts treat read-only as a latch: an upstream read-only grant forces downstream mounts read-only, but restoring the upstream to read-write does not silently re-enable writes. Each level must explicitly switch back, and a mount can switch to read-write only when its upstream grant allows it.
+
+### Fixed
+
+- Browser WebRTC downloads could corrupt the output file when a direct stream failed mid-transfer and the HTTP fallback resumed from a stale offset. The file position is now tracked exactly; uncertain writes restart from zero, and the final size is checked before close.
+- Beta.1 selected WebRTC on LAN paths that were already faster over HTTP/WS, reducing copy and browser transfers to 6–12 MiB/s.
+- WebRTC upload and download progress bars stayed at 0% because they were computed from a one-item counter instead of bytes.
+- Two floating progress cards could overlap; they are now one card with single-task and batch sections.
+- “Relay won” decisions are cached for 60 seconds; mount, grant, token and settings changes invalidate measured direct-path decisions.
+- Windows unit tests now open files with `FILE_WRITE_ATTRIBUTES` when restoring mtimes; the hard-link disk-usage assertion is Unix-only.
+- Linux per-asset `.sha256` files no longer contain a `dist/` path prefix.
+
 ## v0.3.0-beta.2 - 2026-12-04
 
 ### Added

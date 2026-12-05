@@ -143,18 +143,31 @@
     }
   }
 
+  function mountAllowsPublicShare(mount: RemoteMount): boolean {
+    return mount.allow_public_share ?? mount.allow_chain_share;
+  }
+
+  function mountAllowsChainGrant(mount: RemoteMount): boolean {
+    return mount.allow_chain_grant ?? mount.allow_chain_share;
+  }
+
   function mountTooltip(mount: RemoteMount, group: Group): string {
     const parts = [mount.alias, mount.base_url];
     const version = mount.peer_version || group.version;
     if (version) parts.push(`v${version.replace(/^v/, '')}`);
     parts.push(mount.mode === 'rw' ? t($language, '读写') : t($language, '只读'));
     if (mount.chain_depth > 0) {
-      parts.push(`${t($language, '链式')} ${mount.chain_depth}`);
+      parts.push(`${t($language, '多级共享')} ${mount.chain_depth}`);
     }
     parts.push(
-      mount.allow_chain_share
-        ? t($language, '允许链式分享')
-        : t($language, '未允许链式分享'),
+      mountAllowsPublicShare(mount)
+        ? t($language, '允许下游分享此目录')
+        : t($language, '未允许下游分享此目录'),
+    );
+    parts.push(
+      mountAllowsChainGrant(mount)
+        ? t($language, '允许下游继续共享此目录')
+        : t($language, '未允许下游继续共享此目录'),
     );
     if (mount.chain_path.length > 0) parts.push(mount.chain_path.join(' ← '));
     if (mount.state === 'online') {
@@ -348,7 +361,7 @@
         return;
       }
       if (remoteModeOf(mount) === 'ro') {
-        error = t($language, '远端授权为只读，不能切换为读写');
+        error = t($language, '远端共享为只读，不能切换为读写');
         return;
       }
     }
@@ -491,7 +504,7 @@
         <header>
           <div>
             <h2>{t($language, '远程目录')}</h2>
-            <p>{t($language, '挂载另一个 FileHub 实例授权的目录。')}</p>
+            <p>{t($language, '挂载另一个 FileHub 实例共享的目录。')}</p>
           </div>
           <button type="button" class="icon" aria-label={t($language, '关闭')} onclick={onClose}>
             <Icon name="close" size={16} />
@@ -583,10 +596,13 @@
                 </span>
                 <div class="row-actions">
                   {#if mount.chain_depth > 0}
-                    <span class="badge chain-badge">{t($language, '链式')} {mount.chain_depth}</span>
+                    <span class="badge chain-badge">{t($language, '多级共享')} {mount.chain_depth}</span>
                   {/if}
-                  {#if mount.allow_chain_share}
-                    <span class="badge chain-allow">{t($language, '允许链式')}</span>
+                  {#if mountAllowsPublicShare(mount)}
+                    <span class="badge chain-allow">{t($language, '允许下游分享')}</span>
+                  {/if}
+                  {#if mountAllowsChainGrant(mount)}
+                    <span class="badge chain-allow">{t($language, '允许下游继续共享')}</span>
                   {/if}
                   <button
                     type="button"
@@ -727,7 +743,7 @@
     <ConfirmDialog
       open
       title={t($language, '断开挂载')}
-      message={t($language, '确定断开「{alias}」？只删除本地挂载，不会撤销远端授权。', {
+      message={t($language, '确定断开「{alias}」？只删除本地挂载，不会撤销远端共享。', {
         alias: removeTarget.alias,
       })}
       confirmLabel={t($language, '断开挂载')}

@@ -60,6 +60,7 @@ pub mod setup;
 pub mod setup_linux;
 pub mod shares;
 pub mod state;
+pub mod stun;
 pub mod terminal_ws;
 pub mod thumbs;
 pub mod unzip;

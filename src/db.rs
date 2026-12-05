@@ -108,6 +108,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
         51,
         include_str!("../migrations/0051_federation_grant_path_not_unique.sql"),
     ),
+    (52, include_str!("../migrations/0052_split_chain_share.sql")),
+    (
+        53,
+        include_str!("../migrations/0053_mount_read_only_locked.sql"),
+    ),
 ];
 
 pub fn unix_now() -> i64 {

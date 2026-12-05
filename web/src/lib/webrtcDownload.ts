@@ -10,17 +10,68 @@ interface SaveFilePickerOptions {
   suggestedName?: string;
 }
 
-interface WritableFileStream {
+export interface WritableFileStream {
   write(data: BufferSource): Promise<void>;
   close(): Promise<void>;
   abort(reason?: string): Promise<void>;
 }
 
-interface FileHandle {
+export interface FileHandle {
   createWritable(): Promise<WritableFileStream>;
 }
 
 type ShowSaveFilePicker = (options?: SaveFilePickerOptions) => Promise<FileHandle>;
+
+/**
+ * Tracks the exact file position across HTTP/RTC switches. A failed network
+ * read is resumable from `offset`; a failed write is uncertain and must be
+ * restarted from zero.
+ */
+export class TransferFile {
+  private writable: WritableFileStream;
+  private written = 0;
+  private uncertain = false;
+
+  constructor(
+    private readonly handle: FileHandle,
+    writable: WritableFileStream,
+  ) {
+    this.writable = writable;
+  }
+
+  get offset(): number {
+    return this.written;
+  }
+
+  get isUncertain(): boolean {
+    return this.uncertain;
+  }
+
+  async write(chunk: Uint8Array<ArrayBuffer>): Promise<void> {
+    try {
+      await this.writable.write(chunk);
+      this.written += chunk.byteLength;
+    } catch (error) {
+      this.uncertain = true;
+      throw error;
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.writable.close();
+  }
+
+  async abort(): Promise<void> {
+    await this.writable.abort().catch(() => undefined);
+    this.written = 0;
+    this.uncertain = false;
+  }
+
+  async reset(): Promise<void> {
+    await this.abort();
+    this.writable = await this.handle.createWritable();
+  }
+}
 
 interface JsonObject {
   [key: string]: unknown;
@@ -593,12 +644,12 @@ function closeRtc(stream: RtcStream | null): void {
 
 async function pumpHttp(
   url: string,
-  writable: WritableFileStream,
-  start: number,
+  file: TransferFile,
   total: number,
   maxBytes: number | null,
   detail: string,
-): Promise<{ offset: number; rate: number }> {
+): Promise<{ rate: number }> {
+  const start = file.offset;
   const headers: Record<string, string> = {};
   if (start > 0) headers.Range = `bytes=${start}-`;
   const response = await fetch(url, { headers });
@@ -619,31 +670,29 @@ async function pumpHttp(
       chunk = chunk.slice(skip);
       skip = 0;
     }
-    await writable.write(chunk);
+    await file.write(chunk);
     received += chunk.byteLength;
-    updateProgress(0, detail, 1, start + received, total);
+    updateProgress(0, detail, 1, file.offset, total);
     if (maxBytes !== null && received >= maxBytes) {
       await reader.cancel();
       break;
     }
-    if (total > 0 && start + received >= total) break;
+    if (total > 0 && file.offset >= total) break;
   }
   const seconds = (performance.now() - started) / 1000;
   return {
-    offset: start + received,
     rate: seconds > 0 ? received / seconds : 0,
   };
 }
 
 async function pumpRtc(
   stream: RtcStream,
-  writable: WritableFileStream,
-  start: number,
+  file: TransferFile,
   total: number,
   warmup: number,
   maxBytes: number | null,
   detail: string,
-): Promise<{ offset: number; rate: number }> {
+): Promise<{ rate: number }> {
   let received = 0;
   let measured = 0;
   let measureStart = 0;
@@ -656,18 +705,17 @@ async function pumpRtc(
       continue;
     }
     const chunk = new Uint8Array(message);
-    await writable.write(chunk);
+    await file.write(chunk);
     received += chunk.byteLength;
-    updateProgress(0, detail, 1, start + received, total);
+    updateProgress(0, detail, 1, file.offset, total);
     if (received <= warmup) continue;
     if (measureStart === 0) measureStart = performance.now();
     measured += chunk.byteLength;
     if (maxBytes !== null && received >= maxBytes) break;
-    if (total > 0 && start + received >= total) break;
+    if (total > 0 && file.offset >= total) break;
   }
   const seconds = measureStart > 0 ? (performance.now() - measureStart) / 1000 : 0;
   return {
-    offset: start + received,
     rate: seconds > 0 ? measured / seconds : 0,
   };
 }
@@ -698,11 +746,21 @@ export async function downloadWithBestTransport(options: BestDownloadOptions): P
   updateProgress(0, options.name, 1, 0, options.size);
   setProgressTransport(null, 'probe');
 
-  let offset = 0;
+  const file = new TransferFile(handle, writable);
   let stream: RtcStream | null = null;
+  let usedRtc = false;
+  const complete = async (): Promise<boolean> => {
+    if (options.size > 0 && file.offset !== options.size) {
+      throw new Error('download size mismatch');
+    }
+    await file.close();
+    finishProgress();
+    return true;
+  };
+
   try {
     if (options.size === 0) {
-      await writable.close();
+      await file.close();
       finishProgress();
       return true;
     }
@@ -712,82 +770,74 @@ export async function downloadWithBestTransport(options: BestDownloadOptions): P
     try {
       const sampled = await pumpHttp(
         options.fallbackUrl,
-        writable,
-        offset,
+        file,
         options.size,
         probe,
         options.name,
       );
-      offset = sampled.offset;
       httpRate = sampled.rate;
     } catch {
-      // HTTP failed before the probe; WebRTC may still work.
+      // HTTP failed before the probe; WebRTC may still work. Keep any complete
+      // chunks already written, but restart if the write itself failed.
       httpRate = 0;
+      if (file.isUncertain) await file.reset();
     }
 
     const httpFast = httpRate >= 30 * 1024 * 1024;
     const small = options.size < 32 * 1024 * 1024;
-    if (offset >= options.size || httpFast || small) {
+    if (file.offset >= options.size || httpFast || small) {
       setProgressTransport('http', 'selected');
-      if (offset < options.size) {
-        await pumpHttp(options.fallbackUrl, writable, offset, options.size, null, options.name);
+      if (file.offset < options.size) {
+        await pumpHttp(options.fallbackUrl, file, options.size, null, options.name);
       }
-      await writable.close();
-      finishProgress();
-      return true;
+      return await complete();
     }
 
+    usedRtc = true;
     setProgressTransport('webrtc', 'connect');
-    stream = await openRtcDownload(options, offset);
+    stream = await openRtcDownload(options, file.offset);
     setProgressTransport('webrtc', 'probe');
     const warmup = Math.min(1024 * 1024, Math.floor(options.size / 16));
     const sampled = await pumpRtc(
       stream,
-      writable,
-      offset,
+      file,
       options.size,
       warmup,
       warmup + probe,
       options.name,
     );
-    offset = sampled.offset;
     const advantage = httpRate > 0 ? httpRate * 1.3 : 0;
     const direct =
       sampled.rate >= 10 * 1024 * 1024 && (httpRate === 0 || sampled.rate >= advantage);
     if (direct) {
       setProgressTransport('webrtc', 'selected');
-      if (offset < options.size) {
-        await pumpRtc(stream, writable, offset, options.size, 0, null, options.name);
+      if (file.offset < options.size) {
+        await pumpRtc(stream, file, options.size, 0, null, options.name);
       }
       closeRtc(stream);
       stream = null;
-      await writable.close();
-      finishProgress();
-      return true;
+      return await complete();
     }
 
     closeRtc(stream);
     stream = null;
     setProgressTransport('http', 'fallback', 'webrtc_not_faster');
-    if (offset < options.size) {
-      await pumpHttp(options.fallbackUrl, writable, offset, options.size, null, options.name);
+    if (file.offset < options.size) {
+      await pumpHttp(options.fallbackUrl, file, options.size, null, options.name);
     }
-    await writable.close();
-    finishProgress();
-    return true;
+    return await complete();
   } catch {
     closeRtc(stream);
-    setProgressTransport('http', 'fallback', 'webrtc_failed');
+    setProgressTransport('http', 'fallback', usedRtc ? 'webrtc_failed' : 'http_failed');
     try {
-      if (offset < options.size) {
-        await pumpHttp(options.fallbackUrl, writable, offset, options.size, null, options.name);
+      if (file.isUncertain) await file.reset();
+      if (file.offset < options.size) {
+        await pumpHttp(options.fallbackUrl, file, options.size, null, options.name);
       }
-      await writable.close();
-      finishProgress();
-      return true;
+      return await complete();
     } catch {
       hideProgress();
-      await writable.abort().catch(() => undefined);
+      await file.abort().catch(() => undefined);
       return false;
     }
   }

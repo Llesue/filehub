@@ -37,17 +37,22 @@ const COPY_BUFFER: usize = 256 * 1024;
 
 /// A comparative probe must be large enough to see steady-state throughput.
 /// The total is split into two equal windows after a warm-up prefix.
-const PROBE_MIN_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
-const PROBE_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
-const PROBE_MAX_WARMUP_BYTES: u64 = 2 * 1024 * 1024;
+const PROBE_MIN_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+const PROBE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const PROBE_MAX_WARMUP_BYTES: u64 = 8 * 1024 * 1024;
+/// Negative decisions (relay won) are re-probed sooner than positive ones.
+const NEGATIVE_DECISION_SECONDS: u64 = 60;
 
 fn probe_plan(job_bytes: u64) -> (u64, u64) {
     let chunk = crate::federation::data::CHUNK as u64;
-    let total = (job_bytes / 8)
+    let total = (job_bytes / 4)
         .clamp(PROBE_MIN_TOTAL_BYTES, PROBE_MAX_TOTAL_BYTES)
-        .max(chunk * 2);
-    let window = ((total / 2) / chunk * chunk).max(chunk);
-    let warmup = ((window / 2).clamp(chunk, PROBE_MAX_WARMUP_BYTES)) / chunk * chunk;
+        .max(chunk * 3);
+    let warmup = ((total / 4).clamp(chunk, PROBE_MAX_WARMUP_BYTES))
+        .min(total.saturating_sub(chunk * 2))
+        / chunk
+        * chunk;
+    let window = ((total.saturating_sub(warmup)) / 2 / chunk * chunk).max(chunk);
     (warmup, window)
 }
 
@@ -56,9 +61,14 @@ async fn measure_path(
     for_write: bool,
     warmup: u64,
     window: u64,
+    rx_probe: bool,
 ) -> Result<[f64; 2], AppError> {
     if for_write {
-        session.probe_upload_windows(warmup, window).await
+        if rx_probe {
+            session.probe_upload_windows_rx(warmup, window).await
+        } else {
+            session.probe_upload_windows(warmup, window).await
+        }
     } else {
         session.probe_download_windows(warmup, window).await
     }
@@ -91,19 +101,106 @@ async fn open_rtc_session(
 ) -> Option<crate::federation::data::DataSession> {
     let settings = state.settings();
     state.transport_stats.lock().rtc_attempts += 1;
+    let federation = &settings.settings.federation;
+
+    // Prefer a public srflx path over the physical interface. A wildcard bind
+    // would also collect overlay/TUN host candidates; ICE prefers those, and
+    // when the overlay is itself a TCP tunnel WebRTC can never beat the
+    // WebSocket relay. The wildcard attempt below remains the fallback.
+    let public_stun = if federation.webrtc_public_first && !federation.stun_servers.is_empty() {
+        crate::stun::select_first_cached(&federation.stun_servers, crate::stun::PROBE_TIMEOUT).await
+    } else {
+        None
+    };
+    if let Some(stun_server) = public_stun.as_ref()
+        && let Some(bind) = crate::federation::webrtc::default_bind_addr()
+    {
+        let bind_addrs = [bind.clone()];
+        let stun_list = [stun_server.clone()];
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            crate::federation::webrtc::connect(
+                base,
+                token,
+                grant,
+                &stun_list,
+                Some(&bind_addrs),
+                crate::federation::webrtc::PathMode::Public,
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok(Some(link))) => {
+                tracing::info!(
+                    peer = %base,
+                    path = "public",
+                    bind = %bind,
+                    stun = %stun_server,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "using webrtc data channel"
+                );
+                state.transport_stats.lock().rtc_connected += 1;
+                return Some(crate::federation::data::DataSession::from_link(
+                    link,
+                    grant,
+                    prefix.to_owned(),
+                ));
+            }
+            Ok(Ok(None)) => {
+                tracing::debug!(
+                    peer = %base,
+                    bind = %bind,
+                    stun = %stun_server,
+                    "public webrtc path unavailable"
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    peer = %base,
+                    bind = %bind,
+                    stun = %stun_server,
+                    %error,
+                    "public webrtc path failed"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    peer = %base,
+                    bind = %bind,
+                    stun = %stun_server,
+                    "public webrtc path timed out"
+                );
+            }
+        }
+    } else if federation.webrtc_public_first && !federation.stun_servers.is_empty() {
+        tracing::debug!(
+            peer = %base,
+            "no STUN server responded; skipping public webrtc path"
+        );
+    }
+
+    let started = std::time::Instant::now();
     match tokio::time::timeout(
         Duration::from_secs(8),
         crate::federation::webrtc::connect(
             base,
             token,
             grant,
-            &settings.settings.federation.stun_servers,
+            &[],
+            None,
+            crate::federation::webrtc::PathMode::Overlay,
         ),
     )
     .await
     {
         Ok(Ok(Some(link))) => {
-            tracing::info!(peer = %base, "using webrtc data channel");
+            tracing::info!(
+                peer = %base,
+                path = "overlay",
+                elapsed_ms = started.elapsed().as_millis(),
+                "using webrtc data channel"
+            );
             state.transport_stats.lock().rtc_connected += 1;
             Some(crate::federation::data::DataSession::from_link(
                 link,
@@ -253,11 +350,15 @@ impl DataSessions {
         let cached_relay = cached.as_ref().is_some_and(|decision| !decision.use_rtc);
         let ws_possible = settings.settings.federation.data_ws
             && has_capability(&mount, crate::federation::data::CAPABILITY);
+        let probe_upload_rx = has_capability(&mount, "probe-upload-rx");
         let mut allow_rtc = settings.settings.federation.webrtc
             && self.job_bytes >= settings.settings.federation.webrtc_min_job_bytes
             && !self.force_ws.contains(&root.id)
             && !cached_relay
-            && has_capability(&mount, crate::federation::webrtc::CAPABILITY);
+            && has_capability(&mount, crate::federation::webrtc::CAPABILITY)
+            // Upload direction needs receiver-side timing; an older peer only
+            // reports local enqueue speed, which can be wildly optimistic.
+            && (!for_write || probe_upload_rx);
 
         if let Some(entry) = self.state.data_pool.lock().remove(&(self.user_id, root.id))
             && entry.idle_since.elapsed() <= crate::federation::data::POOL_IDLE
@@ -371,7 +472,14 @@ impl DataSessions {
 
         let (warmup, window) = probe_plan(self.job_bytes);
         self.ctx.set_transport(Some("http"), "probe", None);
-        let relay_rates = measure_path(&mut ws, for_write, warmup, window).await;
+        let relay_rates = measure_path(
+            &mut ws,
+            for_write,
+            warmup,
+            window,
+            for_write && probe_upload_rx,
+        )
+        .await;
         let relay_rates = match relay_rates {
             Ok(rates) => Some(rates),
             Err(error) => {
@@ -396,7 +504,15 @@ impl DataSessions {
             settings.settings.federation.transfer_min_kbps,
         );
         self.ctx.set_transport(Some("webrtc"), "probe", None);
-        let rtc_rates = match measure_path(&mut rtc, for_write, warmup, window).await {
+        let rtc_rates = match measure_path(
+            &mut rtc,
+            for_write,
+            warmup,
+            window,
+            for_write && probe_upload_rx,
+        )
+        .await
+        {
             Ok(rates) => rates,
             Err(error) => {
                 tracing::warn!(mount = mount.id, %error, "webrtc probe failed");
@@ -488,7 +604,14 @@ impl DataSessions {
         let cache = self.state.data_path_cache.lock();
         cache
             .get(&(root_id, for_write))
-            .filter(|decision| decision.measured_at.elapsed() < Duration::from_secs(ttl))
+            .filter(|decision| {
+                let limit = if decision.use_rtc {
+                    ttl
+                } else {
+                    ttl.min(NEGATIVE_DECISION_SECONDS)
+                };
+                decision.measured_at.elapsed() < Duration::from_secs(limit)
+            })
             .cloned()
     }
 
@@ -1868,6 +1991,8 @@ pub(crate) async fn run(
         } else {
             join(&dest_base, &entry.relative)
         };
+        let file_name = entry.relative.rsplit('/').next().unwrap_or(&entry.relative);
+        ctx.file_started(file_name, &relative, entry.size);
         match copy_one(
             &state,
             user_id,
@@ -1887,9 +2012,16 @@ pub(crate) async fn run(
         )
         .await
         {
-            Ok(()) => done += 1,
-            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Ok(()) => {
+                ctx.file_finished("done");
+                done += 1;
+            }
+            Err(AppError::Cancelled) => {
+                ctx.file_finished("failed");
+                return Err(AppError::Cancelled);
+            }
             Err(error) => {
+                ctx.file_finished("failed");
                 failed.push(json!({
                     "source": entry.source,
                     "target": relative,
@@ -1945,4 +2077,22 @@ pub(crate) async fn run(
         bytes_done: copied,
         bytes_total: total_bytes,
     })
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn probe_plan_is_chunk_aligned_and_bounded() {
+        let chunk = crate::federation::data::CHUNK as u64;
+        for size in [16 * 1024 * 1024_u64, 64 * 1024 * 1024, 1024 * 1024 * 1024] {
+            let (warmup, window) = probe_plan(size);
+            assert_eq!(warmup % chunk, 0);
+            assert_eq!(window % chunk, 0);
+            assert!(warmup + window * 2 <= PROBE_MAX_TOTAL_BYTES + chunk);
+            assert!(warmup >= chunk);
+            assert!(window >= chunk);
+        }
+    }
 }

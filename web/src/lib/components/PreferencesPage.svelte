@@ -128,7 +128,7 @@
   {#if canShareRemote}
     <section class="pref-card ui-card">
       <h2>{t($language, '远程共享设置')}</h2>
-      <p class="hint">{t($language, '把本地目录授权给其他 FileHub 实例。')}</p>
+      <p class="hint">{t($language, '把本地目录共享给其他 FileHub 实例。')}</p>
       <button type="button" class="pref-action" onclick={() => (sharingOpen = true)}>
         {t($language, '管理远程共享')}
       </button>

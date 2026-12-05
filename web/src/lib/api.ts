@@ -48,6 +48,8 @@ export interface RemoteGrantInfo {
   revoked: boolean;
   available?: boolean;
   allow_chain_share: boolean;
+  allow_public_share?: boolean;
+  allow_chain_grant?: boolean;
   chain_depth: number;
   chain_path: string[];
   token_count: number;
@@ -97,6 +99,8 @@ export interface RemoteMount {
   last_error: string | null;
   last_error_code?: string | null;
   allow_chain_share: boolean;
+  allow_public_share?: boolean;
+  allow_chain_grant?: boolean;
   chain_depth: number;
   chain_path: string[];
   created_at: number;
@@ -140,6 +144,18 @@ export interface SettingsResponse {
   settings: Record<string, unknown>;
   sources: Record<string, string>;
   restart_required: string[];
+}
+
+export interface StunCheckResult {
+  server: string;
+  ok: boolean;
+  latency_ms?: number;
+  error?: string;
+}
+
+export interface StunCheckResponse {
+  results: StunCheckResult[];
+  selected: string | null;
 }
 
 export interface Root {
@@ -304,6 +320,14 @@ export interface Usage {
 
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
+export interface JobFileProgress {
+  name: string;
+  path: string;
+  bytes_done: number;
+  bytes_total: number;
+  status: string;
+}
+
 export interface JobInfo {
   id: string;
   user_id: number;
@@ -313,6 +337,7 @@ export interface JobInfo {
   total: number;
   bytes_done: number;
   bytes_total: number;
+  files?: JobFileProgress[];
   transport?: 'local' | 'http' | 'webrtc' | null;
   phase?: 'probe' | 'connect' | 'selected' | 'transfer' | 'fallback' | 'done' | 'error' | null;
   fallback_reason?: string | null;
@@ -609,14 +634,22 @@ export const api = {
     path: string,
     label: string,
     mode: 'ro' | 'rw',
-    allowChainShare: boolean,
+    allowPublicShare: boolean,
+    allowChainGrant: boolean,
     csrf: string,
   ): Promise<{ id: number }> {
     return request(
       '/remote/grants',
       {
         method: 'POST',
-        body: JSON.stringify({ root, path, label, mode, allow_chain_share: allowChainShare }),
+        body: JSON.stringify({
+          root,
+          path,
+          label,
+          mode,
+          allow_public_share: allowPublicShare,
+          allow_chain_grant: allowChainGrant,
+        }),
       },
       csrf,
     );
@@ -634,14 +667,20 @@ export const api = {
     );
   },
 
-  remoteUpdateGrantChain(
+  remoteUpdateGrantPermissions(
     id: number,
-    allowChainShare: boolean,
+    permissions: { allowPublicShare?: boolean; allowChainGrant?: boolean },
     csrf: string,
-  ): Promise<{ id: number; allow_chain_share: boolean }> {
+  ): Promise<{ id: number; allow_public_share: boolean; allow_chain_grant: boolean }> {
     return request(
       `/remote/grants/${id}`,
-      { method: 'PUT', body: JSON.stringify({ allow_chain_share: allowChainShare }) },
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          allow_public_share: permissions.allowPublicShare,
+          allow_chain_grant: permissions.allowChainGrant,
+        }),
+      },
       csrf,
     );
   },
@@ -2062,6 +2101,14 @@ export const api = {
     return request<SettingsResponse>(
       '/admin/settings',
       { method: 'PATCH', body: JSON.stringify({ values }) },
+      csrf,
+    );
+  },
+
+  checkStun(servers: string[], csrf: string): Promise<StunCheckResponse> {
+    return request<StunCheckResponse>(
+      '/admin/federation/stun-check',
+      { method: 'POST', body: JSON.stringify({ servers }) },
       csrf,
     );
   },

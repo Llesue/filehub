@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FileHub API
-  version: 0.2.0
+  version: 0.3.0
   description: FileHub 自托管文件管理器 API。所有业务接口前缀 /api/v1。
 servers:
   - url: /
@@ -1410,6 +1410,43 @@ paths:
       responses:
         '200': { description: OK }
         '400': { $ref: '#/components/responses/Error' }
+  /api/v1/admin/federation/stun-check:
+    post:
+      tags: [admin]
+      summary: 按从上到下顺序检测 STUN 服务器
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                servers:
+                  type: array
+                  maxItems: 10
+                  items: { type: string }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results, selected]
+                properties:
+                  selected:
+                    type: [string, 'null']
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [server, ok]
+                      properties:
+                        server: { type: string }
+                        ok: { type: boolean }
+                        latency_ms: { type: integer }
+                        error: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
   /api/v1/admin/settings/{key}:
     delete:
       tags: [admin]
@@ -1670,7 +1707,7 @@ paths:
   /api/v1/remote/grants/preview:
     post:
       tags: [remote]
-      summary: 预览令牌可见的授权目录（不落库）
+      summary: 预览令牌可见的共享目录（不落库）
       requestBody:
         required: true
         content:
@@ -1695,12 +1732,12 @@ paths:
   /api/v1/remote/grants:
     get:
       tags: [remote]
-      summary: 本实例对外授权的目录
+      summary: 本实例共享的目录
       responses:
         '200': { description: OK }
     post:
       tags: [remote]
-      summary: 新增授权目录
+      summary: 新增共享目录
       requestBody:
         required: true
         content:
@@ -1714,12 +1751,14 @@ paths:
                 label: { type: string }
                 mode: { type: string, enum: [ro, rw] }
                 allow_chain_share: { type: boolean }
+                allow_public_share: { type: boolean }
+                allow_chain_grant: { type: boolean }
       responses:
         '200': { description: OK }
   /api/v1/remote/grants/{id}:
     put:
       tags: [remote]
-      summary: 修改授权目录名称或权限
+      summary: 修改共享目录名称或权限
       parameters:
         - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
       requestBody:
@@ -1732,11 +1771,13 @@ paths:
                 label: { type: string, maxLength: 64 }
                 mode: { type: string, enum: [ro, rw] }
                 allow_chain_share: { type: boolean }
+                allow_public_share: { type: boolean }
+                allow_chain_grant: { type: boolean }
       responses:
         '200': { description: OK }
     delete:
       tags: [remote]
-      summary: 撤销授权目录
+      summary: 撤销共享目录
       parameters:
         - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
       responses:
@@ -1768,7 +1809,7 @@ paths:
   /api/v1/remote/tokens/{id}:
     patch:
       tags: [remote]
-      summary: 修改令牌名称、有效期或授权目录
+      summary: 修改令牌名称、有效期或共享目录
       parameters:
         - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
       requestBody:
@@ -1928,7 +1969,7 @@ paths:
   /api/v1/remote/activity:
     get:
       tags: [remote]
-      summary: 其他实例访问本机授权目录的最近记录
+      summary: 其他实例访问本机共享目录的最近记录
       responses:
         '200':
           description: OK
@@ -2010,6 +2051,8 @@ components:
         label: { type: string }
         mode: { type: string, enum: [ro, rw] }
         allow_chain_share: { type: boolean }
+        allow_public_share: { type: boolean }
+        allow_chain_grant: { type: boolean }
         chain_depth: { type: integer }
         chain_path:
           type: array
@@ -2042,6 +2085,8 @@ components:
         last_ok_at: { type: integer, format: int64, nullable: true }
         last_error: { type: string, nullable: true }
         allow_chain_share: { type: boolean }
+        allow_public_share: { type: boolean }
+        allow_chain_grant: { type: boolean }
         chain_depth: { type: integer }
         chain_path:
           type: array

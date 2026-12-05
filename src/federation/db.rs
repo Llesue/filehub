@@ -13,6 +13,10 @@ pub struct FederationGrant {
     pub revoked: bool,
     pub created_at: i64,
     pub allow_chain_share: bool,
+    /// Downstream may create public share links for this remote directory.
+    pub allow_public_share: bool,
+    /// Downstream may create further grants / remote sharing for this directory.
+    pub allow_chain_grant: bool,
     pub chain_depth: i64,
     pub chain_path: String,
 }
@@ -44,6 +48,8 @@ fn grant_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FederationGrant> 
         revoked: row.get::<_, i64>(6)? != 0,
         created_at: row.get(7)?,
         allow_chain_share: row.get::<_, i64>(8)? != 0,
+        allow_public_share: row.get::<_, i64>(11)? != 0,
+        allow_chain_grant: row.get::<_, i64>(12)? != 0,
         chain_depth: row.get(9)?,
         chain_path: row.get(10)?,
     })
@@ -111,32 +117,39 @@ impl Db {
         id: i64,
         user_id: i64,
         label: Option<&str>,
-        mode: Option<&str>,
     ) -> anyhow::Result<()> {
         let label = label.map(str::to_owned);
-        let mode = mode.map(str::to_owned);
         self.call(move |connection| {
             connection.execute(
-                "UPDATE federation_mounts SET grant_label = COALESCE(?1, grant_label), \
-                        mode = COALESCE(?2, mode) \
-                 WHERE id = ?3 AND user_id = ?4",
-                params![label, mode, id, user_id],
+                "UPDATE federation_mounts SET grant_label = COALESCE(?1, grant_label) \
+                 WHERE id = ?2 AND user_id = ?3",
+                params![label, id, user_id],
             )?;
             Ok(())
         })
         .await
     }
 
-    pub async fn federation_update_mount_allow_chain(
+    pub async fn federation_update_mount_permissions(
         &self,
         id: i64,
         user_id: i64,
-        allow_chain_share: bool,
+        allow_public_share: bool,
+        allow_chain_grant: bool,
     ) -> anyhow::Result<()> {
+        let allow_chain_share = allow_public_share || allow_chain_grant;
         self.call(move |connection| {
             connection.execute(
-                "UPDATE federation_mounts SET allow_chain_share = ?1                  WHERE id = ?2 AND user_id = ?3",
-                params![allow_chain_share as i64, id, user_id],
+                "UPDATE federation_mounts \
+                 SET allow_chain_share = ?1, allow_public_share = ?2, allow_chain_grant = ?3 \
+                 WHERE id = ?4 AND user_id = ?5",
+                params![
+                    allow_chain_share as i64,
+                    allow_public_share as i64,
+                    allow_chain_grant as i64,
+                    id,
+                    user_id
+                ],
             )?;
             Ok(())
         })
@@ -147,18 +160,23 @@ impl Db {
         &self,
         id: i64,
         user_id: i64,
-        allow_chain_share: bool,
+        allow_public_share: bool,
+        allow_chain_grant: bool,
         chain_depth: i64,
         chain_path: &str,
     ) -> anyhow::Result<()> {
         let chain_path = chain_path.to_owned();
+        let allow_chain_share = allow_public_share || allow_chain_grant;
         self.call(move |connection| {
             connection.execute(
                 "UPDATE federation_mounts \
-                 SET allow_chain_share = ?1, chain_depth = ?2, chain_path = ?3 \
-                 WHERE id = ?4 AND user_id = ?5",
+                 SET allow_chain_share = ?1, allow_public_share = ?2, allow_chain_grant = ?3, \
+                     chain_depth = ?4, chain_path = ?5 \
+                 WHERE id = ?6 AND user_id = ?7",
                 params![
                     allow_chain_share as i64,
+                    allow_public_share as i64,
+                    allow_chain_grant as i64,
                     chain_depth,
                     chain_path,
                     id,
@@ -206,7 +224,7 @@ impl Db {
         self.call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT g.id, g.user_id, g.root_id, g.real_path, g.label, g.mode, g.revoked, g.created_at, \
-                        g.allow_chain_share, g.chain_depth, g.chain_path \
+                        g.allow_chain_share, g.chain_depth, g.chain_path, g.allow_public_share, g.allow_chain_grant \
                  FROM federation_grants g \
                  JOIN federation_token_grants tg ON tg.grant_id = g.id \
                  WHERE tg.token_id = ?1 AND g.revoked = 0 ORDER BY g.id",
@@ -222,7 +240,7 @@ impl Db {
             connection
                 .query_row(
                     "SELECT id, user_id, root_id, real_path, label, mode, revoked, created_at, \
-                        allow_chain_share, chain_depth, chain_path \
+                        allow_chain_share, chain_depth, chain_path, allow_public_share, allow_chain_grant \
                      FROM federation_grants WHERE id = ?1",
                     params![id],
                     grant_from_row,
@@ -239,7 +257,7 @@ impl Db {
         self.call(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT id, user_id, root_id, real_path, label, mode, revoked, created_at, \
-                        allow_chain_share, chain_depth, chain_path \
+                        allow_chain_share, chain_depth, chain_path, allow_public_share, allow_chain_grant \
                  FROM federation_grants WHERE user_id = ?1 ORDER BY created_at DESC, id DESC",
             )?;
             let rows = statement.query_map(params![user_id], grant_from_row)?;
@@ -257,7 +275,7 @@ impl Db {
         mode: &str,
     ) -> anyhow::Result<i64> {
         self.federation_create_chained_grant(
-            user_id, root_id, real_path, label, mode, false, 0, "[]",
+            user_id, root_id, real_path, label, mode, false, false, 0, "[]",
         )
         .await
     }
@@ -270,7 +288,8 @@ impl Db {
         real_path: &str,
         label: &str,
         mode: &str,
-        allow_chain_share: bool,
+        allow_public_share: bool,
+        allow_chain_grant: bool,
         chain_depth: i64,
         chain_path: &str,
     ) -> anyhow::Result<i64> {
@@ -278,12 +297,13 @@ impl Db {
         let label = label.to_owned();
         let mode = mode.to_owned();
         let chain_path = chain_path.to_owned();
+        let allow_chain_share = allow_public_share || allow_chain_grant;
         self.call(move |connection| {
             connection.execute(
                 "INSERT INTO federation_grants \
                  (user_id, root_id, real_path, label, mode, revoked, created_at, \
-                  allow_chain_share, chain_depth, chain_path) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
+                  allow_chain_share, chain_depth, chain_path, allow_public_share, allow_chain_grant) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     user_id,
                     root_id,
@@ -293,7 +313,9 @@ impl Db {
                     unix_now(),
                     allow_chain_share as i64,
                     chain_depth,
-                    chain_path
+                    chain_path,
+                    allow_public_share as i64,
+                    allow_chain_grant as i64
                 ],
             )?;
             Ok(connection.last_insert_rowid())
@@ -301,17 +323,26 @@ impl Db {
         .await
     }
 
-    pub async fn federation_update_grant_chain(
+    pub async fn federation_update_grant_permissions(
         &self,
         id: i64,
         user_id: i64,
-        allow_chain_share: bool,
+        allow_public_share: bool,
+        allow_chain_grant: bool,
     ) -> anyhow::Result<bool> {
+        let allow_chain_share = allow_public_share || allow_chain_grant;
         self.call(move |connection| {
             let changed = connection.execute(
-                "UPDATE federation_grants SET allow_chain_share = ?1 \
-                 WHERE id = ?2 AND user_id = ?3 AND revoked = 0",
-                params![allow_chain_share as i64, id, user_id],
+                "UPDATE federation_grants \
+                 SET allow_chain_share = ?1, allow_public_share = ?2, allow_chain_grant = ?3 \
+                 WHERE id = ?4 AND user_id = ?5 AND revoked = 0",
+                params![
+                    allow_chain_share as i64,
+                    allow_public_share as i64,
+                    allow_chain_grant as i64,
+                    id,
+                    user_id
+                ],
             )?;
             Ok(changed > 0)
         })
@@ -741,15 +772,16 @@ pub struct FederationMount {
     pub last_error_code: Option<String>,
     pub peer_instance_id: String,
     pub allow_chain_share: bool,
+    /// Downstream may create public share links for this mounted directory.
+    pub allow_public_share: bool,
+    /// Downstream may create further grants / remote sharing for this directory.
+    pub allow_chain_grant: bool,
+    /// Read-only latch: 1 while the mount stays read-only until the user
+    /// explicitly switches it back to read-write. An upstream read-only mode
+    /// sets this; an upstream read-write mode does not clear it.
+    pub read_only_locked: bool,
     pub chain_depth: i64,
     pub chain_path: String,
-}
-
-/// Grants and shares revoked when chained sharing is disabled upstream.
-#[derive(Debug, Default)]
-pub struct RootRevoke {
-    pub grants: Vec<i64>,
-    pub shares: Vec<i64>,
 }
 
 /// Result of intersecting a mount's local mode with the upstream grant.
@@ -801,6 +833,9 @@ fn mount_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FederationMount> 
         last_error_code: row.get(13)?,
         peer_instance_id: row.get(16)?,
         allow_chain_share: row.get::<_, i64>(17)? != 0,
+        allow_public_share: row.get::<_, i64>(20)? != 0,
+        allow_chain_grant: row.get::<_, i64>(21)? != 0,
+        read_only_locked: row.get::<_, i64>(22)? != 0,
         chain_depth: row.get(18)?,
         chain_path: row.get(19)?,
     })
@@ -965,9 +1000,11 @@ impl Db {
         let mode = mode.to_owned();
         self.call(move |connection| {
             let transaction = connection.transaction()?;
+            let locked = (mode != "rw") as i64;
             let changed = transaction.execute(
-                "UPDATE federation_mounts SET mode = ?1 WHERE id = ?2 AND user_id = ?3",
-                params![mode, id, user_id],
+                "UPDATE federation_mounts SET mode = ?1, read_only_locked = ?2 \
+                 WHERE id = ?3 AND user_id = ?4",
+                params![mode, locked, id, user_id],
             )?;
             if changed == 0 {
                 return Ok(false);
@@ -975,7 +1012,7 @@ impl Db {
             transaction.execute(
                 "UPDATE user_roots SET read_only = ?1 \
                  WHERE id = (SELECT root_id FROM federation_mounts WHERE id = ?2 AND user_id = ?3)",
-                params![(mode != "rw") as i64, id, user_id],
+                params![locked, id, user_id],
             )?;
             transaction.commit()?;
             Ok(true)
@@ -1013,6 +1050,7 @@ impl Db {
             avatar_version,
             peer_instance_id,
             false,
+            false,
             0,
             "[]",
         )
@@ -1034,7 +1072,8 @@ impl Db {
         owner_name: &str,
         avatar_version: i64,
         peer_instance_id: &str,
-        allow_chain_share: bool,
+        allow_public_share: bool,
+        allow_chain_grant: bool,
         chain_depth: i64,
         chain_path: &str,
     ) -> anyhow::Result<i64> {
@@ -1047,13 +1086,15 @@ impl Db {
         let owner_name = owner_name.to_owned();
         let peer_instance_id = peer_instance_id.to_owned();
         let chain_path = chain_path.to_owned();
+        let allow_chain_share = allow_public_share || allow_chain_grant;
+        let read_only_locked = (mode != "rw") as i64;
         self.call(move |connection| {
             connection.execute(
                 "INSERT INTO federation_mounts \
                  (user_id, root_id, base_url, grant_id, grant_label, mode, peer_version, \
                   capabilities, token_ciphertext, created_at, owner_name, avatar_version, \
-                  peer_instance_id, allow_chain_share, chain_depth, chain_path) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                  peer_instance_id, allow_chain_share, chain_depth, chain_path, allow_public_share, allow_chain_grant, read_only_locked) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     user_id,
                     root_id,
@@ -1070,7 +1111,10 @@ impl Db {
                     peer_instance_id,
                     allow_chain_share as i64,
                     chain_depth,
-                    chain_path
+                    chain_path,
+                    allow_public_share as i64,
+                    allow_chain_grant as i64,
+                    read_only_locked
                 ],
             )?;
             Ok(connection.last_insert_rowid())
@@ -1250,7 +1294,7 @@ impl Db {
                     "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                             peer_version, capabilities, token_ciphertext, created_at, \
                             last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                            peer_instance_id, allow_chain_share, chain_depth, chain_path \
+                            peer_instance_id, allow_chain_share, chain_depth, chain_path, allow_public_share, allow_chain_grant, read_only_locked \
                      FROM federation_mounts \
                      WHERE user_id = ?1 AND peer_instance_id = ?2 AND grant_id = ?3 \
                      ORDER BY id LIMIT 1",
@@ -1272,7 +1316,7 @@ impl Db {
                         m.peer_version, m.capabilities, m.token_ciphertext, m.created_at, \
                         m.last_ok_at, m.last_error, m.last_error_code, \
                         m.owner_name, m.avatar_version, m.peer_instance_id, \
-                        m.allow_chain_share, m.chain_depth, m.chain_path \
+                        m.allow_chain_share, m.chain_depth, m.chain_path, m.allow_public_share, m.allow_chain_grant, m.read_only_locked \
                  FROM federation_mounts m JOIN user_roots r ON r.id = m.root_id \
                  WHERE m.user_id = ?1 AND r.kind = 'remote' ORDER BY r.sort_order, m.id",
             )?;
@@ -1288,7 +1332,7 @@ impl Db {
                 "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                         peer_version, capabilities, token_ciphertext, created_at, \
                         last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                        peer_instance_id, allow_chain_share, chain_depth, chain_path \
+                        peer_instance_id, allow_chain_share, chain_depth, chain_path, allow_public_share, allow_chain_grant, read_only_locked \
                  FROM federation_mounts ORDER BY id",
             )?;
             let rows = statement.query_map([], mount_from_row)?;
@@ -1308,7 +1352,7 @@ impl Db {
                     "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                             peer_version, capabilities, token_ciphertext, created_at, \
                             last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                            peer_instance_id, allow_chain_share, chain_depth, chain_path \
+                            peer_instance_id, allow_chain_share, chain_depth, chain_path, allow_public_share, allow_chain_grant, read_only_locked \
                      FROM federation_mounts WHERE root_id = ?1 AND user_id = ?2",
                     params![root_id, user_id],
                     mount_from_row,
@@ -1329,7 +1373,7 @@ impl Db {
                     "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                             peer_version, capabilities, token_ciphertext, created_at, \
                             last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                            peer_instance_id, allow_chain_share, chain_depth, chain_path \
+                            peer_instance_id, allow_chain_share, chain_depth, chain_path, allow_public_share, allow_chain_grant, read_only_locked \
                      FROM federation_mounts WHERE id = ?1 AND user_id = ?2",
                     params![id, user_id],
                     mount_from_row,
@@ -1346,7 +1390,7 @@ impl Db {
                     "SELECT id, user_id, root_id, base_url, grant_id, grant_label, mode, \
                             peer_version, capabilities, token_ciphertext, created_at, \
                             last_ok_at, last_error, last_error_code, owner_name, avatar_version, \
-                            peer_instance_id, allow_chain_share, chain_depth, chain_path \
+                            peer_instance_id, allow_chain_share, chain_depth, chain_path, allow_public_share, allow_chain_grant, read_only_locked \
                      FROM federation_mounts WHERE id = ?1",
                     params![id],
                     mount_from_row,
@@ -1719,8 +1763,10 @@ impl Db {
         .await
     }
 
-    /// Apply the upstream grant mode without ever upgrading a locally
-    /// read-only mount. A write mode requires both sides to be writable.
+    /// Apply the upstream grant mode. Read-only is a latch: an upstream
+    /// read-only mode forces the mount read-only and sets `read_only_locked`,
+    /// while an upstream read-write mode never clears it. Only an explicit
+    /// user switch to read-write clears the latch.
     ///
     /// When the effective mode drops to read-only, every local grant and
     /// public share derived from this root is downgraded in the same
@@ -1735,30 +1781,36 @@ impl Db {
         let upstream_mode = upstream_mode.to_owned();
         self.call(move |connection| {
             let transaction = connection.transaction()?;
-            let current: Option<(i64, String, i64)> = transaction
+            let current: Option<(i64, String, i64, i64)> = transaction
                 .query_row(
-                    "SELECT m.root_id, m.mode, r.read_only \
+                    "SELECT m.root_id, m.mode, m.read_only_locked, r.read_only \
                      FROM federation_mounts m JOIN user_roots r ON r.id = m.root_id \
                      WHERE m.id = ?1 AND m.user_id = ?2",
                     params![id, user_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
-            let Some((root_id, mode, read_only)) = current else {
+            let Some((root_id, mode, locked, read_only)) = current else {
                 return Ok(None);
             };
-            let effective = if mode == "rw" && read_only == 0 && upstream_mode == "rw" {
+            // Read-only is sticky: an upstream read-only mode latches the mount,
+            // but an upstream read-write mode never clears the latch. Only the
+            // user's explicit mode switch does that.
+            let previous_locked = locked;
+            let locked = if upstream_mode == "ro" { 1 } else { locked };
+            let effective = if upstream_mode == "rw" && locked == 0 {
                 "rw"
             } else {
                 "ro"
             };
             let desired_read_only = (effective != "rw") as i64;
-            if effective == mode && desired_read_only == read_only {
+            if effective == mode && desired_read_only == read_only && locked == previous_locked {
                 return Ok(Some(MountModeChange::default()));
             }
             transaction.execute(
-                "UPDATE federation_mounts SET mode = ?1 WHERE id = ?2 AND user_id = ?3",
-                params![effective, id, user_id],
+                "UPDATE federation_mounts SET mode = ?1, read_only_locked = ?2 \
+                 WHERE id = ?3 AND user_id = ?4",
+                params![effective, locked, id, user_id],
             )?;
             transaction.execute(
                 "UPDATE user_roots SET read_only = ?1 WHERE id = ?2 AND user_id = ?3",
@@ -1779,13 +1831,13 @@ impl Db {
         .await
     }
 
-    /// Revoke every active grant and public share under a remote root.
-    /// Used when the upstream disables chained sharing.
-    pub async fn federation_revoke_root_downstream(
+    /// Revoke active grants under a remote root only. Used when the upstream
+    /// disables further grant/remote sharing but still allows public shares.
+    pub async fn federation_revoke_root_grants(
         &self,
         user_id: i64,
         root_id: i64,
-    ) -> anyhow::Result<RootRevoke> {
+    ) -> anyhow::Result<Vec<i64>> {
         self.call(move |connection| {
             let transaction = connection.transaction()?;
             let grants = {
@@ -1797,6 +1849,26 @@ impl Db {
                     statement.query_map(params![user_id, root_id], |row| row.get::<_, i64>(0))?;
                 rows.collect::<rusqlite::Result<Vec<i64>>>()?
             };
+            transaction.execute(
+                "UPDATE federation_grants SET revoked = 1 \
+                 WHERE user_id = ?1 AND root_id = ?2 AND revoked = 0",
+                params![user_id, root_id],
+            )?;
+            transaction.commit()?;
+            Ok(grants)
+        })
+        .await
+    }
+
+    /// Revoke active public shares under a remote root only. Used when the
+    /// upstream disables public sharing but still allows further grants.
+    pub async fn federation_revoke_root_shares(
+        &self,
+        user_id: i64,
+        root_id: i64,
+    ) -> anyhow::Result<Vec<i64>> {
+        self.call(move |connection| {
+            let transaction = connection.transaction()?;
             let shares = {
                 let mut statement = transaction.prepare(
                     "SELECT id FROM shares \
@@ -1807,17 +1879,12 @@ impl Db {
                 rows.collect::<rusqlite::Result<Vec<i64>>>()?
             };
             transaction.execute(
-                "UPDATE federation_grants SET revoked = 1 \
-                 WHERE user_id = ?1 AND root_id = ?2 AND revoked = 0",
-                params![user_id, root_id],
-            )?;
-            transaction.execute(
                 "UPDATE shares SET revoked = 1 \
                  WHERE creator_id = ?1 AND root_id = ?2 AND revoked = 0",
                 params![user_id, root_id],
             )?;
             transaction.commit()?;
-            Ok(RootRevoke { grants, shares })
+            Ok(shares)
         })
         .await
     }
