@@ -267,8 +267,18 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Only fetch the release binaries. The Docker job also uploads build
+      # metadata artifacts; downloading those here used to fail the whole
+      # release when one of them was flaky.
       - uses: actions/download-artifact@v4
         with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: windows-*
           path: dist
           merge-multiple: true
 
