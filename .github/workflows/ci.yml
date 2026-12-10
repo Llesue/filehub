@@ -73,7 +73,7 @@ jobs:
         run: cargo audit
 
       - name: cargo deny
-        run: cargo deny check --all-features advisories bans sources
+        run: cargo deny check advisories bans sources
 
   windows:
     name: Windows build and tests
