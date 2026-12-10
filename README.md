@@ -4,8 +4,6 @@
 
 FileHub is a self-hosted file manager built around a single executable. It gives you a browser-based file browser, resumable uploads, sharing, search, thumbnails, and a small administration console without Node or a separate database server at runtime. An optional container image is available if you prefer Docker.
 
-> **0.3.2:** Building the Micasa project taught us a lot. This release gives many of those features and settings back to FileHub, including large-image viewing, tile caching, thumbnail scheduling, image decoding and lightbox interaction. The implementations were adapted to FileHub's browser/server architecture.
-
 > **Docker:** `docker run -d --name filehub -p 8080:8080 -v filehub-data:/data ghcr.io/llesue/filehub:latest` — see [Docker](#docker) for pinned tags, Compose, and upgrades.
 
 The web UI is a Svelte 5 SPA embedded into the Rust binary. Data lives in SQLite (compiled in with `rusqlite`) and the filesystem. A release build is one static Linux binary; Windows builds use the same codebase and produce a separate `filehub.exe`.

@@ -2,6 +2,8 @@
 
 ## v0.3.2 - 2026-12-11
 
+Building the Micasa project taught us a lot; this release feeds many of those features and settings back into FileHub.
+
 ### Added
 
 - A 360° panorama viewer in the lightbox: 2:1 equirectangular images open it automatically, it auto-rotates, and a toolbar button or `P`/`Esc` toggles it. Panoramas use an 8192 px texture instead of the normal lightbox preview.
@@ -36,7 +38,6 @@
 - Decoded tiles stay in a bounded 64 MB memory LRU; tile probes and the `used` timestamps are cached/throttled, so panning and status polling do less disk I/O.
 - The web entry bundle is about 47% smaller (214 KB to 113 KB gzipped); admin, shares, audit, preferences, preview, terminal and editor screens load on demand.
 - Release binaries use fat LTO and are about 8% smaller: the Linux x86_64 artifact dropped from 30 MiB to 28 MiB.
-- Large-image viewing, tile memory caching, filmstrip thumbnail scheduling, image decoding and lightbox interaction are fed back from lessons learned while building the Micasa project, with the implementation adapted to FileHub's browser/server architecture.
 
 ## v0.3.1 - 2026-12-06
 
