@@ -10,27 +10,20 @@
   import NoticeDialog from './lib/components/NoticeDialog.svelte';
   import TransferStatusCard from './lib/components/TransferStatusCard.svelte';
   import ToastPanel from './lib/components/ToastPanel.svelte';
-  import AdminPage from './lib/components/AdminPage.svelte';
-  import AuditPage from './lib/components/AuditPage.svelte';
-  import SharesPage from './lib/components/SharesPage.svelte';
   import ConfirmDialog from './lib/components/ConfirmDialog.svelte';
   import DirStatsDialog from './lib/components/DirStatsDialog.svelte';
   import FileTypeIcon from './lib/components/FileTypeIcon.svelte';
   import NameDialog from './lib/components/NameDialog.svelte';
   import NotificationCenter from './lib/components/NotificationCenter.svelte';
-  import PreviewModal from './lib/components/PreviewModal.svelte';
+  import SearchBox from './lib/components/SearchBox.svelte';
   import PropertiesDialog from './lib/components/PropertiesDialog.svelte';
-  import PreferencesPage from './lib/components/PreferencesPage.svelte';
   import RemoteMountDialog from './lib/components/RemoteMountDialog.svelte';
   import { remoteLatency } from './lib/remoteLatency.svelte';
   import { resolveMarkdownImage } from './lib/markdown';
   import ShareDialog from './lib/components/ShareDialog.svelte';
-  import TerminalPanel from './lib/components/TerminalPanel.svelte';
-  import CodeEditor from './lib/components/CodeEditor.svelte';
   import TransferDialog from './lib/components/TransferDialog.svelte';
   import AuthScreen from './lib/components/AuthScreen.svelte';
   import ForcePasswordChange from './lib/components/ForcePasswordChange.svelte';
-  import SharePage from './lib/components/SharePage.svelte';
   import Icon from './lib/components/Icon.svelte';
   import AudioPlayer from './lib/components/AudioPlayer.svelte';
   import { initLanguage, language, localeOf, rootAlias, setLanguage, t } from './lib/i18n';
@@ -76,7 +69,7 @@
   } from './lib/api';
   import { applyTheme, resolveTheme, type Theme, type ThemePreference } from './lib/theme';
   import { splitFileName } from './lib/filename';
-  import { classifyFile } from './lib/fileKind';
+  import { classifyFile, isRasterImageName as isRasterImage } from './lib/fileKind';
   import { avatarColor, avatarInitial } from './lib/avatar';
 
   let theme = $state<Theme>('light');
@@ -117,12 +110,8 @@
   let mountDialogOpen = $state(false);
   let avatarFailures = $state<Record<string, boolean>>({});
   let userRemote = $state<{ mount: boolean; share: boolean } | null>(null);
-  const canMountRemote = $derived(
-    userRemote?.mount ?? user?.features.federation_mount ?? false,
-  );
-  const canShareRemote = $derived(
-    userRemote?.share ?? user?.features.federation_share ?? false,
-  );
+  const canMountRemote = $derived(userRemote?.mount ?? user?.features.federation_mount ?? false);
+  const canShareRemote = $derived(userRemote?.share ?? user?.features.federation_share ?? false);
   let preferences = $state<UserPreferences | null>(null);
   let systemFeatures = $state<SystemFeatures>({ thumbnails: true, editor: true, terminal: true });
   let capabilities = $state<Capabilities>({ terminal: true, zip: true, unzip: true });
@@ -503,9 +492,7 @@
   );
   let menuReadable = $derived(menuTargets.every((entry) => entry.readable !== false));
   let menuDeletable = $derived(menuTargets.every((entry) => entry.can_delete !== false));
-  let menuWritable = $derived(
-    menuTargets.length === 1 && menuTargets[0]?.writable !== false,
-  );
+  let menuWritable = $derived(menuTargets.length === 1 && menuTargets[0]?.writable !== false);
 
   let selectionSummary = $derived.by(() => {
     const picked = entries.filter((entry) => selected.includes(entry.name));
@@ -536,10 +523,7 @@
     return {
       bytes,
       hasFiles,
-      parts:
-        kinds.length > 1
-          ? kinds.map(([label, count]) => `${label} ×${count}`)
-          : [],
+      parts: kinds.length > 1 ? kinds.map(([label, count]) => `${label} ×${count}`) : [],
     };
   });
 
@@ -552,12 +536,8 @@
   );
   const localRoots = $derived(roots.filter((root) => root.kind !== 'remote'));
   const remoteRoots = $derived(roots.filter((root) => root.kind === 'remote'));
-  const onlineRemoteRoots = $derived(
-    remoteRoots.filter((root) => !remoteStateBadge(root)),
-  );
-  const offlineRemoteRoots = $derived(
-    remoteRoots.filter((root) => !!remoteStateBadge(root)),
-  );
+  const onlineRemoteRoots = $derived(remoteRoots.filter((root) => !remoteStateBadge(root)));
+  const offlineRemoteRoots = $derived(remoteRoots.filter((root) => !!remoteStateBadge(root)));
   // Copy/move destinations must be reachable: an offline remote root would
   // only fail after the user picks it.
   const transferRoots = $derived(roots.filter((root) => !rootIsOffline(root.id)));
@@ -577,6 +557,13 @@
         (activeRemoteMount.allow_public_share ?? activeRemoteMount.allow_chain_share) &&
         !remoteStateBadge(activeRoot)),
   );
+  function remoteMountFor(root: Root): RemoteMount | null {
+    const mount = remoteMounts[root.id];
+    if (!mount) return null;
+    if (root.mount_id && mount.id !== root.mount_id) return null;
+    return mount;
+  }
+
   function remoteMountAllowsPublicShare(rootId: number | null): boolean {
     if (rootId === null) return false;
     const mount = remoteMounts[rootId];
@@ -1112,6 +1099,9 @@
     // Never show the previous account's preferences (including avatar_version)
     // while the new account's preferences are loading.
     preferences = null;
+    roots = [];
+    remoteMounts = {};
+    remoteCaps = {};
     avatarFailures = {};
     if (auth.user.must_change_password) {
       initialized = true;
@@ -1580,8 +1570,7 @@
   function onPopState(event: PopStateEvent): void {
     const state = event.state as AppHistoryState | null;
     if (!state?.filehub || !user) return;
-    const direction =
-      state.seq !== undefined && state.seq > historySeq ? 1 : -1;
+    const direction = state.seq !== undefined && state.seq > historySeq ? 1 : -1;
     // Mouse side buttons are handled by the lightbox as previous/next. Some
     // browsers still navigate their history after the DOM event, so put the
     // current directory entry back and ignore that navigation.
@@ -1811,25 +1800,39 @@
     }, 120);
   }
 
-  async function refreshRemoteCaps(): Promise<void> {
+  async function fetchRemoteCaps(): Promise<{
+    caps: Record<number, string[]>;
+    mounts: Record<number, RemoteMount>;
+  } | null> {
     try {
       const result = await api.remoteMounts();
-      const next: Record<number, string[]> = {};
+      const caps: Record<number, string[]> = {};
       const mounts: Record<number, RemoteMount> = {};
       for (const mount of result.mounts) {
-        next[mount.root_id] = mount.capabilities;
+        caps[mount.root_id] = mount.capabilities;
         mounts[mount.root_id] = mount;
       }
-      remoteCaps = next;
-      remoteMounts = mounts;
+      return { caps, mounts };
     } catch (error) {
       console.debug('remote mount capabilities unavailable', error);
+      return null;
     }
+  }
+
+  async function refreshRemoteCaps(): Promise<void> {
+    const result = await fetchRemoteCaps();
+    if (!result) return;
+    remoteCaps = result.caps;
+    remoteMounts = result.mounts;
   }
 
   async function refreshRoots(): Promise<void> {
     try {
-      const result = await api.roots();
+      const [result, mounts] = await Promise.all([api.roots(), fetchRemoteCaps()]);
+      if (mounts) {
+        remoteCaps = mounts.caps;
+        remoteMounts = mounts.mounts;
+      }
       roots = result.roots;
       seedRootStates(result.roots);
       const next = roots.find((root) => root.id === activeRootId) ?? roots[0] ?? null;
@@ -1847,7 +1850,6 @@
         return;
       }
       await loadList(next.id, next.id === activeRootId ? currentPath : '');
-      void refreshRemoteCaps();
     } catch (error) {
       filesLoading = false;
       filesLoadedOnce = false;
@@ -1867,10 +1869,14 @@
   /// Used for `roots.changed` so an offline root cannot trigger a 503 loop.
   async function refreshRootState(): Promise<void> {
     try {
-      const items = (await api.roots()).roots;
+      const [result, mounts] = await Promise.all([api.roots(), fetchRemoteCaps()]);
+      if (mounts) {
+        remoteCaps = mounts.caps;
+        remoteMounts = mounts.mounts;
+      }
+      const items = result.roots;
       roots = items;
       seedRootStates(items);
-      void refreshRemoteCaps();
       if (activeRootId !== null && !roots.some((root) => root.id === activeRootId)) {
         await refreshRoots();
       }
@@ -1891,11 +1897,7 @@
     }
   }
 
-  function cancelThumbScope(
-    rootId: number,
-    path: string,
-    scope: 'dir' | 'file',
-  ): void {
+  function cancelThumbScope(rootId: number, path: string, scope: 'dir' | 'file'): void {
     void api.cancelThumbScope(rootId, path, scope, csrf).catch((error) => {
       console.warn('cancel thumbnail scope failed', error);
     });
@@ -1904,11 +1906,7 @@
   let thumbWarmTimer = 0;
   const thumbWarmSeen: Record<string, number> = {};
 
-  function scheduleRemoteThumbWarm(
-    root: Root,
-    path: string,
-    items: Entry[],
-  ): void {
+  function scheduleRemoteThumbWarm(root: Root, path: string, items: Entry[]): void {
     if (root.kind !== 'remote') return;
     const cacheKey = `${root.id}:${path}`;
     const now = Date.now();
@@ -1936,14 +1934,10 @@
     const controller = new AbortController();
     listAbort = controller;
     focusPage = null;
-    if (
-      viewRootId !== null &&
-      (viewRootId !== rootId || viewPath !== path)
-    ) {
+    if (viewRootId !== null && (viewRootId !== rootId || viewPath !== path)) {
       cancelThumbScope(viewRootId, viewPath, 'dir');
     }
-    const refreshing =
-      viewRootId === rootId && viewPath === path && entries.length > 0;
+    const refreshing = viewRootId === rootId && viewPath === path && entries.length > 0;
     if (viewRootId !== rootId) {
       // Never show another root's entries while the new root is loading, and
       // treat an offline remote as read-only before its request fails.
@@ -2315,15 +2309,11 @@
     if (!entry.is_dir || activeRootId === null) return '';
     const value = dirSizes[`${activeRootId}:${joinPath(currentPath, entry.name)}`];
     if (!value || value.actualSize === null || value.hardlinkFiles <= 0) return '';
-    return t(
-      $language,
-      '逻辑大小 {logical}，实际占用约 {actual}；包含 {count} 个硬链接文件。',
-      {
-        logical: formatSize(value.size),
-        actual: formatSize(value.actualSize),
-        count: value.hardlinkFiles,
-      },
-    );
+    return t($language, '逻辑大小 {logical}，实际占用约 {actual}；包含 {count} 个硬链接文件。', {
+      logical: formatSize(value.size),
+      actual: formatSize(value.actualSize),
+      count: value.hardlinkFiles,
+    });
   }
 
   function entrySizeTitle(entry: Entry): string {
@@ -2432,15 +2422,9 @@
     const data = event.clipboardData;
     if (!data) return;
     const items = Array.from(data.items);
-    const image = items.find(
-      (item) => item.kind === 'file' && item.type.startsWith('image/'),
-    );
-    const textFile = items.find(
-      (item) => item.kind === 'file' && item.type === 'text/plain',
-    );
-    const text = items.find(
-      (item) => item.kind === 'string' && item.type === 'text/plain',
-    );
+    const image = items.find((item) => item.kind === 'file' && item.type.startsWith('image/'));
+    const textFile = items.find((item) => item.kind === 'file' && item.type === 'text/plain');
+    const text = items.find((item) => item.kind === 'string' && item.type === 'text/plain');
     const stamp = clipboardStamp(new Date());
     if (image) {
       const blob = image.getAsFile();
@@ -2452,11 +2436,7 @@
         'image/webp': 'webp',
       };
       const extension = extensions[blob.type] ?? 'png';
-      const file = new File(
-        [blob],
-        `filehub_clipboard_${stamp}.${extension}`,
-        { type: blob.type },
-      );
+      const file = new File([blob], `filehub_clipboard_${stamp}.${extension}`, { type: blob.type });
       event.preventDefault();
       enqueueUploads([{ file, relativePath: file.name }]);
       return;
@@ -2464,11 +2444,7 @@
     if (textFile) {
       const blob = textFile.getAsFile();
       if (!blob) return;
-      const file = new File(
-        [blob],
-        `filehub_clipboard_${stamp}.txt`,
-        { type: 'text/plain' },
-      );
+      const file = new File([blob], `filehub_clipboard_${stamp}.txt`, { type: 'text/plain' });
       event.preventDefault();
       enqueueUploads([{ file, relativePath: file.name }]);
       return;
@@ -2476,11 +2452,7 @@
     if (text) {
       const value = data.getData('text/plain');
       if (!value) return;
-      const file = new File(
-        [value],
-        `filehub_clipboard_${stamp}.txt`,
-        { type: 'text/plain' },
-      );
+      const file = new File([value], `filehub_clipboard_${stamp}.txt`, { type: 'text/plain' });
       event.preventDefault();
       enqueueUploads([{ file, relativePath: file.name }]);
     }
@@ -2733,7 +2705,7 @@
         .filter((entry) => selected.has(searchEntryKey(entry)))
         .map((entry) => entry.rootId),
     );
-    return roots.size === 1 ? Array.from(roots)[0] ?? null : undefined;
+    return roots.size === 1 ? (Array.from(roots)[0] ?? null) : undefined;
   });
 
   let searchSelectedReadOnly = $derived.by(() => {
@@ -2754,10 +2726,7 @@
   }
 
   function toggleSearchSelectAll(): void {
-    if (
-      searchSelected.length === searchSortedResults.length &&
-      searchSortedResults.length > 0
-    ) {
+    if (searchSelected.length === searchSortedResults.length && searchSortedResults.length > 0) {
       searchSelected = [];
       return;
     }
@@ -2778,9 +2747,7 @@
       const totalSize = items.reduce((sum, item) => sum + (item.is_dir ? 0 : item.size), 0);
       const needsCode =
         preview.requires_code ??
-        (items.some((item) => item.is_dir) ||
-          items.length > 5 ||
-          totalSize > 10 * 1024 * 1024);
+        (items.some((item) => item.is_dir) || items.length > 5 || totalSize > 10 * 1024 * 1024);
       confirmState = {
         title: t($language, '永久删除'),
         message: t($language, '以下文件将被永久删除：'),
@@ -2790,15 +2757,8 @@
           void (async () => {
             startProgress(t($language, '删除文件'), items.length, t($language, '正在删除…'));
             try {
-              await api.deletePaths(
-                preview.token,
-                undefined,
-                csrf,
-                needsCode ? value : undefined,
-              );
-              searchResults = searchResults.filter(
-                (entry) => !keys.has(searchEntryKey(entry)),
-              );
+              await api.deletePaths(preview.token, undefined, csrf, needsCode ? value : undefined);
+              searchResults = searchResults.filter((entry) => !keys.has(searchEntryKey(entry)));
               searchSelected = [];
               updateProgress(items.length, t($language, '完成'));
               finishProgress();
@@ -2834,7 +2794,7 @@
       paths: items.map((item) => item.path),
       name:
         items.length === 1
-          ? items[0]?.name ?? ''
+          ? (items[0]?.name ?? '')
           : t($language, '分享 {count} 个文件', { count: items.length }),
       isDir: items.length === 1 ? (items[0]?.is_dir ?? false) : false,
     };
@@ -2875,19 +2835,9 @@
       const scope = searchScope ? Number(searchScope) : null;
       const result =
         scope === null
-          ? await api.searchAll(
-              query,
-              100,
-              null,
-              controller.signal,
-              searchFilterParams(),
-            )
+          ? await api.searchAll(query, 100, null, controller.signal, searchFilterParams())
           : await api.search(scope, query, 100, controller.signal, searchFilterParams());
-      if (
-        token !== searchToken ||
-        controller.signal.aborted ||
-        searchQuery.trim() !== query
-      ) {
+      if (token !== searchToken || controller.signal.aborted || searchQuery.trim() !== query) {
         return;
       }
       searchResults = mapSearchEntries(result.entries);
@@ -2920,13 +2870,7 @@
       const scope = searchScope ? Number(searchScope) : null;
       const result =
         scope === null
-          ? await api.searchAll(
-              query,
-              100,
-              cursor,
-              controller.signal,
-              searchFilterParams(),
-            )
+          ? await api.searchAll(query, 100, cursor, controller.signal, searchFilterParams())
           : await api.search(scope, query, 100, controller.signal, searchFilterParams(), cursor);
       if (token !== searchToken || searchQuery.trim() !== query) return;
       const seen = new SvelteSet(searchResults.map(searchEntryKey));
@@ -3073,9 +3017,7 @@
     const separator = measurePathText('/', element) + gap * 2;
     const rootText = activeRoot ? rootLabel(activeRoot.alias) : t($language, '文件');
     const rootWidth = Math.min(measurePathText(rootText, element), 200);
-    const widths = pathSegments.map((segment) =>
-      Math.min(measurePathText(segment, element), 220),
-    );
+    const widths = pathSegments.map((segment) => Math.min(measurePathText(segment, element), 220));
     let total = rootWidth;
     for (const width of widths) total += separator + width;
     if (total <= available) {
@@ -3183,11 +3125,7 @@
   }
 
   function isBrokenLink(entry: Entry): boolean {
-    return (
-      entry.is_symlink &&
-      entry.symlink_state !== undefined &&
-      entry.symlink_state !== 'ok'
-    );
+    return entry.is_symlink && entry.symlink_state !== undefined && entry.symlink_state !== 'ok';
   }
 
   function enterEntry(entry: Entry): void {
@@ -3227,10 +3165,7 @@
         return;
       }
       try {
-        const probe = await api.probeFile(
-          activeRootId,
-          joinPath(currentPath, entry.name),
-        );
+        const probe = await api.probeFile(activeRootId, joinPath(currentPath, entry.name));
         if (probe.is_text) await openEditor(entry);
         else showUnsupported(entry);
       } catch {
@@ -3443,9 +3378,7 @@
         const info = await api.imageInfo(activeRootId, joinPath(currentPath, entry.name));
         if (!info.previewable) {
           const size =
-            info.width && info.height
-              ? `${info.width}×${info.height}`
-              : t($language, '未知尺寸');
+            info.width && info.height ? `${info.width}×${info.height}` : t($language, '未知尺寸');
           const message =
             info.reason === 'max_source'
               ? t($language, '文件过大，无法预览')
@@ -3536,13 +3469,6 @@
     shareTargets = [entry];
   }
 
-  function detailsPreviewEntry(entry: Entry): void {
-    if (activeRootId === null) return;
-    const rootId = activeRootId;
-    closePreview();
-    void openProperties(rootId, joinPath(currentPath, entry.name));
-  }
-
   function deletePreviewEntry(entry: Entry): void {
     closePreview();
     void requestDelete([entry]);
@@ -3574,18 +3500,18 @@
   function fileShortcutsBlocked(): boolean {
     return Boolean(
       $notice ||
-        contextMenu ||
-        nameDialog ||
-        confirmState ||
-        preview ||
-        editorOpen ||
-        transfer ||
-        shareTargets ||
-        shareCurrent ||
-        properties ||
-        dirStatsOpen ||
-        searchModalOpen ||
-        accountOpen,
+      contextMenu ||
+      nameDialog ||
+      confirmState ||
+      preview ||
+      editorOpen ||
+      transfer ||
+      shareTargets ||
+      shareCurrent ||
+      properties ||
+      dirStatsOpen ||
+      searchModalOpen ||
+      accountOpen,
     );
   }
 
@@ -3712,7 +3638,11 @@
           await loadList(rootId, currentPath);
           selected = createdName ? [createdName] : [];
           finishProgress();
-          showNotice(t($language, '已创建 {name}', { name: createdName }), 'info', t($language, '打包完成'));
+          showNotice(
+            t($language, '已创建 {name}', { name: createdName }),
+            'info',
+            t($language, '打包完成'),
+          );
         } catch (error) {
           finishProgress();
           throw error;
@@ -3747,9 +3677,7 @@
       rootId: activeRootId,
       paths,
       names: current.map((item) => item.name),
-      dirs: current
-        .filter((item) => item.is_dir)
-        .map((item) => joinPath(currentPath, item.name)),
+      dirs: current.filter((item) => item.is_dir).map((item) => joinPath(currentPath, item.name)),
     };
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
@@ -3775,9 +3703,7 @@
     const invalid =
       currentReadOnly ||
       (sameRoot &&
-        dragPayload.paths.some(
-          (path) => destPath === path || destPath.startsWith(`${path}/`),
-        ));
+        dragPayload.paths.some((path) => destPath === path || destPath.startsWith(`${path}/`)));
     dragOverKey = key;
     dragOverValid = !invalid;
     if (event.dataTransfer) {
@@ -3861,8 +3787,9 @@
     return (result.items ?? [])
       .filter((item) => item.status === 'failed')
       .slice(0, 3)
-      .map((item) =>
-        `${item.source}：${transferErrorText(item.code, item.error ?? t($language, '操作失败'))}`,
+      .map(
+        (item) =>
+          `${item.source}：${transferErrorText(item.code, item.error ?? t($language, '操作失败'))}`,
       );
   }
 
@@ -3894,11 +3821,7 @@
               : 0;
         updateProgress(percent, detail, 100, job.bytes_done, job.bytes_total);
         if (job.transport && job.phase) {
-          setProgressTransport(
-            job.transport,
-            job.phase,
-            job.fallback_reason ?? '',
-          );
+          setProgressTransport(job.transport, job.phase, job.fallback_reason ?? '');
         }
         if (job.files) {
           setProgressFiles(
@@ -3920,9 +3843,7 @@
                 ? details.join('\n')
                 : t($language, '有 {count} 项操作失败。', { count: result.failed }),
               (result.done ?? 0) === 0 ? 'error' : 'warning',
-              (result.done ?? 0) === 0
-                ? t($language, '传输失败')
-                : t($language, '部分失败'),
+              (result.done ?? 0) === 0 ? t($language, '传输失败') : t($language, '部分失败'),
             );
           }
           return result;
@@ -4320,9 +4241,7 @@
     const path = currentPath;
     const candidates = files.map((file) => ({ file, relativePath: file.name }));
     const queued = () => void uploadCandidates(candidates, rootId, path);
-    const existing = new Set(
-      entries.filter((entry) => !entry.is_dir).map((entry) => entry.name),
-    );
+    const existing = new Set(entries.filter((entry) => !entry.is_dir).map((entry) => entry.name));
     const conflicts = files.filter((file) => existing.has(file.name));
     if (conflicts.length === 0) {
       queued();
@@ -4477,8 +4396,7 @@
               confirmState = null;
               const stillHere = activeRootId === rootId && currentPath === path;
               const insideDeleted = deletingPaths.some(
-                (deleted) =>
-                  currentPath === deleted || currentPath.startsWith(`${deleted}/`),
+                (deleted) => currentPath === deleted || currentPath.startsWith(`${deleted}/`),
               );
               if (shouldNotifyLong(startedAt, totalSize, items.length, !stillHere)) {
                 notifyLongCompletion(
@@ -4710,11 +4628,12 @@
       editorPreviewSource = editorPreview ? file.content : '';
       editorPreviewStale = false;
       editorReadOnly = file.writable === false || currentReadOnly;
-      editorReadOnlyReason = file.writable === false
-        ? (file.read_only_reason ?? 'file')
-        : currentReadOnly
-          ? 'policy'
-          : null;
+      editorReadOnlyReason =
+        file.writable === false
+          ? (file.read_only_reason ?? 'file')
+          : currentReadOnly
+            ? 'policy'
+            : null;
       editorLineEnding = file.line_ending ?? 'lf';
       editorEncoding = file.encoding ?? 'utf-8';
       editorBom = file.bom ?? false;
@@ -4941,11 +4860,11 @@
   }
 
   function isImageName(name: string): boolean {
-    return /\.(jpe?g|png|gif|webp|bmp|tiff?|svg)$/i.test(name);
+    return isRasterImage(name) || isSvgName(name);
   }
 
   function isRasterImageName(name: string): boolean {
-    return /\.(jpe?g|png|gif|webp|bmp|tiff?)$/i.test(name);
+    return isRasterImage(name);
   }
 
   function isSvgName(name: string): boolean {
@@ -5005,7 +4924,10 @@
 
 {#if shareToken}
   <div class="ui-view" data-fh-view="share">
-    <SharePage token={shareToken} />
+    {#await import('./lib/components/SharePage.svelte') then module}
+      {@const SharePage = module.default}
+      <SharePage token={shareToken} />
+    {/await}
   </div>
   <TransferStatusCard />
 {:else if loading}
@@ -5026,11 +4948,7 @@
   </div>
 {:else if user.must_change_password}
   <div class="ui-view" data-fh-view="auth">
-    <ForcePasswordChange
-      {csrf}
-      onSuccess={handleAuth}
-      onLogout={() => void logout()}
-    />
+    <ForcePasswordChange {csrf} onSuccess={handleAuth} onLogout={() => void logout()} />
   </div>
 {:else}
   <div
@@ -5074,25 +4992,13 @@
             <Icon name="search" size={19} />
           </button>
         {:else}
-          <form
-            class="search"
-            onsubmit={(event) => {
-              event.preventDefault();
-              submitSearch();
-            }}
-          >
-            <button type="submit" class="search-submit" aria-label={t($language, '搜索')}>
-              <Icon name="search" size={18} />
-            </button>
-            <input
-              bind:this={searchInput}
-              bind:value={searchQuery}
-              aria-label={t($language, '搜索文件或目录')}
-              placeholder={t($language, '搜索文件或目录')}
-              disabled={!remoteCan('search')}
-              oninput={handleSearchInput}
-            />
-          </form>
+          <SearchBox
+            bind:query={searchQuery}
+            bind:input={searchInput}
+            disabled={!remoteCan('search')}
+            onsubmit={submitSearch}
+            oninput={handleSearchInput}
+          />
         {/if}
       {:else}
         <div class="page-context"></div>
@@ -5102,36 +5008,36 @@
         {#if appView === 'files'}
           {#if !compactMobile}
             <div class="segmented" role="group" aria-label={t($language, '视图')}>
-            <button
-              type="button"
-              class:active={view === 'list'}
-              aria-pressed={view === 'list'}
-              aria-label={t($language, '列表视图')}
-              title={t($language, '列表视图')}
-              onclick={() => setView('list')}
-            >
-              <Icon name="list" size={18} />
-            </button>
-            <button
-              type="button"
-              class:active={view === 'thumb'}
-              aria-pressed={view === 'thumb'}
-              aria-label={t($language, '缩略图视图')}
-              title={t($language, '缩略图视图')}
-              onclick={() => setView('thumb')}
-            >
-              <Icon name="grid" size={18} />
-            </button>
-            <button
-              type="button"
-              class:active={view === 'tile'}
-              aria-pressed={view === 'tile'}
-              aria-label={t($language, '平铺视图')}
-              title={t($language, '平铺视图')}
-              onclick={() => setView('tile')}
-            >
-              <Icon name="tile" size={18} />
-            </button>
+              <button
+                type="button"
+                class:active={view === 'list'}
+                aria-pressed={view === 'list'}
+                aria-label={t($language, '列表视图')}
+                title={t($language, '列表视图')}
+                onclick={() => setView('list')}
+              >
+                <Icon name="list" size={18} />
+              </button>
+              <button
+                type="button"
+                class:active={view === 'thumb'}
+                aria-pressed={view === 'thumb'}
+                aria-label={t($language, '缩略图视图')}
+                title={t($language, '缩略图视图')}
+                onclick={() => setView('thumb')}
+              >
+                <Icon name="grid" size={18} />
+              </button>
+              <button
+                type="button"
+                class:active={view === 'tile'}
+                aria-pressed={view === 'tile'}
+                aria-label={t($language, '平铺视图')}
+                title={t($language, '平铺视图')}
+                onclick={() => setView('tile')}
+              >
+                <Icon name="tile" size={18} />
+              </button>
             </div>
           {/if}
           {#if view !== 'list'}
@@ -5163,11 +5069,7 @@
                   tabindex="-1"
                   onclick={(event) => event.stopPropagation()}
                 >
-                  {#each [
-                    ['name', t($language, '名称')],
-                    ['size', t($language, '大小')],
-                    ['modified', t($language, '修改时间')],
-                  ] as [field, label] (field)}
+                  {#each [['name', t($language, '名称')], ['size', t($language, '大小')], ['modified', t($language, '修改时间')]] as [field, label] (field)}
                     <button
                       type="button"
                       role="menuitem"
@@ -5206,11 +5108,9 @@
             class="upload-top"
             class:inactive={currentReadOnly || !remoteCan('uploads')}
             aria-disabled={!activeRoot || currentReadOnly || !remoteCan('uploads')}
-            title={
-              currentReadOnly || !remoteCan('uploads')
-                ? readOnlyMessage()
-                : t($language, '上传文件')
-            }
+            title={currentReadOnly || !remoteCan('uploads')
+              ? readOnlyMessage()
+              : t($language, '上传文件')}
             aria-label={t($language, '上传')}
             onclick={uploadClick}
           >
@@ -5282,7 +5182,7 @@
           {#if remoteRoots.length > 0}
             <div class="nav-sep"></div>
             {#each onlineRemoteRoots as root (root.id)}
-              {@const remote = remoteMounts[root.id]}
+              {@const remote = remoteMountFor(root)}
               <button
                 type="button"
                 class:active={appView === 'files' && root.id === activeRootId}
@@ -5301,21 +5201,27 @@
                 ondrop={onRootDrop}
                 ondragend={onRootDragEnd}
               >
-                {#if remote?.avatar_version && !avatarFailures[`${root.id}:${remote?.avatar_version ?? 0}`]}
+                {#if remote?.avatar_version && !avatarFailures[`${root.id}:${remote?.avatar_key ?? remote?.avatar_version ?? 0}`]}
                   <img
                     class="nav-avatar"
-                    src={api.remoteAvatarUrl(remote.id, remote.avatar_version ?? 0)}
+                    src={api.remoteAvatarUrl(
+                      remote.id,
+                      remote.avatar_version ?? 0,
+                      remote.avatar_key,
+                    )}
                     alt=""
-                    onerror={() => (avatarFailures = {
+                    onerror={() =>
+                      (avatarFailures = {
                         ...avatarFailures,
-                        [`${root.id}:${remote?.avatar_version ?? 0}`]: true,
+                        [`${root.id}:${remote?.avatar_key ?? remote?.avatar_version ?? 0}`]: true,
                       })}
                   />
                 {:else if remote?.owner_name}
                   <span
                     class="nav-avatar initial"
                     style={`background:${avatarColor(remote.owner_name ?? '')}`}
-                  >{avatarInitial(remote.owner_name ?? '')}</span>
+                    >{avatarInitial(remote.owner_name ?? '')}</span
+                  >
                 {:else}
                   <Icon name="globe" size={18} />
                 {/if}
@@ -5351,7 +5257,7 @@
             </button>
             {#if offlineOpen}
               {#each offlineRemoteRoots as root (root.id)}
-                {@const remote = remoteMounts[root.id]}
+                {@const remote = remoteMountFor(root)}
                 <div
                   class="nav-item offline"
                   role="button"
@@ -5370,21 +5276,27 @@
                   ondrop={onRootDrop}
                   ondragend={onRootDragEnd}
                 >
-                  {#if remote?.avatar_version && !avatarFailures[`${root.id}:${remote?.avatar_version ?? 0}`]}
+                  {#if remote?.avatar_version && !avatarFailures[`${root.id}:${remote?.avatar_key ?? remote?.avatar_version ?? 0}`]}
                     <img
                       class="nav-avatar"
-                      src={api.remoteAvatarUrl(remote.id, remote.avatar_version ?? 0)}
+                      src={api.remoteAvatarUrl(
+                        remote.id,
+                        remote.avatar_version ?? 0,
+                        remote.avatar_key,
+                      )}
                       alt=""
-                      onerror={() => (avatarFailures = {
-                        ...avatarFailures,
-                        [`${root.id}:${remote?.avatar_version ?? 0}`]: true,
-                      })}
+                      onerror={() =>
+                        (avatarFailures = {
+                          ...avatarFailures,
+                          [`${root.id}:${remote?.avatar_key ?? remote?.avatar_version ?? 0}`]: true,
+                        })}
                     />
                   {:else if remote?.owner_name}
                     <span
                       class="nav-avatar initial"
                       style={`background:${avatarColor(remote.owner_name ?? '')}`}
-                    >{avatarInitial(remote.owner_name ?? '')}</span>
+                      >{avatarInitial(remote.owner_name ?? '')}</span
+                    >
                   {:else}
                     <Icon name="globe" size={18} />
                   {/if}
@@ -5564,11 +5476,7 @@
               </div>
             {:else}
               <div class="path" bind:this={pathBarEl}>
-                <button
-                  type="button"
-                  class="path-link path-root"
-                  onclick={() => navigate('')}
-                >
+                <button type="button" class="path-link path-root" onclick={() => navigate('')}>
                   {activeRoot ? rootLabel(activeRoot.alias) : t($language, '文件')}
                 </button>
                 {#if collapsedCount > 0}
@@ -5712,31 +5620,40 @@
             {#if settingsMounted}
               <div class:view-hidden={appView !== 'settings'}>
                 {#if preferences}
-                  <PreferencesPage
-                    {user}
-                    {csrf}
-                    {preferences}
-                    {capabilities}
-                    system={systemFeatures}
-                    canShareRemote={canShareRemote}
-                    canMountRemote={canMountRemote}
-                    onPreferences={applyPreferences}
-                  />
+                  {#await import('./lib/components/PreferencesPage.svelte') then module}
+                    {@const PreferencesPage = module.default}
+                    <PreferencesPage
+                      {user}
+                      {csrf}
+                      {preferences}
+                      {capabilities}
+                      system={systemFeatures}
+                      {canShareRemote}
+                      {canMountRemote}
+                      onPreferences={applyPreferences}
+                    />
+                  {/await}
                 {/if}
               </div>
             {/if}
             {#if sharesMounted}
               <div class:view-hidden={appView !== 'shares'}>
-                <SharesPage {csrf} />
+                {#await import('./lib/components/SharesPage.svelte') then module}
+                  {@const SharesPage = module.default}
+                  <SharesPage {csrf} />
+                {/await}
               </div>
             {/if}
             {#if adminMounted}
               <div class:view-hidden={appView !== 'admin'}>
-                <AdminPage
-                  {csrf}
-                  onAudit={() => setAppView('audit')}
-                  onRootsChanged={() => void refreshRoots()}
-                />
+                {#await import('./lib/components/AdminPage.svelte') then module}
+                  {@const AdminPage = module.default}
+                  <AdminPage
+                    {csrf}
+                    onAudit={() => setAppView('audit')}
+                    onRootsChanged={() => void refreshRoots()}
+                  />
+                {/await}
               </div>
             {/if}
             {#if appView === 'settings'}
@@ -5744,7 +5661,10 @@
             {:else if appView === 'admin'}
               <!-- kept mounted above so returning to admin does not reload -->
             {:else if appView === 'audit'}
-              <AuditPage onBack={() => setAppView('admin')} />
+              {#await import('./lib/components/AuditPage.svelte') then module}
+                {@const AuditPage = module.default}
+                <AuditPage onBack={() => setAppView('admin')} />
+              {/await}
             {:else if appView === 'shares'}
               <!-- kept mounted above so returning to shares does not reload -->
             {:else}
@@ -5828,18 +5748,16 @@
                   </div>
                 {/if}
                 <div class="search-controls">
-                  {#each [
-                    ['name', t($language, '名称')],
-                    ['size', t($language, '大小')],
-                    ['modified', t($language, '修改时间')],
-                  ] as [field, label] (field)}
+                  {#each [['name', t($language, '名称')], ['size', t($language, '大小')], ['modified', t($language, '修改时间')]] as [field, label] (field)}
                     <button
                       type="button"
                       class="sort-button"
                       class:active={searchSort === field}
                       onclick={() => setSearchSort(field as 'name' | 'size' | 'modified')}
                     >
-                      {label}{#if searchSort === field}{searchSortOrder === 'asc' ? ' ↑' : ' ↓'}{/if}
+                      {label}{#if searchSort === field}{searchSortOrder === 'asc'
+                          ? ' ↑'
+                          : ' ↓'}{/if}
                     </button>
                   {/each}
                   <button
@@ -5876,11 +5794,7 @@
                       >
                         {t($language, '删除')}
                       </button>
-                      <button
-                        type="button"
-                        class="sort-button"
-                        onclick={shareSearchSelected}
-                      >
+                      <button type="button" class="sort-button" onclick={shareSearchSelected}>
                         {t($language, '分享')}
                       </button>
                     {/if}
@@ -5928,11 +5842,7 @@
                             onclick={() => openSearchResult(result)}
                           >
                             <div class="search-thumb">
-                              <FileTypeIcon
-                                name={result.name}
-                                isDir={result.is_dir}
-                                size={44}
-                              />
+                              <FileTypeIcon name={result.name} isDir={result.is_dir} size={44} />
                               {#if systemFeatures.thumbnails && preferences?.show_thumbnails !== false && !result.is_dir && result.has_preview && !thumbFailures[thumbId]}
                                 <img
                                   class="thumb-image"
@@ -5955,9 +5865,7 @@
                             <span class="search-path">{result.path}</span>
                             <span
                               class="search-size"
-                              title={result.dir_size_stale
-                                ? t($language, '可能过期')
-                                : undefined}
+                              title={result.dir_size_stale ? t($language, '可能过期') : undefined}
                             >
                               {#if result.is_dir}
                                 {result.dir_size != null ? formatSize(result.dir_size) : '—'}
@@ -5999,11 +5907,7 @@
                             onclick={() => openSearchResult(result)}
                           >
                             <span class="search-thumb small">
-                              <FileTypeIcon
-                                name={result.name}
-                                isDir={result.is_dir}
-                                size={18}
-                              />
+                              <FileTypeIcon name={result.name} isDir={result.is_dir} size={18} />
                               {#if systemFeatures.thumbnails && preferences?.show_thumbnails !== false && !result.is_dir && result.has_preview && !thumbFailures[thumbId]}
                                 <img
                                   class="thumb-image"
@@ -6026,9 +5930,7 @@
                             <span class="search-path">{result.path}</span>
                             <span
                               class="search-size"
-                              title={result.dir_size_stale
-                                ? t($language, '可能过期')
-                                : undefined}
+                              title={result.dir_size_stale ? t($language, '可能过期') : undefined}
                             >
                               {#if result.is_dir}
                                 {result.dir_size != null ? formatSize(result.dir_size) : '—'}
@@ -6119,11 +6021,7 @@
                   </section>
                 {:else if view === 'list'}
                   <div class="browser" class:refreshing={filesRefreshing}>
-                    <table
-                      class="file-table"
-                      bind:this={fileTable}
-                      data-fh-component="file-table"
-                    >
+                    <table class="file-table" bind:this={fileTable} data-fh-component="file-table">
                       <thead>
                         <tr>
                           <th class="check"></th>
@@ -6283,7 +6181,11 @@
                                     <Icon name="lock" size={11} />
                                   </span>
                                 {/if}
-                                {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
+                                {#if entry.shared}<span
+                                    class="shared-mark"
+                                    title={t($language, '已共享给远程实例')}
+                                    ><Icon name="share" size={14} /></span
+                                  >{/if}
                                 <span class="name-stem">{nameParts.stem}</span><span
                                   class="name-ext">{nameParts.ext}</span
                                 >
@@ -6468,7 +6370,11 @@
                                 <Icon name="lock" size={11} />
                               </span>
                             {/if}
-                            {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
+                            {#if entry.shared}<span
+                                class="shared-mark"
+                                title={t($language, '已共享给远程实例')}
+                                ><Icon name="share" size={14} /></span
+                              >{/if}
                             <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
                               >{nameParts.ext}</span
                             >
@@ -6605,7 +6511,11 @@
                                   <Icon name="lock" size={11} />
                                 </span>
                               {/if}
-                              {#if entry.shared}<span class="shared-mark" title={t($language, '已共享给远程实例')}><Icon name="share" size={14} /></span>{/if}
+                              {#if entry.shared}<span
+                                  class="shared-mark"
+                                  title={t($language, '已共享给远程实例')}
+                                  ><Icon name="share" size={14} /></span
+                                >{/if}
                               <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
                                 >{nameParts.ext}</span
                               >
@@ -6732,10 +6642,7 @@
             : t($language, '预览')}</button
         >
       {/if}
-      {#if menuTargets.length === 1 &&
-      !currentReadOnly &&
-      menuWritable &&
-      isSvgName(contextMenu.entry.name)}
+      {#if menuTargets.length === 1 && !currentReadOnly && menuWritable && isSvgName(contextMenu.entry.name)}
         <button type="button" role="menuitem" onclick={() => runContextAction('edit-source')}
           >{t($language, '编辑源码')}</button
         >
@@ -6757,16 +6664,11 @@
             : t($language, '下载')}</button
         >
       {/if}
-      {#if menuReadable &&
-      capabilities.zip &&
-      (menuTargets.length > 1 || menuTargets.some((entry) => entry.is_dir)) &&
-      (activeRoot?.kind !== 'remote' || (!currentReadOnly && activeRemoteCaps?.includes('archive-zip')))}
+      {#if menuReadable && capabilities.zip && (menuTargets.length > 1 || menuTargets.some((entry) => entry.is_dir)) && (activeRoot?.kind !== 'remote' || (!currentReadOnly && activeRemoteCaps?.includes('archive-zip')))}
         <button type="button" role="menuitem" onclick={() => runContextAction('archive-zip')}
           >{t($language, '打包为ZIP')}</button
         >
-      {:else if activeRoot?.kind === 'remote' &&
-      capabilities.zip &&
-      (menuTargets.length > 1 || menuTargets.some((entry) => entry.is_dir))}
+      {:else if activeRoot?.kind === 'remote' && capabilities.zip && (menuTargets.length > 1 || menuTargets.some((entry) => entry.is_dir))}
         <button
           type="button"
           role="menuitem"
@@ -6778,12 +6680,7 @@
           onclick={(event) => event.preventDefault()}>{t($language, '打包为ZIP')}</button
         >
       {/if}
-      {#if menuReadable &&
-      capabilities.unzip &&
-      remoteCan('unzip') &&
-      menuTargets.length === 1 &&
-      !contextMenu.entry.is_dir &&
-      /\.zip$/i.test(contextMenu.entry.name)}
+      {#if menuReadable && capabilities.unzip && remoteCan('unzip') && menuTargets.length === 1 && !contextMenu.entry.is_dir && /\.zip$/i.test(contextMenu.entry.name)}
         <button type="button" role="menuitem" onclick={() => runContextAction('extract')}
           >{t($language, '解压')}</button
         >
@@ -6939,71 +6836,71 @@
         <div class="menu-sep"></div>
       {/if}
       {#if !compactMobile}
-      <div class="menu-item">
-        <button type="button" role="menuitem">
-          {t($language, '排序方式')} <span class="menu-arrow">›</span>
-        </button>
-        <div class="submenu" role="menu">
-          <button
-            type="button"
-            onclick={() => {
-              blankMenu = null;
-              setSort('name');
-            }}
-          >
-            {t($language, '名称')}
-            {sortField === 'name' ? (sortOrder === 'asc' ? '↑' : '↓') : ''}
+        <div class="menu-item">
+          <button type="button" role="menuitem">
+            {t($language, '排序方式')} <span class="menu-arrow">›</span>
           </button>
-          <button
-            type="button"
-            onclick={() => {
-              blankMenu = null;
-              setSort('size');
-            }}
-          >
-            {t($language, '大小')}
-            {sortField === 'size' ? (sortOrder === 'asc' ? '↑' : '↓') : ''}
-          </button>
-          <button
-            type="button"
-            onclick={() => {
-              blankMenu = null;
-              setSort('modified');
-            }}
-          >
-            {t($language, '修改时间')}
-            {sortField === 'modified' ? (sortOrder === 'asc' ? '↑' : '↓') : ''}
-          </button>
+          <div class="submenu" role="menu">
+            <button
+              type="button"
+              onclick={() => {
+                blankMenu = null;
+                setSort('name');
+              }}
+            >
+              {t($language, '名称')}
+              {sortField === 'name' ? (sortOrder === 'asc' ? '↑' : '↓') : ''}
+            </button>
+            <button
+              type="button"
+              onclick={() => {
+                blankMenu = null;
+                setSort('size');
+              }}
+            >
+              {t($language, '大小')}
+              {sortField === 'size' ? (sortOrder === 'asc' ? '↑' : '↓') : ''}
+            </button>
+            <button
+              type="button"
+              onclick={() => {
+                blankMenu = null;
+                setSort('modified');
+              }}
+            >
+              {t($language, '修改时间')}
+              {sortField === 'modified' ? (sortOrder === 'asc' ? '↑' : '↓') : ''}
+            </button>
+          </div>
         </div>
-      </div>
-      <div class="menu-item">
-        <button type="button" role="menuitem">
-          {t($language, '视图切换')} <span class="menu-arrow">›</span>
-        </button>
-        <div class="submenu" role="menu">
-          <button
-            type="button"
-            onclick={() => {
-              blankMenu = null;
-              setView('list');
-            }}>{t($language, '列表')}</button
-          >
-          <button
-            type="button"
-            onclick={() => {
-              blankMenu = null;
-              setView('thumb');
-            }}>{t($language, '缩略图')}</button
-          >
-          <button
-            type="button"
-            onclick={() => {
-              blankMenu = null;
-              setView('tile');
-            }}>{t($language, '平铺')}</button
-          >
+        <div class="menu-item">
+          <button type="button" role="menuitem">
+            {t($language, '视图切换')} <span class="menu-arrow">›</span>
+          </button>
+          <div class="submenu" role="menu">
+            <button
+              type="button"
+              onclick={() => {
+                blankMenu = null;
+                setView('list');
+              }}>{t($language, '列表')}</button
+            >
+            <button
+              type="button"
+              onclick={() => {
+                blankMenu = null;
+                setView('thumb');
+              }}>{t($language, '缩略图')}</button
+            >
+            <button
+              type="button"
+              onclick={() => {
+                blankMenu = null;
+                setView('tile');
+              }}>{t($language, '平铺')}</button
+            >
+          </div>
         </div>
-      </div>
       {/if}
     </div>
   {/if}
@@ -7026,56 +6923,61 @@
     />
   {/if}
 
-    <RemoteMountDialog
-      open={mountDialogOpen}
-      {csrf}
-      onClose={() => (mountDialogOpen = false)}
-      onMounted={(rootId) => {
-        void refreshRoots();
-        if (rootId !== null) {
-          switchRoot(rootId);
-        }
-      }}
-      onAliasChanged={(rootId, alias) => {
-        roots = roots.map((root) => (root.id === rootId ? { ...root, alias } : root));
-      }}
-    />
+  <RemoteMountDialog
+    open={mountDialogOpen}
+    {csrf}
+    onClose={() => (mountDialogOpen = false)}
+    onMounted={(rootId) => {
+      void refreshRoots();
+      if (rootId !== null) {
+        switchRoot(rootId);
+      }
+    }}
+    onAliasChanged={(rootId, alias) => {
+      roots = roots.map((root) => (root.id === rootId ? { ...root, alias } : root));
+    }}
+  />
 
   {#if preview && activeRootId !== null}
-    <PreviewModal
-      root={activeRootId}
-      {currentPath}
-      items={preview.items}
-      index={preview.index}
-      {csrf}
-      onClose={closePreview}
-      onIndexChange={(index) => {
-        const previous = preview ? preview.items[preview.index] : undefined;
-        if (previous && activeRootId !== null) {
-          cancelThumbScope(activeRootId, joinPath(currentPath, previous.name), 'file');
-        }
-        preview = preview ? { ...preview, index } : null;
-      }}
-      previewEdge={systemFeatures.preview_edge ?? 2048}
-      onEditSource={currentReadOnly
-        ? undefined
-        : (entry) => {
-            closePreview();
-            void openEditor(entry);
-          }}
-      onShare={sharePreviewEntry}
-      onDetails={detailsPreviewEntry}
-      onDelete={deletePreviewEntry}
-      onMouseSideButton={suppressMouseHistoryNavigation}
-      canShare={activeRoot?.kind !== 'remote' || remoteShareAllowed}
-      canDelete={!currentReadOnly && remoteCan('delete')}
-    />
+    {#await import('./lib/components/PreviewModal.svelte') then module}
+      {@const PreviewModal = module.default}
+      <PreviewModal
+        root={activeRootId}
+        {currentPath}
+        items={preview.items}
+        index={preview.index}
+        {csrf}
+        onClose={closePreview}
+        onIndexChange={(index) => {
+          const previous = preview ? preview.items[preview.index] : undefined;
+          if (previous && activeRootId !== null) {
+            cancelThumbScope(activeRootId, joinPath(currentPath, previous.name), 'file');
+          }
+          preview = preview ? { ...preview, index } : null;
+        }}
+        previewEdge={systemFeatures.preview_edge ?? 2048}
+        onEditSource={currentReadOnly
+          ? undefined
+          : (entry) => {
+              closePreview();
+              void openEditor(entry);
+            }}
+        onShare={sharePreviewEntry}
+        onDelete={deletePreviewEntry}
+        onMouseSideButton={suppressMouseHistoryNavigation}
+        canShare={activeRoot?.kind !== 'remote' || remoteShareAllowed}
+        canDelete={!currentReadOnly && remoteCan('delete')}
+        canRotate={!currentReadOnly && activeRoot?.kind !== 'remote'}
+        canCrop={activeRoot?.kind !== 'remote'}
+        autoPanorama={systemFeatures.auto_panorama ?? true}
+      />
+    {/await}
   {/if}
 
   {#if dirStatsOpen && activeRootId !== null}
     <DirStatsDialog
       rootId={activeRootId}
-      currentPath={currentPath}
+      {currentPath}
       {entries}
       {dirSizes}
       onClose={() => (dirStatsOpen = false)}
@@ -7106,33 +7008,33 @@
       count={transfer.entries.length}
       roots={transferRoots}
       mounts={remoteMounts}
-      initialRoot={transferRoots.some((root) => root.id === activeRootId)
-        ? activeRootId
-        : null}
+      initialRoot={transferRoots.some((root) => root.id === activeRootId) ? activeRootId : null}
       initialPath={currentPath}
-      onConfirm={(rootId, path, preserveMtime) =>
-        void submitTransfer(rootId, path, preserveMtime)}
+      onConfirm={(rootId, path, preserveMtime) => void submitTransfer(rootId, path, preserveMtime)}
       onClose={() => (transfer = null)}
     />
   {/if}
 
   {#if (terminalOpen || terminalMinimized) && activeRootId !== null}
-    <TerminalPanel
-      root={activeRootId}
-      userId={user?.id ?? 0}
-      cwd={currentPath}
-      {csrf}
-      minimized={terminalMinimized}
-      visible={terminalOpen}
-      onMinimize={() => (terminalMinimized = true)}
-      onClose={() => {
-        terminalOpen = false;
-        terminalMinimized = false;
-      }}
-      onRefresh={() => {
-        if (activeRootId !== null) void loadList(activeRootId, currentPath);
-      }}
-    />
+    {#await import('./lib/components/TerminalPanel.svelte') then module}
+      {@const TerminalPanel = module.default}
+      <TerminalPanel
+        root={activeRootId}
+        userId={user?.id ?? 0}
+        cwd={currentPath}
+        {csrf}
+        minimized={terminalMinimized}
+        visible={terminalOpen}
+        onMinimize={() => (terminalMinimized = true)}
+        onClose={() => {
+          terminalOpen = false;
+          terminalMinimized = false;
+        }}
+        onRefresh={() => {
+          if (activeRootId !== null) void loadList(activeRootId, currentPath);
+        }}
+      />
+    {/await}
   {/if}
 
   {#if searchShareTarget}
@@ -7170,7 +7072,8 @@
         : t($language, '分享 {count} 个文件', { count: shareTargets.length })}
       isDir={shareTargets.length === 1 ? (shareTargets[0]?.is_dir ?? false) : false}
       remote={activeRoot?.kind === 'remote'}
-      forcedReadOnly={activeRoot?.kind === 'remote' && (currentReadOnly || activeRemoteMount?.mode !== 'rw')}
+      forcedReadOnly={activeRoot?.kind === 'remote' &&
+        (currentReadOnly || activeRemoteMount?.mode !== 'rw')}
       {csrf}
       onClose={() => (shareTargets = null)}
     />
@@ -7228,8 +7131,7 @@
                   ? t($language, '所在目录不可写（原子保存需要目录写权限）')
                   : editorReadOnlyReason === 'lossy'
                     ? t($language, '编码无法完整解码，只能只读')
-                    : t($language, '文件本身不可写')}
-              >{t($language, '只读')}</span
+                    : t($language, '文件本身不可写')}>{t($language, '只读')}</span
             >
           {/if}
           {#if editorPeerEditing}
@@ -7269,21 +7171,21 @@
               </button>
             </div>
           {/if}
-          <div
-            class="markdown-preview"
-            bind:this={previewElement}
-          >
+          <div class="markdown-preview" bind:this={previewElement}>
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html previewHtml}
           </div>
         {:else}
           <div class="editor-body">
-            <CodeEditor
-              value={editorContent}
-              filename={editorName}
-              readonly={editorReadOnly}
-              onchange={(next) => (editorContent = next)}
-            />
+            {#await import('./lib/components/CodeEditor.svelte') then module}
+              {@const CodeEditor = module.default}
+              <CodeEditor
+                value={editorContent}
+                filename={editorName}
+                readonly={editorReadOnly}
+                onchange={(next) => (editorContent = next)}
+              />
+            {/await}
           </div>
         {/if}
 
@@ -7824,47 +7726,6 @@
     padding: env(safe-area-inset-top, 0px) 20px 0;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
-  }
-
-  .search {
-    display: flex;
-    flex: 1;
-    align-items: center;
-    gap: 8px;
-    max-width: 640px;
-    height: 40px;
-    padding: 0 12px;
-    border-radius: var(--radius-pill);
-    background: var(--surface-2);
-    color: var(--text-2);
-  }
-
-  .search-submit {
-    display: grid;
-    flex: 0 0 auto;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: inherit;
-    place-items: center;
-  }
-
-  .search:focus-within {
-    background: var(--surface);
-    box-shadow: 0 0 0 2px var(--accent-soft);
-  }
-
-  .search input {
-    flex: 1;
-    min-width: 0;
-    border: 0;
-    outline: 0;
-    background: transparent;
-  }
-
-  .search input::placeholder {
-    color: var(--text-2);
-    opacity: 0.8;
   }
 
   .sort-button {
@@ -9564,10 +9425,6 @@
       width: auto;
     }
 
-    .search {
-      max-width: none;
-    }
-
     .upload-top {
       padding: 0 10px;
     }
@@ -9722,11 +9579,6 @@
 
     .topbar-brand .brand-name {
       display: none;
-    }
-
-    .search {
-      min-width: 0;
-      padding: 0 10px;
     }
 
     .top-actions {

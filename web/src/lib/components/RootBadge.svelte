@@ -17,7 +17,7 @@
   let lastKey = $state('');
 
   $effect(() => {
-    const key = `${root.id}:${mount?.id ?? 0}:${mount?.avatar_version ?? 0}`;
+    const key = `${root.id}:${mount?.id ?? 0}:${mount?.avatar_key ?? mount?.avatar_version ?? 0}`;
     if (key !== lastKey) {
       lastKey = key;
       failed = false;
@@ -32,7 +32,7 @@
 {:else if mount && mount.avatar_version && !failed}
   <span class="root-badge avatar" style={`--root-badge-size:${size}px`}>
     <img
-      src={api.remoteAvatarUrl(mount.id, mount.avatar_version)}
+      src={api.remoteAvatarUrl(mount.id, mount.avatar_version, mount.avatar_key)}
       alt=""
       loading="lazy"
       onerror={() => (failed = true)}

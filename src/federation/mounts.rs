@@ -140,6 +140,26 @@ pub(crate) async fn refresh_mount_grant(
             .federation_update_mount_capabilities(mount.id, mount.user_id, &encoded)
             .await;
     }
+    let owner_name = grant
+        .get("owner_name")
+        .and_then(Value::as_str)
+        .unwrap_or(&mount.owner_name);
+    let avatar_version = grant
+        .get("avatar_version")
+        .and_then(Value::as_i64)
+        .unwrap_or(mount.avatar_version);
+    if owner_name != mount.owner_name || avatar_version != mount.avatar_version {
+        let _ = state
+            .db
+            .federation_update_mount_owner(mount.id, owner_name, avatar_version)
+            .await;
+        clear_avatar_cache(state);
+        state.events.publish(
+            "roots.changed",
+            Some(mount.user_id),
+            json!({ "user_id": mount.user_id, "root_id": mount.root_id }),
+        );
+    }
     if let Some(change) = state
         .db
         .federation_apply_upstream_mode(mount.id, mount.user_id, mode)
@@ -746,6 +766,15 @@ async fn mount_inner(
         .await
         .map_err(AppError::internal)?
     {
+        let owner_changed =
+            existing.owner_name != owner_name || existing.avatar_version != avatar_version;
+        if owner_changed {
+            let _ = state
+                .db
+                .federation_update_mount_owner(existing.id, &owner_name, avatar_version)
+                .await;
+            clear_avatar_cache(state);
+        }
         let mut merged: Vec<String> = state
             .db
             .federation_list_endpoints(existing.id)
@@ -894,6 +923,7 @@ async fn mount_inner(
         .db
         .federation_update_mount_state(mount_id, true, None, None)
         .await;
+    state.federation_clients.lock().remove(&root_id);
     crate::federation::presence::ensure(state, mount_id);
     Ok((mount_id, root_id, alias, mode))
 }
@@ -1394,7 +1424,7 @@ async fn refresh_mount_health(
                     .db
                     .federation_update_mount_owner(mount.id, name, version)
                     .await;
-                prune_avatar_cache(state, mount.id, version);
+                clear_avatar_cache(state);
             }
         }
         state
@@ -1484,7 +1514,15 @@ async fn refresh_mount_health(
     })
 }
 
-fn prune_avatar_cache(state: &Arc<AppState>, mount_id: i64, keep_version: i64) {
+fn mount_avatar_key(mount: &FederationMount) -> String {
+    let identity = format!(
+        "{}:{}:{}:{}",
+        mount.peer_instance_id, mount.grant_id, mount.owner_name, mount.avatar_version
+    );
+    auth::sha256_hex(&identity)[..32].to_owned()
+}
+
+pub(crate) fn clear_avatar_cache(state: &Arc<AppState>) {
     let dir = state
         .settings()
         .settings
@@ -1493,15 +1531,8 @@ fn prune_avatar_cache(state: &Arc<AppState>, mount_id: i64, keep_version: i64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let prefix = format!("{mount_id}-");
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name.starts_with(&prefix) && name != format!("{mount_id}-{keep_version}.jpg") {
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = std::fs::remove_file(entry.path());
     }
 }
 
@@ -1746,6 +1777,7 @@ pub async fn list(
             "mode": mount.mode,
             "owner_name": mount.owner_name,
             "avatar_version": mount.avatar_version,
+            "avatar_key": mount_avatar_key(&mount),
             "token_key": token_meta.token_key,
             "token_name": token_meta.token_name,
             "token_prefix": token_meta.token_prefix,
@@ -1854,23 +1886,7 @@ pub(crate) async fn remove_mount(
         .join("federation-thumbs")
         .join(mount.id.to_string());
     let _ = tokio::fs::remove_dir_all(thumb_dir).await;
-    let avatar_dir = state
-        .settings()
-        .settings
-        .cache_dir
-        .join("federation-avatars");
-    if let Ok(entries) = std::fs::read_dir(avatar_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&format!("{}-", mount.id)))
-            {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
+    clear_avatar_cache(state);
     state.events.publish(
         "roots.changed",
         Some(user_id),
@@ -2039,12 +2055,13 @@ pub async fn avatar(
         .settings
         .cache_dir
         .join("federation-avatars");
-    let cache_path = cache_dir.join(format!("{}-{}.jpg", mount.id, mount.avatar_version));
+    let avatar_key = mount_avatar_key(&mount);
+    let cache_path = cache_dir.join(format!("{avatar_key}.jpg"));
     if let Ok(bytes) = tokio::fs::read(&cache_path).await {
         return Response::builder()
             .status(StatusCode::OK)
             .header(axum::http::header::CONTENT_TYPE, "image/jpeg")
-            .header(axum::http::header::CACHE_CONTROL, "private, max-age=300")
+            .header(axum::http::header::CACHE_CONTROL, "private, no-store")
             .body(axum::body::Body::from(bytes))
             .map_err(|error| AppError::internal(anyhow::anyhow!(error)));
     }
@@ -2065,7 +2082,7 @@ pub async fn avatar(
     Response::builder()
         .status(StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, "image/jpeg")
-        .header(axum::http::header::CACHE_CONTROL, "private, max-age=300")
+        .header(axum::http::header::CACHE_CONTROL, "private, no-store")
         .body(axum::body::Body::from(bytes))
         .map_err(|error| AppError::internal(anyhow::anyhow!(error)))
 }

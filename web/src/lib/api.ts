@@ -15,6 +15,7 @@ export interface UserPreferences {
 export interface SystemFeatures {
   thumbnails: boolean;
   preview_edge?: number;
+  auto_panorama?: boolean;
   editor: boolean;
   terminal: boolean;
 }
@@ -88,13 +89,15 @@ export interface RemoteMount {
   capabilities: string[];
   owner_name?: string;
   avatar_version?: number;
+  avatar_key?: string;
   token_key?: string;
   token_name?: string;
   token_prefix?: string;
   token_expires_at?: number | null;
   peer_version?: string;
   thumb_cache_bytes?: number;
-  state: 'online' | 'offline' | 'token_invalid' | 'grant_revoked' | 'unsupported' | 'upstream_offline';
+  state:
+    'online' | 'offline' | 'token_invalid' | 'grant_revoked' | 'unsupported' | 'upstream_offline';
   last_ok_at: number | null;
   last_error: string | null;
   last_error_code?: string | null;
@@ -431,10 +434,19 @@ export interface FileProperties {
   accessed?: number | null;
   mode?: string;
   image?: {
-    width: number;
-    height: number;
+    width: number | null;
+    height: number | null;
     format: string;
     exif?: Record<string, string | number>;
+    raw_preview?: boolean;
+    server_preview?: string;
+    color_space?: string;
+    pages?: number;
+    bit_depth?: number | null;
+    panorama?: boolean;
+    animated?: boolean;
+    has_alpha?: boolean;
+    rotatable?: boolean;
   } | null;
 }
 
@@ -593,7 +605,10 @@ export const api = {
     return request<VersionInfo>('/version');
   },
 
-  remoteProbe(url: string, csrf: string): Promise<{
+  remoteProbe(
+    url: string,
+    csrf: string,
+  ): Promise<{
     ok: boolean;
     product: string;
     version: number;
@@ -607,11 +622,7 @@ export const api = {
     return request('/remote/probe', { method: 'POST', body: JSON.stringify({ url }) }, csrf);
   },
 
-  remotePreview(
-    url: string,
-    token: string,
-    csrf: string,
-  ): Promise<{ grants: RemoteGrant[] }> {
+  remotePreview(url: string, token: string, csrf: string): Promise<{ grants: RemoteGrant[] }> {
     return request(
       '/remote/grants/preview',
       { method: 'POST', body: JSON.stringify({ url, token }) },
@@ -620,7 +631,13 @@ export const api = {
   },
 
   remoteActivity(): Promise<{
-    activity: Array<{ op: string; path: string | null; status: number; bytes: number; created_at: number }>;
+    activity: Array<{
+      op: string;
+      path: string | null;
+      status: number;
+      bytes: number;
+      created_at: number;
+    }>;
   }> {
     return request('/remote/activity');
   },
@@ -660,11 +677,7 @@ export const api = {
     mode: 'ro' | 'rw',
     csrf: string,
   ): Promise<{ id: number; mode: string }> {
-    return request(
-      `/remote/grants/${id}`,
-      { method: 'PUT', body: JSON.stringify({ mode }) },
-      csrf,
-    );
+    return request(`/remote/grants/${id}`, { method: 'PUT', body: JSON.stringify({ mode }) }, csrf);
   },
 
   remoteUpdateGrantPermissions(
@@ -689,7 +702,11 @@ export const api = {
     return request(`/remote/grants/${id}`, { method: 'DELETE' }, csrf);
   },
 
-  remoteRenameGrant(id: number, label: string, csrf: string): Promise<{ id: number; label: string }> {
+  remoteRenameGrant(
+    id: number,
+    label: string,
+    csrf: string,
+  ): Promise<{ id: number; label: string }> {
     return request(
       `/remote/grants/${id}`,
       { method: 'PUT', body: JSON.stringify({ label }) },
@@ -709,7 +726,10 @@ export const api = {
   ): Promise<{ id: number; token: string; prefix: string }> {
     return request(
       '/remote/tokens',
-      { method: 'POST', body: JSON.stringify({ name, grant_ids: grantIds, expires_at: expiresAt }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({ name, grant_ids: grantIds, expires_at: expiresAt }),
+      },
       csrf,
     );
   },
@@ -723,10 +743,14 @@ export const api = {
     grantIds: number[],
     csrf: string,
   ): Promise<{ id: number; grant_ids: number[] }> {
-    return request(`/remote/tokens/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ grant_ids: grantIds }),
-    }, csrf);
+    return request(
+      `/remote/tokens/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ grant_ids: grantIds }),
+      },
+      csrf,
+    );
   },
 
   remoteUpdateTokenExpiry(
@@ -734,17 +758,25 @@ export const api = {
     expiresAt: number | null,
     csrf: string,
   ): Promise<{ id: number; expires_at: number | null }> {
-    return request(`/remote/tokens/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ expires_at: expiresAt }),
-    }, csrf);
+    return request(
+      `/remote/tokens/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ expires_at: expiresAt }),
+      },
+      csrf,
+    );
   },
 
   remoteRenameToken(id: number, name: string, csrf: string): Promise<{ id: number; name: string }> {
-    return request(`/remote/tokens/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ name }),
-    }, csrf);
+    return request(
+      `/remote/tokens/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ name }),
+      },
+      csrf,
+    );
   },
 
   remoteTokenActivity(id: number): Promise<{
@@ -781,11 +813,19 @@ export const api = {
     );
   },
 
-  remoteRenameMount(id: number, alias: string, csrf: string): Promise<{ id: number; alias: string }> {
-    return request(`/remote/mounts/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ alias }),
-    }, csrf);
+  remoteRenameMount(
+    id: number,
+    alias: string,
+    csrf: string,
+  ): Promise<{ id: number; alias: string }> {
+    return request(
+      `/remote/mounts/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ alias }),
+      },
+      csrf,
+    );
   },
 
   remoteUpdateMountMode(
@@ -793,10 +833,14 @@ export const api = {
     mode: 'ro' | 'rw',
     csrf: string,
   ): Promise<{ id: number; mode: 'ro' | 'rw' }> {
-    return request(`/remote/mounts/${id}/mode`, {
-      method: 'PATCH',
-      body: JSON.stringify({ mode }),
-    }, csrf);
+    return request(
+      `/remote/mounts/${id}/mode`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ mode }),
+      },
+      csrf,
+    );
   },
 
   remoteRenameMountToken(
@@ -804,10 +848,14 @@ export const api = {
     name: string,
     csrf: string,
   ): Promise<{ id: number; name: string }> {
-    return request(`/remote/mounts/${id}/token-name`, {
-      method: 'PATCH',
-      body: JSON.stringify({ name }),
-    }, csrf);
+    return request(
+      `/remote/mounts/${id}/token-name`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ name }),
+      },
+      csrf,
+    );
   },
 
   remoteMountGrants(id: number): Promise<{
@@ -830,15 +878,13 @@ export const api = {
     grantId: number,
     csrf: string,
   ): Promise<{ id: number; root_id: number; alias: string; mode: 'ro' | 'rw'; grant_id: number }> {
-    return request(
-      `/remote/mounts/${id}/grants/${grantId}`,
-      { method: 'POST' },
-      csrf,
-    );
+    return request(`/remote/mounts/${id}/grants/${grantId}`, { method: 'POST' }, csrf);
   },
 
-  remoteAvatarUrl(id: number, version: number): string {
-    return `${BASE}/remote/mounts/${id}/avatar?v=${version}`;
+  remoteAvatarUrl(id: number, version: number, key?: string): string {
+    const query = new URLSearchParams({ v: String(version) });
+    if (key) query.set('k', key);
+    return `${BASE}/remote/mounts/${id}/avatar?${query.toString()}`;
   },
 
   remoteMounts(refresh = false): Promise<{ mounts: RemoteMount[] }> {
@@ -898,7 +944,13 @@ export const api = {
   remoteTestMount(
     id: number,
     csrf: string,
-  ): Promise<{ ok: boolean; removed?: boolean; latency_ms: number; server_version?: string; message?: string }> {
+  ): Promise<{
+    ok: boolean;
+    removed?: boolean;
+    latency_ms: number;
+    server_version?: string;
+    message?: string;
+  }> {
     return request(`/remote/mounts/${id}/test`, { method: 'POST' }, csrf);
   },
 
@@ -941,7 +993,14 @@ export const api = {
     return `${BASE}/download?${query.toString()}`;
   },
 
-  thumbUrl(root: number, path: string, width = 256, version?: number, wait = false): string {
+  thumbUrl(
+    root: number,
+    path: string,
+    width = 256,
+    version?: number,
+    wait = false,
+    page?: number,
+  ): string {
     const query = new URLSearchParams({
       root: String(root),
       path,
@@ -949,6 +1008,7 @@ export const api = {
     });
     if (version !== undefined) query.set('v', String(version));
     if (wait) query.set('wait', '1');
+    if (page !== undefined) query.set('page', String(page));
     return `${BASE}/thumb?${query.toString()}`;
   },
 
@@ -1582,6 +1642,8 @@ export const api = {
   ): Promise<{
     width: number | null;
     height: number | null;
+    display_width: number | null;
+    display_height: number | null;
     pixels: number | null;
     limit: number | null;
     previewable: boolean;
@@ -1591,7 +1653,14 @@ export const api = {
     return request(`/fs/image-info?${query.toString()}`, { signal });
   },
 
-  previewThumbUrl(root: number, path: string, edge = 2048): string {
+  previewThumbUrl(
+    root: number,
+    path: string,
+    edge = 2048,
+    version?: number,
+    page = 0,
+    panorama = false,
+  ): string {
     const query = new URLSearchParams({
       root: String(root),
       path,
@@ -1601,12 +1670,79 @@ export const api = {
       // request synchronous instead of showing the async placeholder.
       wait: '1',
     });
+    if (version !== undefined) query.set('v', String(version));
+    if (page > 0) query.set('page', String(page));
+    if (panorama) query.set('panorama', '1');
     return `${BASE}/thumb?${query.toString()}`;
   },
 
-  previewUrl(root: number, path: string): string {
+  previewUrl(root: number, path: string, version?: number): string {
     const query = new URLSearchParams({ root: String(root), path, inline: 'true' });
+    if (version !== undefined) query.set('v', String(version));
     return `${BASE}/download?${query.toString()}`;
+  },
+
+  tileStatus(
+    root: number,
+    path: string,
+    page = 0,
+    allowTiles = true,
+  ): Promise<{
+    state: string;
+    ready: boolean;
+    building: boolean;
+    due: boolean;
+    pixels: number;
+    class: string;
+    reason?: string | null;
+  }> {
+    const query = new URLSearchParams({
+      root: String(root),
+      path,
+      page: String(page),
+    });
+    if (!allowTiles) query.set('tiles', '0');
+    return request(`/thumb/tile-status?${query.toString()}`);
+  },
+
+  cropUrl(
+    root: number,
+    path: string,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    scale = 1,
+    version?: number,
+    page = 0,
+    allowTiles = true,
+  ): string {
+    const query = new URLSearchParams({
+      root: String(root),
+      path,
+      x: String(x),
+      y: String(y),
+      w: String(w),
+      h: String(h),
+      scale: String(scale),
+    });
+    if (version !== undefined) query.set('v', String(version));
+    if (page > 0) query.set('page', String(page));
+    if (!allowTiles) query.set('tiles', '0');
+    return `${BASE}/thumb/crop?${query.toString()}`;
+  },
+
+  rotateImage(
+    root: number,
+    path: string,
+    direction: 'cw' | 'ccw',
+    csrf: string,
+  ): Promise<{ ok: boolean }> {
+    return request(
+      '/fs/image-rotate',
+      { method: 'POST', body: JSON.stringify({ root, path, direction }) },
+      csrf,
+    );
   },
 
   forcePasswordChange(newPassword: string, csrf: string): Promise<void> {

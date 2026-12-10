@@ -4,6 +4,12 @@
   import { audioState, setAudioPlaying } from '../audio';
   import Icon from './Icon.svelte';
   import FileName from './FileName.svelte';
+  import LightboxDetails from './LightboxDetails.svelte';
+  import LightboxFilmstrip from './LightboxFilmstrip.svelte';
+  import PanoramaViewer from './PanoramaViewer.svelte';
+  import PreviewLoadMark from './PreviewLoadMark.svelte';
+  import TileCacheNotice from './TileCacheNotice.svelte';
+  import { createLoadTracker } from '../loading.svelte';
   import { language, t } from '../i18n';
   import { classifyFile } from '../fileKind';
   import type { AudioInfo } from '../api';
@@ -21,11 +27,13 @@
     previewEdge = 2048,
     onEditSource,
     onShare,
-    onDetails,
     onDelete,
     onMouseSideButton,
     canShare = true,
     canDelete = true,
+    canRotate = false,
+    canCrop = true,
+    autoPanorama = true,
     csrf,
   }: {
     root: number;
@@ -40,20 +48,62 @@
     previewEdge?: number;
     onEditSource?: (entry: Entry) => void;
     onShare?: (entry: Entry) => void;
-    onDetails?: (entry: Entry) => void;
     onDelete?: (entry: Entry) => void;
     onMouseSideButton?: () => void;
     canShare?: boolean;
     canDelete?: boolean;
+    canRotate?: boolean;
+    canCrop?: boolean;
+    autoPanorama?: boolean;
     csrf?: string;
   } = $props();
 
   let current = $derived(items[index]);
+  let detailsOpen = $state(false);
+  let rotateVersion = $state(0);
+  let rotateBusy = $state(false);
+  let rotateError = $state('');
+  let cropUrl = $state('');
+  let cropRect = $state<{ left: number; top: number; width: number; height: number } | null>(null);
+  let cropBaseOffsetX = 0;
+  let cropBaseOffsetY = 0;
+  let cropBaseZoom = 1;
+  let cropToken = 0;
+  let cropTimer: ReturnType<typeof setTimeout> | null = null;
+  let cropVersion = $state(0);
+  let tileNotice = $state('');
+  let tilePolling = false;
+  let tilePollDone = false;
+  let tilePollTimer: ReturnType<typeof setTimeout> | null = null;
+  let tilePollToken = 0;
+  let page = $state(0);
+  let pageCount = $state(0);
+  let panoramaActive = $state(false);
+  let panoramaDismissed = $state(false);
+  let animated = $state(false);
+  let rotatable = $state(false);
+  let hasAlpha = $state(false);
+  let pageToken = 0;
+  const loadTracker = createLoadTracker();
+  let baseLoadToken = 0;
+  let trackedPreviewSource = '';
+  let cropLoadToken = 0;
+  let originalLoadToken = 0;
+  let rotateLoadToken = 0;
+  let panoramaLoadToken = 0;
   let zoom = $state(1);
+  let zoomAnimating = $state(false);
+  let zoomAnimationTimer: ReturnType<typeof setTimeout> | null = null;
   let actualSize = $state(false);
   let offsetX = $state(0);
   let offsetY = $state(0);
+  let cropStyle = $derived(
+    cropRect
+      ? `left:${cropRect.left + (offsetX - cropBaseOffsetX)}px;top:${cropRect.top + (offsetY - cropBaseOffsetY)}px;width:${cropRect.width}px;height:${cropRect.height}px`
+      : '',
+  );
   let showOriginal = $state(false);
+  let inverted = $state(false);
   let imageFallback = $state(false);
   let previewFailed = $state(false);
   let failureText = $state('');
@@ -64,6 +114,10 @@
   let frameRatio = $state(1);
   let frameReady = $state(false);
   let naturalWidth = $state(0);
+  let naturalHeight = $state(0);
+  let layoutVersion = $state(0);
+  let previewImgEl = $state<HTMLImageElement | null>(null);
+  let videoEl = $state<HTMLVideoElement | null>(null);
   let blurCanvas = $state<HTMLCanvasElement | null>(null);
   let blurImageLoaded = $state(false);
   let sizeResolved = $state(false);
@@ -77,7 +131,7 @@
   let hideBlurTimer: ReturnType<typeof setTimeout> | null = null;
   let svgUrl = $state('');
   let svgAbort: AbortController | null = null;
-  let dragging = false;
+  let dragging = $state(false);
   let dragged = false;
   let dragStart = { x: 0, y: 0, offsetX: 0, offsetY: 0 };
   let videoWasOpen = false;
@@ -128,6 +182,8 @@
   });
 
   onDestroy(() => {
+    stopZoomAnimation();
+    stopTilePolling();
     prepareToken += 1;
     clearSizeTimer();
     clearBlurTimers();
@@ -141,16 +197,26 @@
   let isSvgPreview = $derived(current ? isSvgName(current.name) : false);
   let isGifPreview = $derived(current ? /\.gif$/i.test(current.name) : false);
   let isImagePreview = $derived(
-    current
-      ? !isVideo(current.name) && !isAudio(current.name) && !isPdf(current.name)
-      : false,
+    current ? !isVideo(current.name) && !isAudio(current.name) && !isPdf(current.name) : false,
   );
   let isMediaDocument = $derived(
-    current
-      ? isVideo(current.name) || isAudio(current.name) || isPdf(current.name)
-      : false,
+    current ? isVideo(current.name) || isAudio(current.name) || isPdf(current.name) : false,
   );
-  let url = $derived(current ? (srcFor ? srcFor(current) : api.previewUrl(root, entryPath)) : '');
+  let canRotateCurrent = $derived(
+    !!current &&
+      canRotate &&
+      !rotateBusy &&
+      !panoramaActive &&
+      rotatable &&
+      current.writable !== false &&
+      /\.(jpe?g|tiff?)$/i.test(current.name),
+  );
+  let panoramaAvailable = $derived(
+    !isSvgPreview && !isGifPreview && naturalWidth > 0 && frameRatio >= 1.94 && frameRatio <= 2.06,
+  );
+  let url = $derived(
+    current ? (srcFor ? srcFor(current) : api.previewUrl(root, entryPath, rotateVersion)) : '',
+  );
   let audioInfo = $state<AudioInfo | null>(null);
   let audioInfoToken = 0;
   let transcodeBusy = $state(false);
@@ -159,9 +225,9 @@
   let playUrl = $derived(transcodedUrl || url);
   let warningTrack = $derived(
     audioInfo?.ffmpeg && audioInfo.tracks.length > 0
-      ? (audioInfo.default_track !== null
-          ? audioInfo.tracks[audioInfo.default_track]
-          : audioInfo.tracks[0])
+      ? audioInfo.default_track !== null
+        ? audioInfo.tracks[audioInfo.default_track]
+        : audioInfo.tracks[0]
       : undefined,
   );
 
@@ -214,20 +280,241 @@
     current
       ? thumbSrcFor
         ? thumbSrcFor(current)
-        : api.thumbUrl(root, entryPath, 320, undefined, true)
+        : api.thumbUrl(root, entryPath, 320, rotateVersion, true, page)
       : '',
   );
   let previewSrc = $derived(
     current
       ? isSvgPreview
         ? svgUrl
-        : imageFallback || isGifPreview
+        : imageFallback || isGifPreview || animated
           ? url
           : thumbSrcFor
             ? thumbSrcFor(current)
-            : api.previewThumbUrl(root, entryPath, previewEdge)
+            : api.previewThumbUrl(root, entryPath, previewEdge, rotateVersion, page)
       : '',
   );
+  let panoramaSrc = $derived(
+    current
+      ? api.previewThumbUrl(root, entryPath, Math.max(previewEdge, 8192), rotateVersion, page, true)
+      : '',
+  );
+
+  $effect(() => {
+    const source = previewSrc;
+    const panorama = panoramaActive;
+    if (!isImagePreview || !source || panorama) {
+      if (panorama) trackedPreviewSource = '';
+      loadTracker.cancel('base', baseLoadToken);
+      return;
+    }
+    if (source !== trackedPreviewSource) {
+      trackedPreviewSource = source;
+      loadTracker.reset();
+      baseLoadToken = loadTracker.begin('base');
+      // A cached preview can finish before this effect runs, so the load event
+      // would have settled the previous token. Settle the new token as well.
+      const image = frameEl?.querySelector<HTMLImageElement>('.preview-hi');
+      if (image?.complete && image.naturalWidth > 0) {
+        loadTracker.settle('base', baseLoadToken, true);
+      }
+    }
+  });
+
+  $effect(() => {
+    const entry = current;
+    const requestPath = entryPath;
+    const token = ++pageToken;
+    if (!entry || !isImagePreview) {
+      page = 0;
+      pageCount = 0;
+      return;
+    }
+    void api
+      .properties(root, requestPath)
+      .then((value) => {
+        if (token !== pageToken) return;
+        pageCount = value.image?.pages ?? 1;
+        animated = value.image?.animated === true;
+        rotatable = value.image?.rotatable === true;
+        hasAlpha = value.image?.has_alpha === true;
+        page = 0;
+      })
+      .catch(() => {
+        if (token !== pageToken) return;
+        pageCount = 1;
+        page = 0;
+      });
+  });
+
+  $effect(() => {
+    const stage = stageEl;
+    if (!stage) return;
+    let lastWidth = stage.clientWidth;
+    let lastHeight = stage.clientHeight;
+    let lastFrameWidth = frameEl?.offsetWidth ?? 0;
+    let scheduled = 0;
+    const apply = () => {
+      scheduled = 0;
+      const width = stage.clientWidth;
+      const height = stage.clientHeight;
+      const nextFrameWidth = frameEl?.offsetWidth ?? lastFrameWidth;
+      if (
+        lastFrameWidth > 0 &&
+        Math.abs(nextFrameWidth - lastFrameWidth) > 0.5 &&
+        zoom > 1.01 &&
+        !mobile &&
+        !dragging &&
+        !pinching
+      ) {
+        const scale = lastFrameWidth / nextFrameWidth;
+        const nextZoom =
+          actualSize && naturalWidth > 0 ? naturalWidth / nextFrameWidth : zoom * scale;
+        const zoomScale = nextZoom / zoom;
+        clearCropForZoom();
+        zoom = nextZoom;
+        offsetX *= zoomScale;
+        offsetY *= zoomScale;
+      }
+      if (width !== lastWidth || height !== lastHeight) layoutVersion += 1;
+      lastWidth = width;
+      lastHeight = height;
+      lastFrameWidth = nextFrameWidth;
+    };
+    const observer = new ResizeObserver(() => {
+      if (scheduled) cancelAnimationFrame(scheduled);
+      scheduled = requestAnimationFrame(apply);
+    });
+    observer.observe(stage);
+    return () => {
+      observer.disconnect();
+      if (scheduled) cancelAnimationFrame(scheduled);
+    };
+  });
+
+  $effect(() => {
+    const frame = frameEl;
+    const stage = stageEl;
+    const natural = naturalWidth;
+    const ratio = frameRatio;
+    const currentZoom = zoom;
+    const panX = offsetX;
+    const panY = offsetY;
+    // The pan offset changes the visible source rectangle.
+    void panX;
+    void panY;
+    const version = rotateVersion + cropVersion;
+    const pageIndex = page;
+    const source = previewSrc;
+    const preview = previewImgEl;
+    const sourceHeight = naturalHeight;
+    const layout = layoutVersion;
+    void layout;
+    const moving = dragging || pinching;
+    cropToken += 1;
+    if (
+      !frame ||
+      !stage ||
+      !source ||
+      !canCrop ||
+      !isImagePreview ||
+      isSvgPreview ||
+      isGifPreview ||
+      panoramaActive ||
+      mobile ||
+      !natural ||
+      !ratio ||
+      !hiResLoaded ||
+      currentZoom <= 1.05 ||
+      moving ||
+      (current && /\.avif$/i.test(current.name))
+    ) {
+      loadTracker.cancel('crop', cropLoadToken);
+      if (currentZoom > 1.05 && moving && Math.abs(currentZoom - cropBaseZoom) < 0.001) {
+        // Panning keeps the current sharp crop and translates it with the
+        // frame; only the next request is deferred.
+        return;
+      }
+      cropUrl = '';
+      cropRect = null;
+      return;
+    }
+    if (cropTimer) clearTimeout(cropTimer);
+    cropTimer = setTimeout(() => {
+      cropTimer = null;
+      const frameRect = frame.getBoundingClientRect();
+      const stageRect = stage.getBoundingClientRect();
+      const naturalHeight = sourceHeight > 0 ? sourceHeight : natural / ratio;
+      if (natural <= 0 || naturalHeight <= 0) return;
+      // `object-fit: contain` can letterbox the preview inside the frame;
+      // crop from the painted image rect, not the frame box.
+      let contentLeft = frameRect.left;
+      let contentTop = frameRect.top;
+      let contentWidth = frameRect.width;
+      let contentHeight = frameRect.height;
+      if (preview && preview.naturalWidth > 0 && preview.naturalHeight > 0) {
+        const scale = Math.min(
+          frameRect.width / preview.naturalWidth,
+          frameRect.height / preview.naturalHeight,
+        );
+        contentWidth = preview.naturalWidth * scale;
+        contentHeight = preview.naturalHeight * scale;
+        contentLeft = frameRect.left + (frameRect.width - contentWidth) / 2;
+        contentTop = frameRect.top + (frameRect.height - contentHeight) / 2;
+      }
+      const left = Math.max(contentLeft, stageRect.left);
+      const right = Math.min(contentLeft + contentWidth, stageRect.right);
+      const top = Math.max(contentTop, stageRect.top);
+      const bottom = Math.min(contentTop + contentHeight, stageRect.bottom);
+      if (right - left < 8 || bottom - top < 8) return;
+      const scaleX = natural / contentWidth;
+      const scaleY = naturalHeight / contentHeight;
+      const x = Math.floor((left - contentLeft) * scaleX);
+      const y = Math.floor((top - contentTop) * scaleY);
+      const w = Math.ceil((right - left) * scaleX);
+      const h = Math.ceil((bottom - top) * scaleY);
+      if (w < 8 || h < 8) return;
+      const dpr = window.devicePixelRatio || 1;
+      // Keep the crop at screen density. When the zoom cap leaves the visible
+      // source region wider than the viewport, this goes below 1 instead of
+      // asking the server for a crop above its output limit.
+      const scale = Math.min(4, Math.max(0.05, ((right - left) * dpr) / w));
+      const url = api.cropUrl(root, entryPath, x, y, w, h, scale, version, pageIndex, !mobile);
+      if (!mobile && currentZoom > 1.05) startTilePolling();
+      if (url === cropUrl && cropRect) return;
+      const token = ++cropToken;
+      const loadToken = loadTracker.begin('crop');
+      cropLoadToken = loadToken;
+      const image = new Image();
+      image.onload = () => {
+        if (token !== cropToken) return;
+        loadTracker.settle('crop', loadToken, true);
+        cropRect = {
+          left: left - stageRect.left,
+          top: top - stageRect.top,
+          width: right - left,
+          height: bottom - top,
+        };
+        cropBaseOffsetX = offsetX;
+        cropBaseOffsetY = offsetY;
+        cropBaseZoom = zoom;
+        cropUrl = url;
+      };
+      image.onerror = () => {
+        if (token !== cropToken) return;
+        loadTracker.cancel('crop', loadToken);
+        cropUrl = '';
+        cropRect = null;
+      };
+      image.src = url;
+    }, 250);
+    return () => {
+      if (cropTimer) {
+        clearTimeout(cropTimer);
+        cropTimer = null;
+      }
+    };
+  });
 
   $effect(() => {
     const entry = current;
@@ -270,7 +557,11 @@
   }
 
   function preparePreview(entry: Entry | undefined): void {
+    stopTilePolling();
+    tileNotice = '';
+    cropVersion += 1;
     prepareToken += 1;
+    trackedPreviewSource = '';
     const token = prepareToken;
     clearSizeTimer();
     clearBlurTimers();
@@ -283,9 +574,16 @@
     frameRatio = 1;
     actualSize = false;
     showOriginal = false;
+    inverted = false;
+    animated = false;
+    rotatable = false;
+    hasAlpha = false;
     imageFallback = false;
     previewFailed = false;
     failureText = '';
+    panoramaActive = false;
+    panoramaDismissed = false;
+    rotateError = '';
     hiResLoaded = false;
     originalReady = false;
     originalLoading = false;
@@ -320,6 +618,13 @@
       if (token !== prepareToken) return;
       clearSizeTimer();
       sizeResolved = true;
+      if (frameReady && infoWidth > 0 && infoHeight > 0) {
+        const infoRatio = infoWidth / infoHeight;
+        if (Math.abs(infoRatio / frameRatio - 1) <= 0.02) {
+          naturalWidth = infoWidth;
+          naturalHeight = infoHeight;
+        }
+      }
       maybeRevealFrame();
     };
     if (root > 0) {
@@ -327,8 +632,8 @@
         .imageInfo(root, entryPath)
         .then((info) => {
           if (token !== prepareToken) return;
-          infoWidth = info.width ?? 0;
-          infoHeight = info.height ?? 0;
+          infoWidth = info.display_width ?? info.width ?? 0;
+          infoHeight = info.display_height ?? info.height ?? 0;
           finishSize();
         })
         .catch(() => finishSize());
@@ -338,13 +643,34 @@
     }
   }
 
+  function isPanoramaRatio(ratio: number): boolean {
+    return ratio >= 1.94 && ratio <= 2.06;
+  }
+
   function maybeRevealFrame(): void {
-    if (frameReady || !blurImageLoaded || !sizeResolved) return;
+    if (frameReady || !sizeResolved) return;
+    if (!blurImageLoaded && !hiResLoaded) return;
+    const infoRatio = infoWidth > 0 && infoHeight > 0 ? infoWidth / infoHeight : 0;
+    if (Math.abs(frameRatio - 1) < 0.001 && infoRatio > 0 && Math.abs(infoRatio - 1) > 0.01) {
+      frameRatio = infoRatio;
+    }
+    const ratioMatchesFrame = infoRatio > 0 && Math.abs(infoRatio / frameRatio - 1) <= 0.02;
+    if (
+      autoPanorama &&
+      !panoramaDismissed &&
+      !panoramaActive &&
+      !isSvgPreview &&
+      !isGifPreview &&
+      isPanoramaRatio(ratioMatchesFrame ? infoRatio : frameRatio)
+    ) {
+      enterPanorama();
+      return;
+    }
     if (infoWidth > 0 && infoHeight > 0) {
-      const infoRatio = infoWidth / infoHeight;
       // EXIF rotation can make the header ratio differ from the rendered
       // thumbnail. Only apply the natural-size cap when both agree.
-      naturalWidth = Math.abs(infoRatio / frameRatio - 1) <= 0.02 ? infoWidth : 0;
+      naturalWidth = ratioMatchesFrame ? infoWidth : 0;
+      naturalHeight = ratioMatchesFrame ? infoHeight : 0;
     }
     if (blurSourceImage) drawBlurredThumb(blurSourceImage);
     frameReady = true;
@@ -400,17 +726,7 @@
     );
     paddedContext.drawImage(image, 0, 0, 1, 1, 0, 0, pad, pad);
     paddedContext.drawImage(image, sourceWidth - 1, 0, 1, 1, pad + baseWidth, 0, pad, pad);
-    paddedContext.drawImage(
-      image,
-      0,
-      sourceHeight - 1,
-      1,
-      1,
-      0,
-      pad + baseHeight,
-      pad,
-      pad,
-    );
+    paddedContext.drawImage(image, 0, sourceHeight - 1, 1, 1, 0, pad + baseHeight, pad, pad);
     paddedContext.drawImage(
       image,
       sourceWidth - 1,
@@ -438,17 +754,47 @@
 
   function handleHiResLoad(event: Event): void {
     const image = event.currentTarget as HTMLImageElement;
+    if (image.getAttribute('src') !== previewSrc) return;
+    loadTracker.settle('base', baseLoadToken, true);
     if (isSvgPreview) {
       if (image.naturalWidth > 0 && image.naturalHeight > 0) {
         frameRatio = image.naturalWidth / image.naturalHeight;
         naturalWidth = image.naturalWidth;
+        naturalHeight = image.naturalHeight;
       }
       frameReady = true;
     } else if (image.naturalWidth > 0 && image.naturalHeight > 0) {
-      if (!blurImageLoaded) frameRatio = image.naturalWidth / image.naturalHeight;
-      if (naturalWidth === 0) naturalWidth = image.naturalWidth;
+      const imageRatio = image.naturalWidth / image.naturalHeight;
+      if (
+        !blurImageLoaded ||
+        (Math.abs(frameRatio - 1) < 0.001 && Math.abs(imageRatio - 1) > 0.01)
+      ) {
+        frameRatio = imageRatio;
+      }
+      if (naturalWidth === 0) {
+        naturalWidth = image.naturalWidth;
+        naturalHeight = image.naturalHeight;
+      } else if (naturalHeight === 0) {
+        naturalHeight = Math.max(
+          1,
+          Math.round((naturalWidth * image.naturalHeight) / Math.max(1, image.naturalWidth)),
+        );
+      }
     }
     hiResLoaded = true;
+    maybeRevealFrame();
+    if (
+      autoPanorama &&
+      !panoramaDismissed &&
+      !isSvgPreview &&
+      !isGifPreview &&
+      !panoramaActive &&
+      image.naturalWidth > 0 &&
+      image.naturalHeight > 0
+    ) {
+      const ratio = image.naturalWidth / image.naturalHeight;
+      if (isPanoramaRatio(ratio)) enterPanorama();
+    }
     clearBlurTimers();
     if (isSvgPreview) {
       blurPhase = 'hidden';
@@ -466,7 +812,10 @@
     }, 220);
   }
 
-  function handleHiResError(): void {
+  function handleHiResError(event: Event): void {
+    const image = event.currentTarget as HTMLImageElement;
+    if (image.getAttribute('src') !== previewSrc) return;
+    loadTracker.fail('base', baseLoadToken);
     clearBlurTimers();
     hiResLoaded = false;
     blurPhase = 'visible';
@@ -474,11 +823,88 @@
       previewFailed = true;
       failureText = t($language, '无法显示该图片');
     } else {
+      // The thumbnail failed; let the original download have a chance. The
+      // status mark keeps loading until that attempt settles.
       imageFallback = true;
     }
   }
 
+  function toggleDetails(): void {
+    detailsOpen = !detailsOpen;
+    try {
+      localStorage.setItem('filehub.preview.details', detailsOpen ? '1' : '0');
+    } catch (error) {
+      console.warn('could not persist lightbox details preference', error);
+    }
+  }
+
+  function exitPanorama(): void {
+    loadTracker.cancel('pano', panoramaLoadToken);
+    panoramaActive = false;
+    panoramaDismissed = true;
+  }
+
+  function enterPanorama(): void {
+    panoramaDismissed = false;
+    panoramaLoadToken = loadTracker.begin('pano');
+    panoramaActive = true;
+  }
+
+  function togglePanorama(): void {
+    if (panoramaActive) {
+      exitPanorama();
+    } else {
+      enterPanorama();
+    }
+  }
+
+  async function rotateImage(direction: 'cw' | 'ccw'): Promise<void> {
+    if (!current || !canRotateCurrent || rotateBusy || !csrf) return;
+    rotateBusy = true;
+    rotateError = '';
+    rotateLoadToken = loadTracker.begin('rotate');
+    try {
+      await api.rotateImage(root, entryPath, direction, csrf);
+      rotateVersion += 1;
+      resetTransform();
+      showOriginal = false;
+      originalReady = false;
+      loadTracker.settle('rotate', rotateLoadToken, true);
+    } catch (error) {
+      loadTracker.fail('rotate', rotateLoadToken);
+      rotateError = error instanceof Error ? error.message : t($language, '旋转失败');
+    } finally {
+      rotateBusy = false;
+    }
+  }
+
+  function changePage(delta: number): void {
+    if (pageCount <= 1) return;
+    const next = Math.min(pageCount - 1, Math.max(0, page + delta));
+    if (next === page) return;
+    page = next;
+    resetView();
+  }
+
+  function stopZoomAnimation(): void {
+    if (zoomAnimationTimer) {
+      clearTimeout(zoomAnimationTimer);
+      zoomAnimationTimer = null;
+    }
+    zoomAnimating = false;
+  }
+
+  function startZoomAnimation(): void {
+    zoomAnimating = true;
+    if (zoomAnimationTimer) clearTimeout(zoomAnimationTimer);
+    zoomAnimationTimer = setTimeout(() => {
+      zoomAnimating = false;
+      zoomAnimationTimer = null;
+    }, 320);
+  }
+
   function resetTransform(): void {
+    stopZoomAnimation();
     zoom = 1;
     offsetX = 0;
     offsetY = 0;
@@ -487,7 +913,20 @@
     dragging = false;
   }
 
+  function clearCropForZoom(): void {
+    if (!cropRect && !cropUrl) return;
+    cropRect = null;
+    cropUrl = '';
+    cropToken += 1;
+  }
+
   function resetView(): void {
+    loadTracker.reset();
+    panoramaActive = false;
+    cropUrl = '';
+    cropRect = null;
+    cropBaseZoom = 1;
+    cropToken += 1;
     clearBlurTimers();
     resetTransform();
     showOriginal = false;
@@ -499,24 +938,40 @@
     originalLoading = false;
     blurPhase = 'visible';
     naturalWidth = 0;
+    naturalHeight = 0;
     frameReady = false;
   }
 
-  function toggleActualSize(): void {
+  function toggleActualSize(point?: { clientX: number; clientY: number }): void {
     if (!isImagePreview) return;
     if (actualSize) {
-      resetTransform();
+      startZoomAnimation();
+      clearCropForZoom();
+      offsetX = 0;
+      offsetY = 0;
+      zoom = 1;
+      actualSize = false;
+      stopTilePolling();
+      tileNotice = '';
       return;
     }
     const frame = frameEl;
     const layoutWidth = frame?.offsetWidth ?? 0;
     if (!frame || layoutWidth <= 0 || naturalWidth <= 0) return;
-    const target = naturalWidth / layoutWidth;
+    const target = Math.max(1, naturalWidth / layoutWidth);
     if (target <= 1.01) return;
-    zoom = Math.min(8, target);
-    offsetX = 0;
-    offsetY = 0;
+    const rect = frame.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    // Keep the double-clicked point under the cursor when zooming in.
+    const ratio = target / Math.max(zoom, 0.0001);
+    startZoomAnimation();
+    clearCropForZoom();
+    offsetX = point ? offsetX + (point.clientX - centerX - offsetX) * (1 - ratio) : 0;
+    offsetY = point ? offsetY + (point.clientY - centerY - offsetY) * (1 - ratio) : 0;
+    zoom = target;
     actualSize = true;
+    startTilePolling();
   }
 
   function toggleOriginal(): void {
@@ -525,15 +980,22 @@
     // blanks the frame while the original is still loading.
     showOriginal = !showOriginal;
     originalLoading = showOriginal && !originalReady;
+    if (showOriginal && !originalReady) {
+      originalLoadToken = loadTracker.begin('original');
+    } else {
+      loadTracker.cancel('original', originalLoadToken);
+    }
   }
 
   function handleOriginalLoad(): void {
     originalLoading = false;
     originalReady = true;
+    loadTracker.settle('original', originalLoadToken, true);
   }
 
   function handleOriginalError(): void {
     originalLoading = false;
+    loadTracker.fail('original', originalLoadToken);
     if (showOriginal) {
       previewFailed = true;
       failureText = t($language, '无法显示该图片');
@@ -576,13 +1038,23 @@
   let touchStartX = 0;
   let touchStartY = 0;
   let mobile = $state(false);
+  let showOriginalControl = $derived(
+    isImagePreview &&
+      !isSvgPreview &&
+      !isGifPreview &&
+      (!canCrop || mobile || /\.avif$/i.test(current?.name ?? '')),
+  );
+
   let chromeHidden = $state(false);
   let tapTimer: number | null = null;
   let lastTap = 0;
+  let lastTapX = 0;
+  let lastTapY = 0;
   let frameEl = $state<HTMLElement | null>(null);
+  let stageEl = $state<HTMLElement | null>(null);
   let pinchCenterX = 0;
   let pinchCenterY = 0;
-  let pinching = false;
+  let pinching = $state(false);
   let pinchStartDistance = 0;
   let pinchStartZoom = 1;
   let pinchStartOffsetX = 0;
@@ -602,7 +1074,20 @@
   }
 
   onMount(() => {
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = previous;
+    };
+  });
+
+  onMount(() => {
     mobile = window.matchMedia('(pointer: coarse)').matches;
+    try {
+      detailsOpen = localStorage.getItem('filehub.preview.details') === '1';
+    } catch (error) {
+      console.warn('could not read lightbox details preference', error);
+    }
   });
 
   onMount(() => {
@@ -639,7 +1124,8 @@
     };
   });
 
-  function onStageClick(): void {
+  function onStageClick(event?: MouseEvent): void {
+    if (panoramaActive) return;
     if (!mobile) {
       if (dragged) {
         dragged = false;
@@ -659,13 +1145,12 @@
         tapTimer = null;
       }
       lastTap = 0;
-      chromeHidden = true;
-      zoom = zoom > 1.01 ? 1 : 1.5;
-      offsetX = 0;
-      offsetY = 0;
+      toggleActualSize({ clientX: lastTapX, clientY: lastTapY });
       return;
     }
     lastTap = now;
+    lastTapX = event?.clientX ?? 0;
+    lastTapY = event?.clientY ?? 0;
     if (tapTimer) window.clearTimeout(tapTimer);
     tapTimer = window.setTimeout(() => {
       tapTimer = null;
@@ -675,7 +1160,7 @@
   }
 
   function onTouchStart(event: TouchEvent): void {
-    if (!isImagePreview) return;
+    if (!isImagePreview || panoramaActive) return;
     if (event.touches.length === 2) {
       const metrics = pinchMetrics(event.touches);
       const rect = frameEl?.getBoundingClientRect();
@@ -705,18 +1190,23 @@
   }
 
   function onTouchMove(event: TouchEvent): void {
-    if (!isImagePreview || !pinching || event.touches.length !== 2) return;
+    if (!isImagePreview || panoramaActive || !pinching || event.touches.length !== 2) return;
     event.preventDefault();
+    stopZoomAnimation();
     const metrics = pinchMetrics(event.touches);
+    const maxZoom = Math.max(8, naturalWidth / Math.max(1, frameEl?.offsetWidth ?? 1));
     const target = Math.min(
-      8,
+      maxZoom,
       Math.max(0.2, pinchStartZoom * (metrics.distance / pinchStartDistance)),
     );
+    if (Math.abs(target - zoom) > 0.0001) clearCropForZoom();
     const ratio = target / pinchStartZoom;
     zoom = target;
     actualSize = false;
-    offsetX = metrics.midX - pinchCenterX - (pinchStartMidX - pinchCenterX - pinchStartOffsetX) * ratio;
-    offsetY = metrics.midY - pinchCenterY - (pinchStartMidY - pinchCenterY - pinchStartOffsetY) * ratio;
+    offsetX =
+      metrics.midX - pinchCenterX - (pinchStartMidX - pinchCenterX - pinchStartOffsetX) * ratio;
+    offsetY =
+      metrics.midY - pinchCenterY - (pinchStartMidY - pinchCenterY - pinchStartOffsetY) * ratio;
   }
 
   function onTouchEnd(event: TouchEvent): void {
@@ -752,6 +1242,8 @@
   }
 
   function startDrag(event: PointerEvent): void {
+    if (panoramaActive) return;
+    stopZoomAnimation();
     // Side buttons are navigation, not a drag gesture.
     if (event.button !== 0) return;
     event.preventDefault();
@@ -777,11 +1269,53 @@
   function onKeydown(event: KeyboardEvent): void {
     const mediaTarget =
       event.target instanceof HTMLVideoElement || event.target instanceof HTMLAudioElement;
+    const typing =
+      event.target instanceof HTMLElement &&
+      (event.target.tagName === 'INPUT' ||
+        event.target.tagName === 'TEXTAREA' ||
+        event.target.tagName === 'SELECT' ||
+        event.target.isContentEditable);
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'i') {
+      event.preventDefault();
+      inverted = !inverted;
+      return;
+    }
+    if (panoramaActive) {
+      if (event.key === 'Escape' || event.key === 'p' || event.key === 'P') {
+        event.preventDefault();
+        exitPanorama();
+      }
+      return;
+    }
+    if ((event.key === 'i' || event.key === 'I') && !typing && !mediaTarget) {
+      event.preventDefault();
+      toggleDetails();
+      return;
+    }
     if (event.key === 'Escape') {
       // Let the browser leave native video fullscreen on the first Escape.
       if (document.fullscreenElement) return;
       event.preventDefault();
+      if (detailsOpen) {
+        detailsOpen = false;
+        try {
+          localStorage.setItem('filehub.preview.details', '0');
+        } catch (error) {
+          console.warn('could not persist lightbox details preference', error);
+        }
+        return;
+      }
       onClose();
+      return;
+    }
+    if ((event.key === 'PageUp' || event.key === 'PageDown') && pageCount > 1 && !typing) {
+      event.preventDefault();
+      changePage(event.key === 'PageUp' ? -1 : 1);
+      return;
+    }
+    if ((event.key === 'r' || event.key === 'R') && canRotateCurrent && !typing && !mediaTarget) {
+      event.preventDefault();
+      void rotateImage(event.shiftKey ? 'ccw' : 'cw');
       return;
     }
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
@@ -798,11 +1332,14 @@
   }
 
   function zoomBy(event: WheelEvent): void {
-    if (!isImagePreview) return;
+    if (!isImagePreview || panoramaActive) return;
     event.preventDefault();
+    stopZoomAnimation();
     const factor = event.deltaY < 0 ? 1.15 : 0.87;
-    const next = Math.min(8, Math.max(0.2, zoom * factor));
+    const maxZoom = Math.max(8, naturalWidth / Math.max(1, frameEl?.offsetWidth ?? 1));
+    const next = Math.min(maxZoom, Math.max(0.2, zoom * factor));
     if (Math.abs(next - zoom) < 0.0001) return;
+    clearCropForZoom();
     const frame = frameEl;
     if (frame) {
       // `getBoundingClientRect()` includes the current translate, so recover
@@ -812,13 +1349,65 @@
       const centerX = rect.left + rect.width / 2 - offsetX;
       const centerY = rect.top + rect.height / 2 - offsetY;
       const ratio = next / zoom;
-      offsetX =
-        event.clientX - centerX - (event.clientX - centerX - offsetX) * ratio;
-      offsetY =
-        event.clientY - centerY - (event.clientY - centerY - offsetY) * ratio;
+      offsetX = event.clientX - centerX - (event.clientX - centerX - offsetX) * ratio;
+      offsetY = event.clientY - centerY - (event.clientY - centerY - offsetY) * ratio;
     }
     zoom = next;
     actualSize = false;
+    if (next > 1.05) startTilePolling();
+  }
+
+  function stopTilePolling(): void {
+    tilePollToken += 1;
+    tilePolling = false;
+    tilePollDone = false;
+    if (tilePollTimer) {
+      clearTimeout(tilePollTimer);
+      tilePollTimer = null;
+    }
+  }
+
+  function startTilePolling(): void {
+    if (mobile || tilePolling || tilePollDone || !current || !isImagePreview) return;
+    tilePolling = true;
+    const token = ++tilePollToken;
+    const requestRoot = root;
+    const requestPath = entryPath;
+    const requestPage = page;
+    const tick = async (): Promise<void> => {
+      if (token !== tilePollToken) return;
+      try {
+        const state = await api.tileStatus(requestRoot, requestPath, requestPage, true);
+        if (token !== tilePollToken) return;
+        if (state.ready) {
+          tilePolling = false;
+          tilePollDone = true;
+          tileNotice = '';
+          cropVersion += 1;
+          return;
+        }
+        if (state.state === 'building' || state.state === 'missing') {
+          tileNotice = 'building';
+        } else if (state.state === 'deferred') {
+          tileNotice = 'deferred';
+        } else if (state.state === 'failed') {
+          tilePolling = false;
+          tilePollDone = true;
+          tileNotice = 'failed';
+          return;
+        } else {
+          tilePolling = false;
+          tilePollDone = true;
+          tileNotice = '';
+          return;
+        }
+        tilePollTimer = setTimeout(() => void tick(), 1200);
+      } catch {
+        if (token !== tilePollToken) return;
+        tilePollTimer = setTimeout(() => void tick(), 2500);
+      }
+    };
+    void tick();
   }
 
   function isVideo(name: string): boolean {
@@ -844,20 +1433,27 @@
   class="lightbox"
   class:mobile
   class:media-nav={isMediaDocument}
+  class:details-open={detailsOpen}
   class:chrome-hidden={chromeHidden}
+  class:inverted
+  data-load-phase={loadTracker.phase}
+  data-load-visible={loadTracker.visible}
   role="presentation"
   onclick={onClose}
 >
-  {#if mobile && current}
-    <div
-      class="lightbox-blur"
-      style={`background-image:url("${thumbSrcFor?.(current) ?? previewSrc}")`}
-      aria-hidden="true"
-    ></div>
+  {#if tileNotice === 'building' || tileNotice === 'deferred' || tileNotice === 'failed'}
+    <TileCacheNotice state={tileNotice} />
   {/if}
   <header class="lightbox-bar" role="presentation" onclick={(event) => event.stopPropagation()}>
     <strong class="lightbox-title"><FileName name={current?.name ?? ''} /></strong>
     <div class="lightbox-actions">
+      {#if loadTracker.visible || loadTracker.success || loadTracker.error}
+        <PreviewLoadMark
+          visible={loadTracker.visible}
+          success={loadTracker.success}
+          error={loadTracker.error}
+        />
+      {/if}
       {#if current}
         {#if onShare}
           <button
@@ -878,7 +1474,7 @@
             class:active={actualSize}
             aria-label={actualSize ? t($language, '适应窗口') : t($language, '100% 实际大小')}
             title={actualSize ? t($language, '适应窗口') : t($language, '100% 实际大小')}
-            onclick={toggleActualSize}
+            onclick={() => toggleActualSize()}
           >
             <Icon name="search" size={20} />
           </button>
@@ -894,7 +1490,7 @@
             <Icon name="pencil" size={20} />
           </button>
         {/if}
-        {#if isImagePreview && !isSvgPreview && !isGifPreview}
+        {#if showOriginalControl}
           <button
             type="button"
             class="lightbox-icon"
@@ -924,17 +1520,80 @@
         >
           <Icon name="download" size={20} />
         </a>
-        {#if onDetails}
+        {#if panoramaAvailable}
+          <button
+            type="button"
+            class="lightbox-icon panorama-toggle"
+            class:active={panoramaActive}
+            aria-label={t($language, '全景')}
+            title={t($language, '全景')}
+            aria-pressed={panoramaActive}
+            onclick={(event) => {
+              event.stopPropagation();
+              togglePanorama();
+            }}
+          >
+            360°
+          </button>
+        {/if}
+        {#if pageCount > 1}
+          <span class="page-indicator">{page + 1} / {pageCount}</span>
           <button
             type="button"
             class="lightbox-icon"
-            aria-label={t($language, '详情')}
-            title={t($language, '详情')}
-            onclick={() => onDetails?.(current)}
+            aria-label={t($language, '上一页')}
+            title={t($language, '上一页')}
+            disabled={page <= 0}
+            onclick={(event) => {
+              event.stopPropagation();
+              changePage(-1);
+            }}
           >
-            <Icon name="info" size={20} />
+            <Icon name="chevron-left" size={20} />
+          </button>
+          <button
+            type="button"
+            class="lightbox-icon"
+            aria-label={t($language, '下一页')}
+            title={t($language, '下一页')}
+            disabled={page >= pageCount - 1}
+            onclick={(event) => {
+              event.stopPropagation();
+              changePage(1);
+            }}
+          >
+            <Icon name="chevron-right" size={20} />
           </button>
         {/if}
+        {#if canRotateCurrent}
+          <button
+            type="button"
+            class="lightbox-icon"
+            aria-label={t($language, '旋转')}
+            title={t($language, '旋转（Shift 反向）')}
+            disabled={rotateBusy}
+            onclick={(event) => {
+              event.stopPropagation();
+              void rotateImage(event.shiftKey ? 'ccw' : 'cw');
+            }}
+          >
+            <Icon name="rotate-cw" size={20} />
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="lightbox-icon"
+          class:active={detailsOpen}
+          aria-label={t($language, '详情')}
+          title={t($language, '详情')}
+          aria-pressed={detailsOpen}
+          onclick={(event) => {
+            event.stopPropagation();
+            toggleDetails();
+          }}
+        >
+          <Icon name="info" size={20} />
+        </button>
         {#if onDelete}
           <button
             type="button"
@@ -958,6 +1617,7 @@
         <Icon name="close" size={22} />
       </button>
     </div>
+    {#if rotateError}<span class="rotate-error">{rotateError}</span>{/if}
   </header>
 
   <button
@@ -991,6 +1651,7 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="lightbox-stage"
+    bind:this={stageEl}
     ontouchstart={onTouchStart}
     ontouchmove={onTouchMove}
     ontouchend={onTouchEnd}
@@ -998,13 +1659,14 @@
     role="presentation"
     onclick={(event) => {
       event.stopPropagation();
-      onStageClick();
+      onStageClick(event);
     }}
     onwheel={zoomBy}
   >
     {#if current}
       {#if isVideo(current.name)}
         <video
+          bind:this={videoEl}
           src={playUrl}
           controls
           autoplay
@@ -1014,7 +1676,11 @@
           onvolumechange={rememberVideoVolume}><track kind="captions" /></video
         >
         {#if csrf && warningTrack && !warningTrack.supported}
-          <div class="audio-warning" role="presentation" onclick={(event) => event.stopPropagation()}>
+          <div
+            class="audio-warning"
+            role="presentation"
+            onclick={(event) => event.stopPropagation()}
+          >
             <span
               >{t($language, '默认音轨 {codec} 浏览器无法播放声音。', {
                 codec: warningTrack.codec.toUpperCase(),
@@ -1040,12 +1706,23 @@
             >{t($language, '下载原图')}</a
           >
         </div>
+      {:else if panoramaActive && previewSrc}
+        <div class="panorama-shell">
+          <PanoramaViewer
+            src={panoramaSrc || previewSrc}
+            alt={current.name}
+            onExit={exitPanorama}
+            onLoad={() => loadTracker.settle('pano', panoramaLoadToken, true)}
+          />
+        </div>
       {:else}
         <div
           class="preview-frame"
           bind:this={frameEl}
           class:ready={frameReady}
           class:natural={naturalWidth > 0 && !isSvgPreview}
+          class:alpha-fit={hasAlpha && /\.png$/i.test(current?.name ?? '')}
+          class:zoom-animating={zoomAnimating}
           style={`--ratio:${frameRatio};--natural:${naturalWidth}px;transform:translate(${offsetX}px, ${offsetY}px) scale(${zoom})`}
         >
           {#if !isSvgPreview}
@@ -1060,14 +1737,20 @@
           {/if}
           {#if previewSrc}
             <img
+              bind:this={previewImgEl}
               class="preview-hi"
               class:loaded={hiResLoaded}
               src={previewSrc}
               alt={current.name}
               onclick={(event) => {
                 event.stopPropagation();
-                if (mobile) onStageClick();
+                if (mobile) onStageClick(event);
                 else if (dragged) dragged = false;
+              }}
+              ondblclick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                toggleActualSize({ clientX: event.clientX, clientY: event.clientY });
               }}
               onpointerdown={startDrag}
               onpointerup={endDrag}
@@ -1089,9 +1772,33 @@
           {/if}
         </div>
       {/if}
+      {#if cropUrl && isImagePreview && !isSvgPreview && !isGifPreview}
+        <img class="preview-crop" style={cropStyle} src={cropUrl} alt="" aria-hidden="true" />
+      {/if}
     {/if}
   </div>
 
+  {#if current && !(mobile && detailsOpen)}
+    <LightboxFilmstrip
+      {root}
+      path={currentPath}
+      {items}
+      {index}
+      {onIndexChange}
+      rightInset={detailsOpen && !mobile ? 320 : 0}
+    />
+  {/if}
+
+  {#if current}
+    <LightboxDetails
+      {root}
+      path={entryPath}
+      entry={current}
+      open={detailsOpen}
+      {previewSrc}
+      video={videoEl}
+    />
+  {/if}
 </div>
 
 <style>
@@ -1099,6 +1806,22 @@
     display: flex;
     align-items: center;
     gap: 4px;
+  }
+
+  .page-indicator {
+    padding: 0 4px;
+    color: rgb(255 255 255 / 62%);
+    font-size: var(--fs-11);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .rotate-error {
+    max-width: 30vw;
+    overflow: hidden;
+    color: var(--danger);
+    font-size: var(--fs-11);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .lightbox-icon {
@@ -1245,19 +1968,8 @@
     z-index: 80;
     display: flex;
     flex-direction: column;
-    background: rgb(0 0 0);
+    background: rgb(8 8 10 / 90%);
     color: var(--lightbox-fg);
-  }
-
-  .lightbox-blur {
-    position: absolute;
-    inset: -12%;
-    z-index: 0;
-    background-position: center;
-    background-size: cover;
-    filter: blur(32px) brightness(0.55);
-    transform: scale(1.08);
-    pointer-events: none;
   }
 
   .lightbox-bar,
@@ -1286,6 +1998,11 @@
     border-radius: 0;
   }
 
+  .lightbox.mobile .preview-frame.alpha-fit {
+    width: 50vw;
+    max-width: 50vw;
+  }
+
   .lightbox.mobile .preview-frame .preview-hi {
     width: 100%;
     max-width: none;
@@ -1303,18 +2020,15 @@
     align-items: center;
     gap: 12px;
     padding: 14px 18px 54px;
-    background: linear-gradient(
-      180deg,
-      rgb(0 0 0 / 94%) 0%,
-      rgb(0 0 0 / 62%) 52%,
-      transparent 100%
-    );
+    background: linear-gradient(180deg, rgb(0 0 0 / 30%), transparent);
     color: var(--lightbox-fg);
+    text-shadow: 0 1px 2px rgb(0 0 0 / 75%);
     pointer-events: none;
   }
 
   .lightbox-title {
     overflow: hidden;
+    max-width: 50vw;
     min-width: 0;
     flex: 1;
     font-size: var(--fs-14);
@@ -1325,6 +2039,7 @@
 
   .lightbox-actions {
     flex: 0 0 auto;
+    margin-left: auto;
     pointer-events: auto;
   }
 
@@ -1350,30 +2065,116 @@
     display: grid;
     flex: 1;
     min-height: 0;
-    overflow: auto;
+    overflow: hidden;
     place-items: center;
     padding: 18px;
+  }
+
+  .panorama-shell {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+  }
+
+  .panorama-toggle {
+    width: auto;
+    min-width: 42px;
+    padding: 0 6px;
+    font-size: var(--fs-11);
+    font-weight: 600;
+  }
+
+  .lightbox.details-open .lightbox-stage {
+    margin-right: 320px;
+    padding-right: 0;
+    padding-left: 0;
+  }
+
+  .lightbox.details-open .lightbox-nav-button.next {
+    right: 320px;
+  }
+
+  .lightbox-stage .preview-crop {
+    position: absolute;
+    z-index: 2;
+    max-width: none;
+    max-height: none;
+    background: #000;
+    cursor: default;
+    object-fit: fill;
+    pointer-events: none;
+  }
+
+  @media (max-width: 760px) {
+    .lightbox.details-open .lightbox-stage {
+      margin-right: 0;
+      padding-right: 18px;
+      padding-left: 18px;
+      padding-bottom: 46vh;
+    }
+
+    .lightbox.details-open .lightbox-nav-button.next {
+      right: 18px;
+    }
+
+    .lightbox.details-open .panorama-shell {
+      bottom: 45vh;
+    }
+  }
+
+  .lightbox.inverted .preview-hi,
+  .lightbox.inverted .preview-crop,
+  .lightbox.inverted .preview-original,
+  .lightbox.inverted .preview-blur,
+  .lightbox.inverted :global(.panorama-viewer canvas),
+  .lightbox.inverted :global(.panorama-viewer .fallback-image) {
+    filter: invert(1);
+  }
+
+  .lightbox.inverted .preview-blur.fallback-blur {
+    filter: invert(1) blur(18px);
   }
 
   .preview-frame {
     position: relative;
     display: block;
-    width: min(92vw, calc(78vh * var(--ratio, 1)));
-    max-width: 92vw;
+    width: min(100%, calc(78vh * var(--ratio, 1)));
+    max-width: 100%;
     max-height: 78vh;
     aspect-ratio: var(--ratio, 1);
     overflow: hidden;
+    background-color: transparent;
     cursor: grab;
     transform-origin: center;
     visibility: hidden;
   }
 
   .preview-frame.natural {
-    width: min(92vw, calc(78vh * var(--ratio, 1)), var(--natural, 100vw));
+    width: min(100%, calc(78vh * var(--ratio, 1)), var(--natural, 100%));
+  }
+
+  .preview-frame.alpha-fit {
+    width: min(50%, calc(39vh * var(--ratio, 1)));
+    max-width: 50%;
+  }
+
+  .preview-frame.natural.alpha-fit {
+    width: min(50%, calc(39vh * var(--ratio, 1)), calc(var(--natural, 100%) * 0.5));
+    max-width: 50%;
   }
 
   .preview-frame.ready {
     visibility: visible;
+  }
+
+  .preview-frame.zoom-animating {
+    transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .preview-frame.zoom-animating {
+      transition: none;
+    }
   }
 
   .preview-frame:active {
@@ -1458,8 +2259,12 @@
   }
 
   .lightbox-stage video {
-    max-width: 92vw;
-    max-height: 78vh;
+    min-width: 0;
+    min-height: 0;
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
     object-fit: contain;
   }
 
@@ -1468,8 +2273,10 @@
   }
 
   .lightbox-document {
-    width: 92vw;
-    height: 78vh;
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
     border: 0;
     background: var(--surface);
   }

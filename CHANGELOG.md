@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.3.2 - 2026-12-11
+
+### Added
+
+- A 360° panorama viewer in the lightbox: 2:1 equirectangular images open it automatically, it auto-rotates, and a toolbar button or `P`/`Esc` toggles it. Panoramas use an 8192 px texture instead of the normal lightbox preview.
+- A persistent details panel with file dimensions, colour space, page count, EXIF camera fields and an RGB histogram. The histogram stays 2:1, and video histograms follow the playing frame.
+- A 1:1 tile cache for very large images. Progressive JPEG, large PNG and TIFF now load only the visible tiles at 100% instead of re-decoding the whole file.
+- High-resolution crops for the zoomed lightbox, double-click fit/100% with a smooth return, image rotation through EXIF Orientation, colour inversion, alpha-preserving PNG previews, and a delayed loading mark.
+- RAW files (CR2, CR3, NEF, ARW, DNG and more), ICO, multi-page TIFF and AVIF previews. AVIF requires ffmpeg.
+- CMYK and ICC-tagged JPEG/TIFF previews are converted to sRGB.
+- Large JPEGs use DCT-scaled decoding and large TIFFs stream strip by strip, with a bounded large-image worker pool.
+- A bottom filmstrip for folder navigation, capped at 70% of the available viewport, loading thumbnails outward from the current image in both directions.
+
+### Changed
+
+- The details panel reserves a real column: opening it resizes the image, video or panorama viewport and recrops the sharp 100% region. Portrait videos now fit inside the stage instead of overflowing.
+- Linux JPEG decoding uses the C libjpeg-turbo TurboJPEG API; Windows uses WIC for JPEG decoding, cropping and shell-thumbnail fallbacks.
+- Tile caches are content-addressed, 1024 px, alpha-aware, limited to 5 GiB and cleaned after 7 days without use. The trigger threshold adapts to measured decode cost and defers work when CPU or memory is low.
+- Animated PNG and WebP files play the original animation instead of a static server thumbnail.
+- Windows builds link the C runtime statically and no longer need the Visual C++ redistributable.
+- Builds fail when artifacts exceed their size budget, and the web app keeps the initial bundle under the configured gzip limit.
+
+### Fixed
+
+- Adobe CMYK/YCCK JPEG previews no longer appear inverted or nearly black.
+- Transparent PNG and RGBA TIFF previews keep their alpha channel instead of showing the hidden background.
+- Remote avatars use a stable peer/grant/owner/version identity and cannot switch to another user's image when a mount or grant identifier is reused.
+- Large TIFF pages no longer fail with decoder-limit errors.
+
+### Performance
+
+- CMYK conversion and 1:1 tile encoding run in parallel. Building a 235 MP sample cache dropped from 77 s to about 21 s on Windows and from 16 s to about 5 s on Linux, with byte-identical tiles.
+- Decoded tiles stay in a bounded 64 MB memory LRU; tile probes and the `used` timestamps are cached/throttled, so panning and status polling do less disk I/O.
+- The web entry bundle is about 47% smaller (214 KB to 113 KB gzipped); admin, shares, audit, preferences, preview, terminal and editor screens load on demand.
+- Release binaries use fat LTO and are about 8% smaller: the Linux x86_64 artifact dropped from 30 MiB to 28 MiB.
+- Large-image viewing, tile memory caching, filmstrip thumbnail scheduling, image decoding and lightbox interaction incorporate techniques learned from the Micasa project, adapted for FileHub's browser/server architecture.
+
 ## v0.3.1 - 2026-12-06
 
 ### Added

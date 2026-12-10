@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { classifyFile, extensionOf } from './fileKind';
+import { classifyFile, extensionOf, isRasterImageName } from './fileKind';
 
 describe('extensionOf', () => {
   it('takes the last dot and normalizes', () => {
@@ -24,6 +24,18 @@ describe('classifyFile', () => {
     expect(classifyFile('song.flac')).toBe('audio');
     expect(classifyFile('paper.pdf')).toBe('pdf');
     expect(classifyFile('report.psd')).toBe('binary');
+    expect(classifyFile('photo.avif')).toBe('image');
+    expect(classifyFile('icon.ico')).toBe('image');
+    expect(classifyFile('IMG_0001.CR2')).toBe('image');
+    expect(classifyFile('scan.DNG')).toBe('image');
+  });
+
+  it('recognises raster image names for the lightbox', () => {
+    expect(isRasterImageName('photo.jpeg')).toBe(true);
+    expect(isRasterImageName('photo.avif')).toBe(true);
+    expect(isRasterImageName('photo.nef')).toBe(true);
+    expect(isRasterImageName('photo.svg')).toBe(false);
+    expect(isRasterImageName('movie.mp4')).toBe(false);
   });
 
   it('keeps unknown names for probing', () => {

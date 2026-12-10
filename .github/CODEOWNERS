@@ -1,0 +1,18 @@
+# Security-sensitive paths require maintainer review.
+/src/pathresolver.rs @Llesue
+/src/auth.rs @Llesue
+/src/authz.rs @Llesue
+/src/cmdrunner.rs @Llesue
+/src/unzip.rs @Llesue
+/src/files.rs @Llesue
+/src/fsops.rs @Llesue
+/src/api.rs @Llesue
+/src/config.rs @Llesue
+/src/db.rs @Llesue
+/src/updates.rs @Llesue
+/src/platform.rs @Llesue
+/src/winindex.rs @Llesue
+/src/federation/ @Llesue
+/web/src/lib/api.ts @Llesue
+/web/src/lib/markdown.ts @Llesue
+/.github/ @Llesue

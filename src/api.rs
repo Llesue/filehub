@@ -193,7 +193,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/file", get(crate::editor::read).put(crate::editor::save))
         .route("/edit/presence", post(crate::presence::update))
         .route("/thumb", get(crate::thumbs::thumb))
+        .route("/thumb/crop", get(crate::thumbs::crop))
+        .route("/thumb/tile-status", get(crate::thumbs::tile_status))
         .route("/fs/image-info", get(crate::thumbs::image_info))
+        .route("/fs/image-rotate", post(image_rotate))
         .route("/thumb/status", get(crate::thumbs::status))
         .route("/thumb/retry", post(crate::thumbs::retry))
         .route("/thumb/cancel", post(crate::thumbs::cancel_scope))
@@ -1621,6 +1624,56 @@ async fn clear_dir_size_cache_if_needed(state: &Arc<AppState>, key: &str) {
             crate::thumbs::clear_failure_records(&cache_dir).await;
         });
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct ImageRotateRequest {
+    root: i64,
+    path: String,
+    direction: String,
+}
+
+async fn image_rotate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ImageRotateRequest>,
+) -> Result<Json<Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
+    let root = state
+        .db
+        .find_root(request.root, current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    if root.is_remote() {
+        return Err(AppError::bad_request(
+            "remote image rotation is not supported",
+        ));
+    }
+    let clockwise = match request.direction.as_str() {
+        "cw" => true,
+        "ccw" => false,
+        _ => return Err(AppError::bad_request("direction must be cw or ccw")),
+    };
+    let resolved =
+        crate::authz::resolve(&state, current.user.id, root.id, &request.path, true).await?;
+    let path = resolved.absolute.clone();
+    let relative = resolved.relative.clone();
+    tokio::task::spawn_blocking(move || crate::rotate::rotate(&path, clockwise))
+        .await
+        .map_err(|error| AppError::internal(anyhow::anyhow!("rotate task failed: {error}")))?
+        .map_err(AppError::bad_request)?;
+    state
+        .enqueue_audit(crate::db::AuditRecord {
+            user_id: Some(current.user.id),
+            action: "image_rotate".to_owned(),
+            path: Some(relative),
+            detail: Some(json!({ "direction": request.direction }).to_string()),
+            ip: auth::client_ip(&headers),
+        })
+        .await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn session_response(

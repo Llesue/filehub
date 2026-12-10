@@ -62,6 +62,8 @@ if [[ ! -f "$ROOT/web/dist/index.html" ]]; then
   exit 1
 fi
 
+"$ROOT/scripts/check-web-dist.sh" "$ROOT/web/dist"
+
 if [[ -z "$DEFAULT_JOBS" ]]; then
   read -r MEM_KB MAX_KB NPROC <<<"$(ssh "$HOST" "awk '/MemTotal/{m=\$2} END{print m}' /proc/meminfo; \
     dmesg 2>/dev/null | sed -n 's/.*Max. dynamic memory size: \([0-9]*\) MB.*/\1/p' | tail -1; \
@@ -102,6 +104,7 @@ rsync -a -e "$SSH_CMD" \
   "$ROOT/target/remote/$LOCAL_ARTIFACT"
 
 BIN="$ROOT/target/remote/$LOCAL_ARTIFACT"
+"$ROOT/scripts/check-artifact-size.sh" "$BIN" "$TARGET"
 echo "artifact: $BIN"
 if [[ "$MODE" == linux ]]; then
   chmod +x "$BIN"

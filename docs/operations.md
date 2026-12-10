@@ -361,7 +361,7 @@ sqlite3 /home/filehub/filehub.db "VACUUM INTO '/backup/filehub-$(date +%F).db'"
 - 上传 429：同一用户未完成的会话超过 `uploads.concurrency_per_user`（默认 `32`，暂停的上传也会占用会话），等待过期或取消旧上传
 - 上传支持分片续传：刷新页面后重新选择相同文件会复用服务端会话并跳过已收分片；主动取消会删除临时文件
 - 0 字节文件可以上传；Windows 文件名按 UTF-16 长度校验
-- 缩略图不显示：确认 `thumbnails.enabled`，HEIC/RAW/视频可能按设计降级为图标
+- 缩略图不显示：确认 `thumbnails.enabled`；HEIC 按设计降级为图标；无 ffmpeg 时 AVIF/视频降级为图标；RAW 需要文件内嵌的 JPEG 预览；超大 progressive JPEG / 大 PNG / 大 TIFF 首次放大时后台生成 1:1 tile 缓存；CPU 或可用内存不足时会推迟，期间仍显示预览放大；Windows 上不支持的格式会尝试系统 Shell 缩略图，未安装对应缩略图处理器时仍显示图标
 
 ## 后台任务与目录大小
 
@@ -400,6 +400,14 @@ sqlite3 /home/filehub/filehub.db "VACUUM INTO '/backup/filehub-$(date +%F).db'"
 - 搜索结果支持 `min_size`、`max_size`、`modified_after`、`modified_before`、`is_dir`、`kind`
 - 缩略图失败会写 `.fail` 负缓存标记，同一文件/尺寸不会重复解码；成功结果支持 `ETag`/`If-None-Match` 返回 304
 - `thumbnails.preview_workers`（默认 `1`）为预览大图保留独立并发；列表小图使用 `workers - preview_workers` 的通道，滚动目录不会阻塞预览。预览任务还有少量保留队列名额，避免目录缩略图占满队列后返回 503
+- 大图 1:1 tile 缓存（`thumbnails.tile_cache`，默认开启）：
+  - `tile_trigger_ms` 默认 `500`：按格式的每百万像素耗时估算超过该值才缓存；`0` 表示达到像素下限就缓存
+  - `tile_min_pixels` / `tile_max_pixels` 默认 `8MP` / `300MP`
+  - `tile_size` 默认 `1024`；不透明 tile 用 JPEG，带 alpha 的 PNG/TIFF 用 PNG
+  - 进程内最多缓存 64MB 已解码 tile，加速平移和重复 crop；只占内存，不写盘，重启即清空
+  - `tile_cache_max_bytes` 默认 `5GiB`，`tile_cache_max_age_days` 默认 `7` 天，`tile_max_file_bytes` 默认 `1GiB`
+  - `tile_ms_per_mp_progressive/tiff/png/other` 是每种格式的初始耗时估计；实际构建耗时保存在 `cache/tiles/calibration.json` 并自动校准
+  - 缓存按内容签名寻址，可跨机器预热：`filehub tiles <源文件> --cache <缓存目录>`；多页 TIFF 加 `--page`
 - `thumbnails.video_timeout_secs` 现在会真正限制 ffmpeg 抽帧时间，超时会 kill 进程
 - 索引条目按 500 条一批提交，避免单个大目录长时间持有 SQLite 写锁；数据库连接池优先使用空闲连接
 - 路径缓存失效会合并为一个事务；删除超过 500ms 会记录 `slow delete request`，包含 resolve/remove/cache/audit 各阶段耗时

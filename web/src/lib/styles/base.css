@@ -41,8 +41,8 @@ button:disabled {
 }
 
 ::selection {
-  background: var(--accent-soft);
-  color: var(--text);
+  background: var(--text-selection-bg);
+  color: var(--text-selection-fg);
 }
 
 * {

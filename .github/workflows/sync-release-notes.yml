@@ -1,8 +1,6 @@
 name: Sync release notes
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -10,10 +8,12 @@ permissions:
 
 jobs:
   sync:
-    if: contains(github.event.head_commit.message, '[release-notes]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
       - name: Update latest release notes
         env:
@@ -21,21 +21,28 @@ jobs:
         run: |
           tag=$(gh release list --limit 1 --json tagName --jq '.[0].tagName')
           version="${tag#v}"
+          note_version="${version%%-*}"
           echo "Updating release notes for $tag"
-          if [ -f "release-notes/${version}.md" ]; then
-            echo "using release-notes/${version}.md"
-            cp "release-notes/${version}.md" /tmp/release-notes.md
+          if [ -f "release-notes/${note_version}.md" ]; then
+            echo "using release-notes/${note_version}.md"
+            cp "release-notes/${note_version}.md" /tmp/release-notes.md
             wc -c /tmp/release-notes.md
             gh release edit "$tag" --notes-file /tmp/release-notes.md
             exit 0
           fi
           echo "no custom notes; falling back to CHANGELOG"
-          python3 - "$version" <<'PY'
+          previous=""
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            previous=$(git tag --merged "${tag}^" --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+          fi
+          python3 - "$note_version" "$tag" "$previous" <<'PY'
           import re
           import sys
           from pathlib import Path
 
           version = sys.argv[1]
+          tag = sys.argv[2]
+          previous = sys.argv[3]
           changelog = Path("CHANGELOG.md").read_text()
           match = re.search(
               rf"^## v{re.escape(version)}\b.*?(?=^## |\Z)",
@@ -57,11 +64,11 @@ jobs:
               if zh_match:
                   zh_body = zh_match.group(0).split("\n", 1)[1].strip()
                   notes += f"\n---\n\n# FileHub v{version}（中文）\n\n{zh_body}\n"
-          notes += (
-              f"\n**Full Changelog**: https://github.com/Llesue/filehub/compare/"
-              f"v{version.rsplit('.', 1)[0]}.{int(version.rsplit('.', 1)[1]) - 1}"
-              f"...v{version}\n"
-          )
+          if previous:
+              notes += (
+                  f"\n**Full Changelog**: https://github.com/Llesue/filehub/compare/"
+                  f"{previous}...{tag}\n"
+              )
           Path("/tmp/release-notes.md").write_text(notes)
           PY
           gh release edit "$tag" --notes-file /tmp/release-notes.md

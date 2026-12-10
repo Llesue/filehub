@@ -32,6 +32,8 @@
   --accent: #1a73e8;
   --accent-text: #1967d2;
   --accent-soft: #e8f0fe;
+  --text-selection-bg: #b6d1ff;
+  --text-selection-fg: #0b1b33;
   --hover: #f1f3f4;
   --danger: #b3261e;
   --warning: #b06000;
@@ -129,6 +131,8 @@
   --accent: #8ab4f8;
   --accent-text: #8ab4f8;
   --accent-soft: #1e3a5f;
+  --text-selection-bg: #2f5f9e;
+  --text-selection-fg: #ffffff;
   --hover: #35363a;
   --danger: #f28b82;
   --warning: #fdd663;

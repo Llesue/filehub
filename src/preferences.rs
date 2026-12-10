@@ -20,6 +20,7 @@ fn system_json(state: &Arc<AppState>) -> Value {
     json!({
         "thumbnails": settings.settings.thumbnails.enabled,
         "preview_edge": settings.settings.thumbnails.preview_edge,
+        "auto_panorama": settings.settings.preview.auto_panorama,
         "editor": settings.settings.editor.enabled,
         "terminal": settings.settings.terminal_enabled,
     })

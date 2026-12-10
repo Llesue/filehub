@@ -40,7 +40,10 @@ for (const file of files) {
 }
 
 // Admin settings labels and hints are resolved through t() by the row snippets.
-const admin = readFileSync('web/src/lib/components/AdminPage.svelte', 'utf8');
+const admin = [
+  readFileSync('web/src/lib/components/AdminPage.svelte', 'utf8'),
+  readFileSync('web/src/lib/adminFields.ts', 'utf8'),
+].join('\n');
 for (const match of admin.matchAll(/\b(?:label|hint):\s*'((?:[^'\\]|\\.)*)'/g)) {
   used.add(match[1]);
 }

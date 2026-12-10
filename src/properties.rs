@@ -174,28 +174,233 @@ fn timestamp(time: Option<std::time::SystemTime>) -> Option<i64> {
 }
 
 fn image_info(path: &Path) -> Option<Value> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if crate::raw::is_raw(path) {
+        let (width, height) = crate::raw::preview_dimensions(path)?;
+        let mut image = json!({
+            "width": width,
+            "height": height,
+            "format": extension,
+            "color_space": "RGB",
+            "raw_preview": true,
+        });
+        mark_panorama(&mut image);
+        if let Some(exif) = exif_info(path) {
+            image["exif"] = exif;
+        }
+        return Some(image);
+    }
+    if extension == "avif" {
+        let dimensions = avif_dimensions(path);
+        let mut image = json!({
+            "width": dimensions.map(|(width, _)| width),
+            "height": dimensions.map(|(_, height)| height),
+            "format": "avif",
+            "color_space": "RGB",
+            "server_preview": "ffmpeg",
+        });
+        mark_panorama(&mut image);
+        return Some(image);
+    }
     let reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?;
     let format = reader.format()?;
     let (width, height) = reader.into_dimensions().ok()?;
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let mut format = format
+        .extensions_str()
+        .first()
+        .copied()
+        .unwrap_or("unknown");
+    if format == "jpg" {
+        format = "jpeg";
+    }
     let mut image = json!({
         "width": width,
         "height": height,
-        "format": format.extensions_str().first().copied().unwrap_or("unknown"),
+        "format": format,
+        "color_space": color_space(path, &extension),
     });
+    if matches!(extension.as_str(), "png" | "apng") {
+        image["has_alpha"] = json!(png_has_alpha(path));
+    }
+    if matches!(extension.as_str(), "tif" | "tiff")
+        && let Some(bit_depth) = crate::thumbs::tiff_bit_depth(path)
+    {
+        image["bit_depth"] = json!(bit_depth);
+    }
+    if matches!(extension.as_str(), "jpg" | "jpeg" | "tif" | "tiff") {
+        image["rotatable"] = json!(matches!(
+            crate::rotate::probe(path),
+            crate::rotate::Support::Supported
+        ));
+    }
+    if matches!(extension.as_str(), "tif" | "tiff")
+        && let Some(pages) = crate::thumbs::tiff_page_count(path)
+    {
+        image["pages"] = json!(pages);
+    }
+    if animated_image(path, &extension) {
+        image["animated"] = json!(true);
+    }
+    mark_panorama(&mut image);
     if matches!(extension.as_str(), "jpg" | "jpeg" | "tif" | "tiff")
         && let Some(exif) = exif_info(path)
     {
         image["exif"] = exif;
     }
     Some(image)
+}
+
+pub(crate) fn avif_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    file.take(4 * 1024 * 1024).read_to_end(&mut data).ok()?;
+    let mut best: Option<(u32, u32)> = None;
+    let mut offset = 0usize;
+    while let Some(found) = data[offset..]
+        .windows(4)
+        .position(|window| window == b"ispe")
+    {
+        let position = offset + found + 4;
+        if position + 12 > data.len() {
+            break;
+        }
+        let width = u32::from_be_bytes(data[position + 4..position + 8].try_into().ok()?);
+        let height = u32::from_be_bytes(data[position + 8..position + 12].try_into().ok()?);
+        if width > 0 && height > 0 && width <= 100_000 && height <= 100_000 {
+            let area = u64::from(width) * u64::from(height);
+            if best.is_none_or(|(w, h)| u64::from(w) * u64::from(h) < area) {
+                best = Some((width, height));
+            }
+        }
+        offset = position + 12;
+    }
+    best
+}
+
+fn color_space(path: &Path, extension: &str) -> &'static str {
+    match extension {
+        "jpg" | "jpeg" => jpeg_color_space(path).unwrap_or("RGB"),
+        "tif" | "tiff" => tiff_color_space(path).unwrap_or("RGB"),
+        _ => "RGB",
+    }
+}
+
+fn jpeg_color_space(path: &Path) -> Option<&'static str> {
+    let probe = crate::jpeg_probe::probe(path)?;
+    Some(match probe.color_space() {
+        crate::jpeg_probe::ColorSpace::Cmyk | crate::jpeg_probe::ColorSpace::Ycck => {
+            if probe.has_icc { "CMYK + ICC" } else { "CMYK" }
+        }
+        crate::jpeg_probe::ColorSpace::Grayscale => "Gray",
+        _ => {
+            if probe.has_icc {
+                "RGB + ICC"
+            } else {
+                "RGB"
+            }
+        }
+    })
+}
+
+fn tiff_color_space(path: &Path) -> Option<&'static str> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = tiff::decoder::Decoder::new(std::io::BufReader::new(file)).ok()?;
+    let color = decoder.colortype().ok()?;
+    let has_icc = crate::raw::tiff_icc(path).is_some();
+    Some(match color {
+        tiff::ColorType::CMYK(_) | tiff::ColorType::CMYKA(_) => {
+            if has_icc {
+                "CMYK + ICC"
+            } else {
+                "CMYK"
+            }
+        }
+        tiff::ColorType::Gray(_) | tiff::ColorType::GrayA(_) => "Gray",
+        _ => {
+            if has_icc {
+                "RGB + ICC"
+            } else {
+                "RGB"
+            }
+        }
+    })
+}
+
+fn png_has_alpha(path: &Path) -> bool {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut header = [0u8; 33];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    if header[..8] != *b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
+        return false;
+    }
+    let color_type = header[25];
+    if color_type == 4 || color_type == 6 {
+        return true;
+    }
+    if color_type == 3 || color_type == 0 || color_type == 2 {
+        let mut buffer = vec![0u8; 512 * 1024];
+        let count = file.read(&mut buffer).unwrap_or(0);
+        buffer.truncate(count);
+        return buffer.windows(4).any(|window| window == b"tRNS");
+    }
+    false
+}
+
+pub(crate) fn is_animated(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    animated_image(path, &extension)
+}
+
+fn animated_image(path: &Path, extension: &str) -> bool {
+    if extension != "png" && extension != "webp" {
+        return false;
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut buffer = vec![0u8; 128 * 1024];
+    let read = std::io::Read::read(&mut file, &mut buffer).unwrap_or(0);
+    let buffer = &buffer[..read];
+    if extension == "png" {
+        buffer.windows(4).any(|window| window == b"acTL")
+    } else {
+        buffer.windows(4).any(|window| window == b"ANIM")
+    }
+}
+
+fn mark_panorama(image: &mut Value) {
+    let Some(width) = image.get("width").and_then(Value::as_u64) else {
+        return;
+    };
+    let Some(height) = image.get("height").and_then(Value::as_u64) else {
+        return;
+    };
+    if width == 0 || height == 0 {
+        return;
+    }
+    let ratio = width as f64 / height as f64;
+    if (1.94..=2.06).contains(&ratio) {
+        image["panorama"] = json!(true);
+    }
 }
 
 fn clean_ascii(bytes: &[u8]) -> String {
@@ -310,6 +515,9 @@ fn exif_info(path: &Path) -> Option<Value> {
 
 /// EXIF orientation for thumbnails. Returns 1 when absent or unreadable.
 pub fn orientation(path: &Path) -> u32 {
+    if crate::raw::is_raw(path) {
+        return crate::raw::orientation(path) as u32;
+    }
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -358,5 +566,18 @@ mod tests {
         assert_eq!(trim_decimal(1.590000, 1), "1.6");
         assert_eq!(trim_decimal(4.0, 1), "4");
         assert_eq!(trim_decimal(4.94, 1), "4.9");
+    }
+
+    #[test]
+    fn reads_avif_ispe_dimensions() {
+        let mut data = b"ftypavif".to_vec();
+        data.extend_from_slice(b"ispe");
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data.extend_from_slice(&2000u32.to_be_bytes());
+        data.extend_from_slice(&1000u32.to_be_bytes());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("panorama.avif");
+        std::fs::write(&path, &data).expect("write");
+        assert_eq!(avif_dimensions(&path), Some((2000, 1000)));
     }
 }

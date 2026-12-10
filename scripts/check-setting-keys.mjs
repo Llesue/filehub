@@ -1,10 +1,13 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-const admin = readFileSync('web/src/lib/components/AdminPage.svelte', 'utf8');
+const admin = [
+  readFileSync('web/src/lib/components/AdminPage.svelte', 'utf8'),
+  readFileSync('web/src/lib/adminFields.ts', 'utf8'),
+].join('\n');
 const keys = [...new Set([...admin.matchAll(/key:\s*'([^']+)'/g)].map((match) => match[1]))].sort();
 if (keys.length === 0) {
-  console.error('check-setting-keys: no setting keys found in AdminPage.svelte');
+  console.error('check-setting-keys: no setting keys found in admin UI sources');
   process.exit(1);
 }
 

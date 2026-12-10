@@ -1,15 +1,12 @@
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use axum::body::Body;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use image::GenericImageView;
+use image::ImageEncoder;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -22,6 +19,17 @@ use crate::fsops;
 use crate::jobs::{JobKind, JobOutcome};
 use crate::state::AppState;
 
+mod cache;
+mod video;
+
+pub(crate) use cache::thumb_paths;
+use cache::{
+    image_response, matches_etag, maybe_prune_cache, not_modified, pending_response,
+    touch_cache_file_async,
+};
+pub(crate) use video::detect_ffmpeg;
+use video::{extract_video_frame, extract_video_frame_with_fallback, video_seek_seconds_for};
+
 /// Identifies the source image in `thumbnail.ready` / `thumbnail.failed`
 /// events so the browser can reload only the affected thumbnail.
 #[derive(Debug, Clone)]
@@ -33,39 +41,399 @@ pub(crate) struct ThumbScope {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CropQuery {
+    root: i64,
+    path: String,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    scale: Option<f64>,
+    page: Option<u32>,
+    /// `tiles=0` keeps mobile clients from starting an expensive tile build.
+    tiles: Option<u8>,
+}
+
+/// High-resolution crop for the lightbox. Coordinates are in the EXIF-oriented
+/// source image; the returned image is JPEG. Local roots only for now.
+#[derive(Debug, Deserialize)]
+pub struct TileStatusQuery {
+    root: i64,
+    path: String,
+    page: Option<u32>,
+    tiles: Option<u8>,
+}
+
+pub async fn tile_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<TileStatusQuery>,
+) -> Result<axum::Json<serde_json::Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    let root = state
+        .db
+        .find_root(query.root, current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    if root.is_remote() {
+        return Ok(axum::Json(json!({
+            "state": "disabled",
+            "ready": false,
+            "building": false,
+            "due": false,
+            "pixels": 0,
+            "class": "remote",
+            "reason": "remote roots use the peer cache",
+        })));
+    }
+    let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
+    let page = query.page.unwrap_or(0);
+    let allow_tiles = query.tiles != Some(0);
+    let status = crate::tiles::status(&state, &resolved.absolute, page, allow_tiles);
+    let value =
+        serde_json::to_value(status).map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
+    Ok(axum::Json(value))
+}
+
+pub async fn crop(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<CropQuery>,
+) -> Result<Response, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    let root = state
+        .db
+        .find_root(query.root, current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    if root.is_remote() {
+        return Err(AppError::bad_request(
+            "crop is not available for remote roots",
+        ));
+    }
+    if query.w == 0 || query.h == 0 {
+        return Err(AppError::bad_request("crop dimensions must be positive"));
+    }
+    let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
+    let settings = state.settings();
+    if !settings.settings.thumbnails.enabled {
+        return Err(AppError::NotFound);
+    }
+    let source = resolved.absolute.clone();
+    let page = query.page.unwrap_or(0);
+    let allow_tiles = query.tiles != Some(0);
+    let scale = query
+        .scale
+        .filter(|scale| scale.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.05, 4.0);
+    let metadata = tokio::fs::metadata(&source)
+        .await
+        .map_err(fsops::io_error)?;
+    if !metadata.is_file() {
+        return Err(AppError::NotFound);
+    }
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension == "avif" {
+        return Err(AppError::bad_request("crop is not available for AVIF yet"));
+    }
+    let raw_like = crate::raw::is_raw(&source);
+    let preview = if raw_like {
+        let source = source.clone();
+        Some(
+            tokio::task::spawn_blocking(move || crate::raw::preview_jpeg(&source))
+                .await
+                .map_err(|error| {
+                    AppError::internal(anyhow::anyhow!("RAW crop task failed: {error}"))
+                })?
+                .ok_or_else(|| AppError::bad_request("RAW has no embedded preview"))?,
+        )
+    } else {
+        None
+    };
+    let (raw_width, raw_height) = if let Some(bytes) = preview.as_deref() {
+        crate::raw::jpeg_dims(bytes).ok_or_else(|| AppError::bad_request("invalid RAW preview"))?
+    } else {
+        image::ImageReader::open(&source)
+            .map_err(|_| AppError::NotFound)?
+            .with_guessed_format()
+            .map_err(|_| AppError::NotFound)?
+            .into_dimensions()
+            .map_err(|_| AppError::bad_request("unsupported image format"))?
+    };
+    let orientation = if raw_like {
+        crate::raw::orientation(&source) as u32
+    } else {
+        crate::properties::orientation(&source)
+    };
+    let (width, height) = if orientation >= 5 {
+        (raw_height, raw_width)
+    } else {
+        (raw_width, raw_height)
+    };
+    let x = query.x.min(width.saturating_sub(1));
+    let y = query.y.min(height.saturating_sub(1));
+    let w = query.w.min(width.saturating_sub(x)).max(1);
+    let h = query.h.min(height.saturating_sub(y)).max(1);
+    let out_w = ((f64::from(w) * scale).round() as u32).max(1);
+    let out_h = ((f64::from(h) * scale).round() as u32).max(1);
+    if out_w as u64 * out_h as u64 > 12_000_000 {
+        return Err(AppError::too_large("crop output exceeds 12 megapixels"));
+    }
+    let cache_dir = settings.settings.cache_dir.join("thumbs");
+    let key = crop_cache_key(&source, x, y, w, h, page, scale)?;
+    let cache_path = cache_dir
+        .join("crops")
+        .join(&key[0..2])
+        .join(format!("{key}.jpg"));
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        return image_response(bytes, &key);
+    }
+    let header = inspect_image(&source);
+    let tile_due = header.is_some_and(|header| {
+        crate::tiles::should_cache(
+            &source,
+            header,
+            &settings.settings.thumbnails,
+            &settings.settings.cache_dir,
+        )
+    });
+    if tile_due {
+        let orientation = crate::properties::orientation(&source);
+        let tile_size = settings.settings.thumbnails.tile_size;
+        let tile_root = crate::tiles::tiles_root(&settings.settings.cache_dir);
+        let tile_source = source.clone();
+        let tile_result = tokio::task::spawn_blocking(move || {
+            crate::tiles::crop(&crate::tiles::CropRequest {
+                root: &tile_root,
+                source: &tile_source,
+                page,
+                orientation,
+                tile_size,
+                rect: crate::tiles::CropRect { x, y, w, h },
+                out_w,
+                out_h,
+            })
+        })
+        .await;
+        match tile_result {
+            Ok(Ok(Some(image))) => {
+                tracing::debug!(path = %source.display(), "tile cache crop");
+                let encoded = encode_image_output(&image, 90)?;
+                if let Some(parent) = cache_path.parent() {
+                    let _ = crate::platform::create_private_dir_all(parent);
+                }
+                let _ = crate::platform::write_private_file(&cache_path, &encoded);
+                return image_response(encoded, &key);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(path = %source.display(), %error, "tile crop failed");
+            }
+            Err(error) => {
+                tracing::warn!(path = %source.display(), %error, "tile crop task failed");
+            }
+        }
+        if allow_tiles {
+            crate::tiles::maybe_start(&state, source.clone(), page);
+        }
+        if let Some(image) = crop_from_preview(
+            &cache_dir,
+            settings.settings.thumbnails.preview_edge,
+            &source,
+            PreviewCrop {
+                page,
+                width,
+                height,
+                rect: crate::tiles::CropRect { x, y, w, h },
+                out_w,
+                out_h,
+            },
+        )
+        .await?
+        {
+            let encoded = encode_image_output(&image, 90)?;
+            let mut response = image_response(encoded, &key)?;
+            // The preview is only a stopgap until the 1:1 tiles are ready.
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(response);
+        }
+        return Err(AppError::too_large(
+            "preview is still being generated for this very large image",
+        ));
+    }
+    let job_source = source.clone();
+    let job_preview = preview;
+    let max_pixels = settings.settings.thumbnails.max_pixels;
+    let jpeg_max_pixels = settings.settings.thumbnails.jpeg_max_pixels;
+    let jpeg_large = matches!(extension.as_str(), "jpg" | "jpeg")
+        && !raw_like
+        && header
+            .is_some_and(|header| u64::from(header.width) * u64::from(header.height) > max_pixels);
+    let tiff_large = matches!(extension.as_str(), "tif" | "tiff")
+        && header
+            .is_some_and(|header| u64::from(header.width) * u64::from(header.height) > max_pixels)
+        && crate::tiff_stream::probe(&source).is_some();
+    // Decode the source large enough that the crop region itself has at least
+    // the requested output resolution, instead of scaling the whole image down
+    // to the crop width and then upscaling the crop.
+    let needed_width =
+        ((u64::from(width.max(1)) * u64::from(out_w)).div_ceil(u64::from(w.max(1)))).min(8192);
+    let decode_width = needed_width.clamp(u64::from(out_w), 8192) as u32;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _permit = state
+        .thumb_preview_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal(anyhow::anyhow!("crop worker closed")))?;
+    let _large_permit =
+        if jpeg_large || tiff_large {
+            Some(
+                state.large_image_semaphore.acquire().await.map_err(|_| {
+                    AppError::internal(anyhow::anyhow!("large image worker closed"))
+                })?,
+            )
+        } else {
+            None
+        };
+    let bytes = tokio::task::spawn_blocking(move || {
+        if jpeg_large {
+            #[cfg(windows)]
+            {
+                match crate::wic::crop_dynamic(&job_source, x, y, w, h, out_w, out_h, page) {
+                    Ok(image) => return encode_image_output(&image, 90),
+                    Err(error) => {
+                        tracing::warn!(path = %job_source.display(), %error, "WIC JPEG crop failed");
+                        return Err(ThumbError::failed("decode", error));
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let rgb = crate::jpeg_large::crop_rgb(&job_source, x, y, w, h, out_w, out_h)
+                    .map_err(|error| ThumbError::failed("decode", error))?;
+                return encode_image_output(&image::DynamicImage::ImageRgb8(rgb), 90);
+            }
+        }
+        if tiff_large {
+            #[cfg(windows)]
+            if let Ok(image) = crate::wic::crop_dynamic(&job_source, x, y, w, h, out_w, out_h, page)
+            {
+                return encode_image_output(&image, 90);
+            }
+            let image =
+                crate::tiff_stream::crop_dynamic(&job_source, x, y, w, h, out_w, out_h, page, None)
+                    .map_err(|error| ThumbError::failed("decode", error))?;
+            return encode_image_output(&image, 90);
+        }
+        let image = if let Some(bytes) = job_preview.as_deref() {
+            decode_jpeg_bytes(bytes, decode_width, Fit::Width, jpeg_max_pixels)?
+        } else if extension == "jpg" || extension == "jpeg" {
+            decode_jpeg(&job_source, decode_width, Fit::Width, jpeg_max_pixels)?
+        } else if matches!(extension.as_str(), "tif" | "tiff") {
+            let icc = crate::raw::tiff_icc(&job_source);
+            decode_tiff_page(&job_source, page, max_pixels, icc.as_deref())?
+        } else {
+            decode_image(&job_source, max_pixels)?
+        };
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        let image = apply_orientation(image, orientation);
+        let decoded_width = image.width().max(1);
+        let decoded_height = image.height().max(1);
+        let sx = f64::from(decoded_width) / f64::from(width.max(1));
+        let sy = f64::from(decoded_height) / f64::from(height.max(1));
+        let cx = (f64::from(x) * sx)
+            .round()
+            .clamp(0.0, f64::from(decoded_width.saturating_sub(1))) as u32;
+        let cy = (f64::from(y) * sy)
+            .round()
+            .clamp(0.0, f64::from(decoded_height.saturating_sub(1))) as u32;
+        let cw = (f64::from(w) * sx).round().max(1.0) as u32;
+        let ch = (f64::from(h) * sy).round().max(1.0) as u32;
+        let cw = cw.min(decoded_width.saturating_sub(cx)).max(1);
+        let ch = ch.min(decoded_height.saturating_sub(cy)).max(1);
+        let crop = image.crop_imm(cx, cy, cw, ch);
+        let resized = if crop.width() != out_w || crop.height() != out_h {
+            crop.resize_exact(out_w, out_h, image::imageops::FilterType::Lanczos3)
+        } else {
+            crop
+        };
+        encode_image_output(&resized, 90)
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("crop task failed: {error}")))?;
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(path = %source.display(), x, y, w, h, out_w, out_h, ?error, "crop failed");
+            return Err(error.into());
+        }
+    };
+    if let Some(parent) = cache_path.parent() {
+        let _ = crate::platform::create_private_dir_all(parent);
+    }
+    let _ = crate::platform::write_private_file(&cache_path, &bytes);
+    maybe_prune_cache(&cache_dir, settings.settings.thumbnails.cache_max_bytes);
+    image_response(bytes, &key)
+}
+
+fn crop_cache_key(
+    source: &Path,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    page: u32,
+    scale: f64,
+) -> Result<String, AppError> {
+    let metadata = std::fs::metadata(source).map_err(io_error)?;
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(source.to_string_lossy().as_bytes());
+    hasher.update(metadata.len().to_le_bytes());
+    hasher.update(mtime.to_le_bytes());
+    hasher.update(x.to_le_bytes());
+    hasher.update(y.to_le_bytes());
+    hasher.update(w.to_le_bytes());
+    hasher.update(h.to_le_bytes());
+    hasher.update(page.to_le_bytes());
+    hasher.update(scale.to_bits().to_le_bytes());
+    hasher.update(b"crop-v4");
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ThumbQuery {
     root: i64,
     path: String,
     w: Option<u32>,
     edge: Option<u32>,
     fit: Option<String>,
+    page: Option<u32>,
     wait: Option<String>,
+    panorama: Option<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Fit {
-    Width,
-    Short,
-    Long,
-}
-
-impl Fit {
-    pub(crate) fn from_query(value: Option<&str>) -> Self {
-        match value {
-            Some("short") => Self::Short,
-            Some("long") => Self::Long,
-            _ => Self::Width,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Width => "width",
-            Self::Short => "short",
-            Self::Long => "long",
-        }
-    }
-}
+pub(crate) use crate::imageops::{Fit, ImageHeader, apply_orientation};
 
 pub async fn thumb(
     State(state): State<Arc<AppState>>,
@@ -79,11 +447,16 @@ pub async fn thumb(
         .await
         .map_err(AppError::internal)?
         .ok_or(AppError::NotFound)?;
+    let edge_cap = if query.panorama == Some(1) {
+        settings_edge(&state).max(8192)
+    } else {
+        settings_edge(&state)
+    };
     if root.is_remote() {
         let edge = query
             .edge
             .unwrap_or_else(|| query.w.unwrap_or(256))
-            .clamp(16, settings_edge(&state));
+            .clamp(16, edge_cap);
         return crate::federation::proxy::thumb(
             &state,
             current.user.id,
@@ -98,17 +471,18 @@ pub async fn thumb(
     let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
     let source = resolved.absolute.clone();
     let fit = Fit::from_query(query.fit.as_deref());
-    let preview_edge = settings_edge(&state);
+    let page = query.page.unwrap_or(0);
     let edge = query
         .edge
         .unwrap_or_else(|| query.w.unwrap_or(256))
-        .clamp(16, preview_edge);
+        .clamp(16, edge_cap);
     thumbnail_response(
         &state,
         source,
         edge,
         edge,
         fit,
+        page,
         current.user.id,
         &headers,
         Some(ThumbScope {
@@ -133,6 +507,7 @@ pub(crate) async fn thumbnail_response(
     width: u32,
     edge: u32,
     fit: Fit,
+    page: u32,
     user_id: i64,
     headers: &HeaderMap,
     scope: Option<ThumbScope>,
@@ -142,8 +517,12 @@ pub(crate) async fn thumbnail_response(
     if !settings.settings.thumbnails.enabled {
         return Err(AppError::NotFound);
     }
+    if is_avif_extension(&source) && !settings.settings.thumbnails.avif {
+        return Err(AppError::NotFound);
+    }
     let cache_dir = settings.settings.cache_dir.join("thumbs");
-    let (cache_key, cache_path, failure_path) = thumb_paths(&cache_dir, &source, width, fit, edge)?;
+    let (cache_key, cache_path, failure_path) =
+        thumb_paths(&cache_dir, &source, width, fit, edge, page)?;
 
     if matches_etag(headers, &cache_key) {
         return not_modified(&cache_key);
@@ -168,26 +547,6 @@ pub(crate) async fn thumbnail_response(
         }
     }
 
-    // Grid thumbnails are only a visual aid. Huge camera/design files would
-    // burn minutes of CPU for a 320px image, so skip them and let the grid use
-    // the type icon. Full-size previews are generated on demand separately.
-    if width < 1024
-        && !is_video_extension(&source)
-        && let Some(header) = inspect_image(&source)
-        && header.width as u64 * header.height as u64 > 100_000_000
-    {
-        write_failure_record(
-            &failure_path,
-            "too_large_thumb",
-            &format!(
-                "source is {}x{}; grid thumbnails are skipped above 100MP",
-                header.width, header.height
-            ),
-        )
-        .await;
-        return Err(AppError::NotFound);
-    }
-
     let job = if let Some(job) = state.jobs.active_job_exact(JobKind::Thumbnail, &cache_key) {
         job
     } else {
@@ -205,6 +564,8 @@ pub(crate) async fn thumbnail_response(
         let job_cache_max_bytes = settings.settings.thumbnails.cache_max_bytes;
         let job_prune_dir = job_cache_dir.clone();
         let job_ffmpeg = state.ffmpeg.clone();
+        let large = inspect_image(&source)
+            .is_some_and(|header| u64::from(header.width) * u64::from(header.height) > max_pixels);
         let job_key = cache_key.clone();
         let job_log_source = job_source.clone();
         let cancel_scope = scope.as_ref().and_then(|scope| {
@@ -222,6 +583,7 @@ pub(crate) async fn thumbnail_response(
             "width": width,
             "fit": fit.as_str(),
             "edge": edge,
+            "page": page,
             "cancel_scope": cancel_scope,
         });
         let outcome = state
@@ -246,6 +608,28 @@ pub(crate) async fn thumbnail_response(
                     let _permit = semaphore.acquire().await.map_err(|_| {
                         AppError::internal(anyhow::anyhow!("thumbnail worker closed"))
                     })?;
+                    if large {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if cancel.is_cancelled() {
+                            return Err(AppError::Cancelled);
+                        }
+                    }
+                    let _large_permit = if large {
+                        Some(
+                            job_state
+                                .large_image_semaphore
+                                .acquire()
+                                .await
+                                .map_err(|_| {
+                                    AppError::internal(anyhow::anyhow!("large image worker closed"))
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
+                    if large && cancel.is_cancelled() {
+                        return Err(AppError::Cancelled);
+                    }
                     let scan_cancel = cancel.clone();
                     let started = Instant::now();
                     let result = tokio::task::spawn_blocking(move || {
@@ -253,6 +637,7 @@ pub(crate) async fn thumbnail_response(
                             &job_source,
                             width,
                             fit,
+                            page,
                             max_source,
                             max_pixels,
                             jpeg_max_pixels,
@@ -294,7 +679,7 @@ pub(crate) async fn thumbnail_response(
                             let record = json!({
                                 "reason": reason,
                                 "message": message,
-                                "version": 4,
+                                "version": 5,
                                 "at": crate::db::unix_now(),
                             });
                             let _ = crate::platform::write_private_file(
@@ -419,31 +804,6 @@ fn publish_thumb_event(
     }
 }
 
-/// 1x1 transparent PNG shown while a thumbnail is being generated. The file
-/// icon underneath remains visible, so a pending thumbnail never looks broken.
-const THUMB_PLACEHOLDER: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
-    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x60, 0x60, 0x60,
-    0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0xa5, 0xf6, 0x45, 0x40, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-];
-
-fn pending_response() -> Result<Response, AppError> {
-    let mut response = Response::new(Body::from(THUMB_PLACEHOLDER));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store, max-age=0"),
-    );
-    response
-        .headers_mut()
-        .insert("x-filehub-thumb-state", HeaderValue::from_static("pending"));
-    Ok(response)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn can_preview(name: &str, video_enabled: bool) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -452,51 +812,22 @@ pub fn can_preview(name: &str, video_enabled: bool) -> bool {
     };
     if matches!(
         extension,
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "tiff" | "tif" | "bmp"
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "tiff" | "tif" | "bmp" | "ico" | "avif"
     ) {
+        return true;
+    }
+    if crate::raw::is_raw_name(name) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(extension, "psd" | "psb" | "ai" | "pdf") {
         return true;
     }
     video_enabled && matches!(extension, "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v")
 }
 
-async fn touch_cache_file_async(path: PathBuf) {
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
-            let _ = file.set_modified(SystemTime::now());
-        }
-    })
-    .await;
-}
-
-fn matches_etag(headers: &HeaderMap, key: &str) -> bool {
-    headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value.split(',').any(|part| {
-                let part = part.trim();
-                part == "*" || part == format!("\"{key}\"")
-            })
-        })
-}
-
-fn not_modified(key: &str) -> Result<Response, AppError> {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::NOT_MODIFIED;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
-    );
-    response.headers_mut().insert(
-        header::ETAG,
-        HeaderValue::from_str(&format!("\"{key}\""))
-            .map_err(|err| AppError::internal(anyhow::anyhow!(err)))?,
-    );
-    Ok(response)
-}
-
 #[derive(Debug)]
-enum ThumbError {
+pub(crate) enum ThumbError {
     Cancelled,
     Failed {
         reason: &'static str,
@@ -534,11 +865,18 @@ fn is_video_extension(path: &Path) -> bool {
     )
 }
 
+fn is_avif_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate_thumbnail(
     source: &Path,
     width: u32,
     fit: Fit,
+    page: u32,
     max_source: u64,
     max_pixels: u64,
     jpeg_max_pixels: u64,
@@ -561,7 +899,11 @@ fn generate_thumbnail(
     // Video files are handled by ffmpeg and can legitimately be several GB;
     // the source-size guard only applies to images decoded in memory.
     let video_like = is_video_extension(source);
-    if !video_like && metadata.len() > max_source {
+    let raw_like = crate::raw::is_raw(source);
+    let avif_like = is_avif_extension(source);
+    // RAW only reads an embedded JPEG and AVIF is decoded by ffmpeg, so their
+    // source file can be much larger than the in-memory image limit.
+    if !video_like && !raw_like && !avif_like && metadata.len() > max_source {
         return Err(ThumbError::failed(
             "max_source",
             format!(
@@ -577,41 +919,124 @@ fn generate_thumbnail(
         .ok()
         .and_then(|reader| reader.with_guessed_format().ok())
         .and_then(|reader| reader.format());
-    let image = if guessed == Some(image::ImageFormat::Jpeg) {
-        decode_jpeg(source, width, fit, jpeg_max_pixels, max_pixels)?
-    } else if guessed.is_some() {
-        decode_image(source, max_pixels)?
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let header = inspect_image(source);
+    let jpeg_large = guessed == Some(image::ImageFormat::Jpeg)
+        && header
+            .is_some_and(|header| u64::from(header.width) * u64::from(header.height) > max_pixels);
+    let tiff_large = matches!(extension.as_str(), "tif" | "tiff")
+        && header
+            .is_some_and(|header| u64::from(header.width) * u64::from(header.height) > max_pixels)
+        && crate::tiff_stream::probe(source).is_some();
+    let embedded_thumbnail = if !raw_like
+        && guessed == Some(image::ImageFormat::Jpeg)
+        && ((jpeg_large && width < 1024) || width <= 192)
+    {
+        crate::jpeg_probe::embedded_thumbnail(source)
     } else {
-        let Some(ffmpeg) = ffmpeg else {
-            return Err(ThumbError::failed(
-                "unsupported",
-                "no decoder is available for this file",
-            ));
-        };
-        let seek_seconds = video_seek_seconds_for(
-            ffmpeg,
-            source,
-            video_seek_seconds,
-            video_seek_percent,
-            video_timeout_secs,
-            cancel,
-        );
-        extract_video_frame_with_fallback(
-            ffmpeg,
-            source,
-            width,
-            seek_seconds,
-            video_timeout_secs,
-            cancel,
-        )?
+        None
+    };
+    let decoded = (|| -> Result<image::DynamicImage, ThumbError> {
+        if let Some(bytes) = embedded_thumbnail.as_deref()
+            && let Ok(image) = decode_jpeg_bytes(bytes, width, fit, jpeg_max_pixels)
+        {
+            return Ok(image);
+        }
+        Ok(if raw_like {
+            let preview = crate::raw::preview_jpeg(source).ok_or_else(|| {
+                ThumbError::failed("raw_preview", "RAW has no embedded JPEG preview")
+            })?;
+            decode_jpeg_bytes(&preview, width, fit, jpeg_max_pixels)?
+        } else if matches!(extension.as_str(), "tif" | "tiff") {
+            if tiff_large {
+                decode_large_tiff(source, width, fit, page, cancel)?
+            } else {
+                let icc = crate::raw::tiff_icc(source);
+                decode_tiff_page(source, page, max_pixels, icc.as_deref())?
+            }
+        } else if avif_like {
+            let Some(ffmpeg) = ffmpeg else {
+                return Err(ThumbError::failed(
+                    "ffmpeg_missing",
+                    "ffmpeg is required for AVIF previews",
+                ));
+            };
+            extract_video_frame(ffmpeg, source, width, 0.0, video_timeout_secs, cancel)?
+        } else if guessed == Some(image::ImageFormat::Jpeg) {
+            if jpeg_large {
+                decode_large_jpeg(source, width, fit, page, jpeg_max_pixels)?
+            } else {
+                decode_jpeg(source, width, fit, jpeg_max_pixels)?
+            }
+        } else if guessed.is_some() {
+            decode_image(source, max_pixels)?
+        } else {
+            let Some(ffmpeg) = ffmpeg else {
+                return Err(ThumbError::failed(
+                    "unsupported",
+                    "no decoder is available for this file",
+                ));
+            };
+            let seek_seconds = video_seek_seconds_for(
+                ffmpeg,
+                source,
+                video_seek_seconds,
+                video_seek_percent,
+                video_timeout_secs,
+                cancel,
+            );
+            extract_video_frame_with_fallback(
+                ffmpeg,
+                source,
+                width,
+                seek_seconds,
+                video_timeout_secs,
+                cancel,
+            )?
+        })
+    })();
+    let mut shell_used = false;
+    let image = match decoded {
+        Ok(image) => image,
+        Err(error) => {
+            #[cfg(windows)]
+            {
+                if !video_like
+                    && !raw_like
+                    && let Some(image) = crate::shell_thumb::load(source, width.max(256))
+                {
+                    shell_used = true;
+                    image
+                } else {
+                    return Err(error);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = &mut shell_used;
+                return Err(error);
+            }
+        }
     };
     if cancel.is_cancelled() {
         return Err(ThumbError::Cancelled);
     }
-    let image = apply_orientation(image, crate::properties::orientation(source));
+    let orientation = if shell_used {
+        1
+    } else if raw_like {
+        crate::raw::orientation(source) as u32
+    } else {
+        crate::properties::orientation(source)
+    };
+    let image = apply_orientation(image, orientation);
     // Cap the long edge as well: `fit=short` alone would turn a panorama into
-    // an absurdly large intermediate image (e.g. 10240x2048 for 5:1).
-    const MAX_EDGE: f64 = 4096.0;
+    // an absurdly large intermediate image (e.g. 10240x2048 for 5:1). The
+    // 8192 request is reserved for the 360° panorama texture.
+    let max_edge = if width > 4096 { 8192.0 } else { 4096.0 };
     let (source_width, source_height) = image.dimensions();
     let base = match fit {
         Fit::Short => width as f64 / source_width.min(source_height).max(1) as f64,
@@ -620,17 +1045,15 @@ fn generate_thumbnail(
     };
     let scale = base
         .min(1.0)
-        .min(MAX_EDGE / source_width.max(1) as f64)
-        .min(MAX_EDGE / source_height.max(1) as f64);
+        .min(max_edge / source_width.max(1) as f64)
+        .min(max_edge / source_height.max(1) as f64);
     let target_width = ((source_width as f64 * scale).round() as u32).max(1);
     let target_height = ((source_height as f64 * scale).round() as u32).max(1);
     let thumbnail = image.thumbnail(target_width, target_height);
-    let rgb = thumbnail.to_rgb8();
-
-    let mut encoded = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 82)
-        .encode_image(&rgb)
-        .map_err(|error| ThumbError::failed("encode", format!("JPEG encode failed: {error}")))?;
+    // Lightbox previews are compared against 1:1 crops; keep their JPEG
+    // quality close to the crop path. Small grid thumbnails stay cheap.
+    let quality = if width >= 1024 { 90 } else { 82 };
+    let encoded = encode_image_output(&thumbnail, quality)?;
 
     crate::platform::create_private_dir_all(cache_path.parent().unwrap_or(cache_dir)).map_err(
         |error| ThumbError::failed("io", format!("failed to create cache dir: {error}")),
@@ -640,17 +1063,86 @@ fn generate_thumbnail(
     Ok(encoded)
 }
 
-fn apply_orientation(image: image::DynamicImage, orientation: u32) -> image::DynamicImage {
-    match orientation {
-        2 => image.fliph(),
-        3 => image.rotate180(),
-        4 => image.flipv(),
-        5 => image.rotate90().fliph(),
-        6 => image.rotate90(),
-        7 => image.rotate270().fliph(),
-        8 => image.rotate270(),
-        _ => image,
+fn decode_large_jpeg(
+    source: &Path,
+    width: u32,
+    fit: Fit,
+    page: u32,
+    max_pixels: u64,
+) -> Result<image::DynamicImage, ThumbError> {
+    #[cfg(windows)]
+    {
+        let _ = max_pixels;
+        if let Ok(image) = crate::wic::decode_scaled(source, width, fit, page) {
+            tracing::debug!(path = %source.display(), width, "WIC JPEG decode");
+            return Ok(image);
+        }
+        return Err(ThumbError::failed("decode", "WIC JPEG decode failed"));
     }
+    #[cfg(not(windows))]
+    {
+        let _ = page;
+        crate::jpeg_large::decode_scaled(source, width, fit, max_pixels)
+            .map_err(|error| ThumbError::failed("decode", error))
+    }
+}
+
+fn decode_large_tiff(
+    source: &Path,
+    width: u32,
+    fit: Fit,
+    page: u32,
+    cancel: &CancellationToken,
+) -> Result<image::DynamicImage, ThumbError> {
+    #[cfg(windows)]
+    match crate::wic::decode_scaled(source, width, fit, page) {
+        Ok(image) => {
+            tracing::debug!(path = %source.display(), width, "WIC TIFF decode");
+            return Ok(image);
+        }
+        Err(error) => {
+            tracing::debug!(path = %source.display(), %error, "WIC TIFF fallback");
+        }
+    }
+    crate::tiff_stream::decode_scaled(source, width, fit, page, Some(cancel))
+        .map_err(|error| ThumbError::failed("decode", error))
+}
+
+fn encode_image_output(image: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, ThumbError> {
+    if image.color().has_alpha() {
+        let mut rgba = image.to_rgba8();
+        let transparent = rgba.pixels().any(|pixel| pixel[3] < 255);
+        if transparent {
+            // Transparent pixels often retain the original RGB. Clear it so a
+            // preview never leaks the hidden background; the original is
+            // untouched.
+            for pixel in rgba.pixels_mut() {
+                if pixel[3] == 0 {
+                    pixel[0] = 0;
+                    pixel[1] = 0;
+                    pixel[2] = 0;
+                }
+            }
+            let mut encoded = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut encoded)
+                .write_image(
+                    rgba.as_raw(),
+                    rgba.width(),
+                    rgba.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|error| {
+                    ThumbError::failed("encode", format!("PNG encode failed: {error}"))
+                })?;
+            return Ok(encoded);
+        }
+    }
+    let rgb = image.to_rgb8();
+    let mut encoded = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality)
+        .encode_image(&rgb)
+        .map_err(|error| ThumbError::failed("encode", format!("JPEG encode failed: {error}")))?;
+    Ok(encoded)
 }
 
 fn decode_image(source: &Path, max_pixels: u64) -> Result<image::DynamicImage, ThumbError> {
@@ -686,6 +1178,159 @@ fn decode_image(source: &Path, max_pixels: u64) -> Result<image::DynamicImage, T
         .map_err(|error| ThumbError::failed("decode", format!("image decode failed: {error}")))
 }
 
+pub(crate) fn tiff_bit_depth(path: &Path) -> Option<u32> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = tiff::decoder::Decoder::new(std::io::BufReader::new(file)).ok()?;
+    Some(u32::from(decoder.colortype().ok()?.bit_depth()))
+}
+
+pub(crate) fn tiff_page_count(path: &Path) -> Option<u32> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = tiff::decoder::Decoder::new(std::io::BufReader::new(file)).ok()?;
+    let mut count = 1u32;
+    while decoder.more_images() {
+        if count >= 10_000 {
+            break;
+        }
+        decoder.next_image().ok()?;
+        count += 1;
+    }
+    Some(count)
+}
+
+pub(crate) fn decode_image_full(
+    source: &Path,
+    max_pixels: u64,
+) -> Result<image::DynamicImage, ThumbError> {
+    let reader = image::ImageReader::open(source)
+        .map_err(|error| ThumbError::failed("io", format!("failed to open image: {error}")))?
+        .with_guessed_format()
+        .map_err(|error| {
+            ThumbError::failed("decode", format!("failed to detect image format: {error}"))
+        })?;
+    let (width, height) = reader.into_dimensions().map_err(|error| {
+        ThumbError::failed("decode", format!("failed to read image header: {error}"))
+    })?;
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err(ThumbError::failed(
+            "too_large",
+            format!("image is {width}x{height} pixels; limit is {max_pixels}"),
+        ));
+    }
+    let mut reader = image::ImageReader::open(source)
+        .map_err(|error| ThumbError::failed("io", format!("failed to open image: {error}")))?
+        .with_guessed_format()
+        .map_err(|error| {
+            ThumbError::failed("decode", format!("failed to detect image format: {error}"))
+        })?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(65_535);
+    limits.max_image_height = Some(65_535);
+    limits.max_alloc = Some(
+        max_pixels
+            .saturating_mul(8)
+            .saturating_add(512 * 1024 * 1024),
+    );
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|error| ThumbError::failed("decode", format!("image decode failed: {error}")))
+}
+
+pub(crate) fn decode_tiff_page(
+    source: &Path,
+    page: u32,
+    max_pixels: u64,
+    icc: Option<&[u8]>,
+) -> Result<image::DynamicImage, ThumbError> {
+    let file = std::fs::File::open(source)
+        .map_err(|error| ThumbError::failed("io", format!("failed to open TIFF: {error}")))?;
+    let mut limits = tiff::decoder::Limits::default();
+    limits.decoding_buffer_size = max_pixels
+        .saturating_mul(8)
+        .saturating_add(512 * 1024 * 1024)
+        .min(usize::MAX as u64) as usize;
+    limits.intermediate_buffer_size = 512 * 1024 * 1024;
+    limits.ifd_value_size = 16 * 1024 * 1024;
+    let mut decoder = tiff::decoder::Decoder::new(std::io::BufReader::new(file))
+        .map_err(|error| ThumbError::failed("decode", format!("invalid TIFF: {error}")))?
+        .with_limits(limits);
+    for _ in 0..page {
+        if !decoder.more_images() {
+            return Err(ThumbError::failed("page", "TIFF page is out of range"));
+        }
+        decoder.next_image().map_err(|error| {
+            ThumbError::failed("page", format!("failed to advance TIFF: {error}"))
+        })?;
+    }
+    let (width, height) = decoder.dimensions().map_err(|error| {
+        ThumbError::failed("decode", format!("TIFF dimensions failed: {error}"))
+    })?;
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err(ThumbError::failed(
+            "too_large",
+            format!("TIFF page is {width}x{height}; limit is {max_pixels}"),
+        ));
+    }
+    let color = decoder.colortype().map_err(|error| {
+        ThumbError::failed("decode", format!("TIFF color type failed: {error}"))
+    })?;
+    let data = decoder
+        .read_image()
+        .map_err(|error| ThumbError::failed("decode", format!("TIFF decode failed: {error}")))?;
+    let image = match (color, data) {
+        (tiff::ColorType::RGB(8), tiff::decoder::DecodingResult::U8(bytes)) => {
+            let bytes = icc
+                .and_then(|profile| crate::color::rgb_to_srgb(&bytes, profile))
+                .unwrap_or(bytes);
+            image::RgbImage::from_raw(width, height, bytes).map(image::DynamicImage::ImageRgb8)
+        }
+        (tiff::ColorType::RGBA(8), tiff::decoder::DecodingResult::U8(bytes)) => {
+            image::RgbaImage::from_raw(width, height, bytes).map(image::DynamicImage::ImageRgba8)
+        }
+        (tiff::ColorType::Gray(8), tiff::decoder::DecodingResult::U8(bytes)) => {
+            image::GrayImage::from_raw(width, height, bytes).map(image::DynamicImage::ImageLuma8)
+        }
+        (tiff::ColorType::RGB(16), tiff::decoder::DecodingResult::U16(values)) => {
+            let bytes: Vec<u8> = values.iter().map(|value| (value >> 8) as u8).collect();
+            image::RgbImage::from_raw(width, height, bytes).map(image::DynamicImage::ImageRgb8)
+        }
+        (tiff::ColorType::RGBA(16), tiff::decoder::DecodingResult::U16(values)) => {
+            let bytes: Vec<u8> = values.iter().map(|value| (value >> 8) as u8).collect();
+            image::RgbaImage::from_raw(width, height, bytes).map(image::DynamicImage::ImageRgba8)
+        }
+        (tiff::ColorType::Gray(16), tiff::decoder::DecodingResult::U16(values)) => {
+            let bytes: Vec<u8> = values.iter().map(|value| (value >> 8) as u8).collect();
+            image::GrayImage::from_raw(width, height, bytes).map(image::DynamicImage::ImageLuma8)
+        }
+        (tiff::ColorType::CMYK(8), tiff::decoder::DecodingResult::U8(bytes)) => {
+            let mut cmyk = Vec::with_capacity((width * height) as usize * 4);
+            for pixel in bytes.as_chunks::<4>().0 {
+                cmyk.extend_from_slice(pixel);
+            }
+            let rgb = crate::color::cmyk_to_rgb_owned(cmyk, icc);
+            image::RgbImage::from_raw(width, height, rgb).map(image::DynamicImage::ImageRgb8)
+        }
+        (tiff::ColorType::CMYKA(8), tiff::decoder::DecodingResult::U8(bytes)) => {
+            let mut cmyk = Vec::with_capacity((width * height) as usize * 4);
+            let mut alpha = Vec::with_capacity((width * height) as usize);
+            for pixel in bytes.as_chunks::<5>().0 {
+                cmyk.extend_from_slice(&pixel[..4]);
+                alpha.push(pixel[4]);
+            }
+            let rgb = crate::color::cmyk_to_rgb_owned(cmyk, icc);
+            let mut rgba = Vec::with_capacity((width * height) as usize * 4);
+            for (pixel, alpha) in rgb.as_chunks::<3>().0.iter().zip(alpha) {
+                rgba.extend_from_slice(pixel);
+                rgba.push(alpha);
+            }
+            image::RgbaImage::from_raw(width, height, rgba).map(image::DynamicImage::ImageRgba8)
+        }
+        _ => None,
+    };
+    image.ok_or_else(|| ThumbError::failed("decode", "TIFF pixel format is not supported"))
+}
+
 /// Decode JPEG with `jpeg-decoder` so large images can use DCT scaling instead
 /// of allocating the full-resolution bitmap first.
 fn decode_jpeg(
@@ -693,330 +1338,106 @@ fn decode_jpeg(
     width: u32,
     fit: Fit,
     jpeg_max_pixels: u64,
-    fallback_max_pixels: u64,
 ) -> Result<image::DynamicImage, ThumbError> {
-    let file = std::fs::File::open(source)
-        .map_err(|error| ThumbError::failed("io", format!("failed to open JPEG: {error}")))?;
-    let mut decoder = jpeg_decoder::Decoder::new(std::io::BufReader::new(file));
-    decoder
-        .read_info()
-        .map_err(|error| ThumbError::failed("decode", format!("invalid JPEG: {error}")))?;
-    let info = decoder
-        .info()
-        .ok_or_else(|| ThumbError::failed("decode", "JPEG has no frame information"))?;
-    if info.pixel_format == jpeg_decoder::PixelFormat::CMYK32 {
-        // CMYK/YCCK needs colour conversion that the image crate already does
-        // correctly; these files are rare and still bounded by max_pixels.
-        return decode_image(source, fallback_max_pixels);
+    #[cfg(windows)]
+    {
+        let _ = jpeg_max_pixels;
+        return crate::wic::decode_scaled(source, width, fit, 0)
+            .map_err(|error| ThumbError::failed("decode", error));
     }
-    if info.pixel_format == jpeg_decoder::PixelFormat::L16 {
-        return Err(ThumbError::failed(
-            "unsupported",
-            "16-bit JPEG is not supported",
-        ));
-    }
-    let pixels = info.width as u64 * info.height as u64;
-    if pixels > jpeg_max_pixels {
-        return Err(ThumbError::failed(
-            "too_large",
-            format!(
-                "image is {}x{} pixels; limit is {jpeg_max_pixels}",
-                info.width, info.height
-            ),
-        ));
-    }
-
-    let original_width = info.width as f64;
-    let original_height = info.height as f64;
-    let short_edge = original_width.min(original_height);
-    let long_edge = original_width.max(original_height);
-    let scale = match fit {
-        Fit::Short => (width as f64 / short_edge).min(1.0),
-        Fit::Long => (width as f64 / long_edge).min(1.0),
-        Fit::Width => (width as f64 / original_width).min(1.0),
-    };
-    let (output_width, output_height) = if scale < 1.0 {
-        let requested_width =
-            ((original_width * scale).ceil() as u64).clamp(1, u16::MAX as u64) as u16;
-        let requested_height =
-            ((original_height * scale).ceil() as u64).clamp(1, u16::MAX as u64) as u16;
-        decoder
-            .scale(requested_width, requested_height)
-            .map_err(|error| {
-                ThumbError::failed("decode", format!("JPEG scaled decode failed: {error}"))
-            })?
-    } else {
-        (info.width, info.height)
-    };
-    let data = decoder
-        .decode()
-        .map_err(|error| ThumbError::failed("decode", format!("JPEG decode failed: {error}")))?;
-
-    let image = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => {
-            image::RgbImage::from_raw(output_width as u32, output_height as u32, data)
-                .map(image::DynamicImage::ImageRgb8)
-        }
-        jpeg_decoder::PixelFormat::L8 => {
-            image::GrayImage::from_raw(output_width as u32, output_height as u32, data)
-                .map(image::DynamicImage::ImageLuma8)
-        }
-        _ => None,
-    };
-    image.ok_or_else(|| {
-        ThumbError::failed("decode", "JPEG decoder returned an unexpected buffer size")
-    })
-}
-
-fn video_seek_seconds_for(
-    ffmpeg: &Path,
-    source: &Path,
-    fallback_seconds: u64,
-    percent: u32,
-    timeout_secs: u64,
-    cancel: &CancellationToken,
-) -> f64 {
-    if percent == 0 {
-        return fallback_seconds as f64;
-    }
-    let Some(duration) = probe_duration(ffmpeg, source, timeout_secs.min(5), cancel) else {
-        return fallback_seconds as f64;
-    };
-    let seek = duration * f64::from(percent) / 100.0;
-    if seek.is_finite() && seek > 0.0 {
-        seek
-    } else {
-        fallback_seconds as f64
+    #[cfg(not(windows))]
+    {
+        crate::jpeg_large::decode_scaled(source, width, fit, jpeg_max_pixels)
+            .map_err(|error| ThumbError::failed("decode", error))
     }
 }
 
-fn probe_duration(
-    ffmpeg: &Path,
-    source: &Path,
-    timeout_secs: u64,
-    cancel: &CancellationToken,
-) -> Option<f64> {
-    let mut child = Command::new(ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-i"])
-        .arg(source)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let mut stderr = child.stderr.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    loop {
-        if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return None;
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let bytes = reader.join().ok()?;
-                return parse_duration(&String::from_utf8_lossy(&bytes));
-            }
-            Ok(None) => {}
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn parse_duration(text: &str) -> Option<f64> {
-    let rest = text.split("Duration: ").nth(1)?;
-    let stamp = rest.split(',').next()?.trim();
-    if stamp == "N/A" {
-        return None;
-    }
-    let mut parts = stamp.split(':');
-    let hours: f64 = parts.next()?.parse().ok()?;
-    let minutes: f64 = parts.next()?.parse().ok()?;
-    let seconds: f64 = parts.next()?.parse().ok()?;
-    Some(hours * 3600.0 + minutes * 60.0 + seconds)
-}
-
-fn extract_video_frame_with_fallback(
-    ffmpeg: &Path,
-    source: &Path,
+struct PreviewCrop {
+    page: u32,
     width: u32,
-    seek_seconds: f64,
-    timeout_secs: u64,
-    cancel: &CancellationToken,
-) -> Result<image::DynamicImage, ThumbError> {
-    match extract_video_frame(ffmpeg, source, width, seek_seconds, timeout_secs, cancel) {
-        Err(ThumbError::Failed {
-            reason: "ffmpeg", ..
-        }) if seek_seconds > 0.0 => {
-            extract_video_frame(ffmpeg, source, width, 0.0, timeout_secs, cancel)
-        }
-        other => other,
-    }
+    height: u32,
+    rect: crate::tiles::CropRect,
+    out_w: u32,
+    out_h: u32,
 }
 
-fn extract_video_frame(
-    ffmpeg: &Path,
+async fn crop_from_preview(
+    cache_dir: &Path,
+    preview_edge: u32,
     source: &Path,
+    crop: PreviewCrop,
+) -> Result<Option<image::DynamicImage>, AppError> {
+    let PreviewCrop {
+        page,
+        width,
+        height,
+        rect: crate::tiles::CropRect { x, y, w, h },
+        out_w,
+        out_h,
+    } = crop;
+    let (_, preview_path, _) = thumb_paths(
+        cache_dir,
+        source,
+        preview_edge,
+        Fit::Long,
+        preview_edge,
+        page,
+    )?;
+    let Ok(bytes) = tokio::fs::read(&preview_path).await else {
+        return Ok(None);
+    };
+    let Some(preview) = tokio::task::spawn_blocking(move || image::load_from_memory(&bytes).ok())
+        .await
+        .ok()
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let preview_width = preview.width().max(1);
+    let preview_height = preview.height().max(1);
+    let sx = f64::from(preview_width) / f64::from(width.max(1));
+    let sy = f64::from(preview_height) / f64::from(height.max(1));
+    let cx = (f64::from(x) * sx)
+        .floor()
+        .clamp(0.0, f64::from(preview_width.saturating_sub(1))) as u32;
+    let cy = (f64::from(y) * sy)
+        .floor()
+        .clamp(0.0, f64::from(preview_height.saturating_sub(1))) as u32;
+    let cw = (f64::from(w) * sx).ceil().max(1.0) as u32;
+    let ch = (f64::from(h) * sy).ceil().max(1.0) as u32;
+    let cw = cw.min(preview_width.saturating_sub(cx)).max(1);
+    let ch = ch.min(preview_height.saturating_sub(cy)).max(1);
+    let crop = preview.crop_imm(cx, cy, cw, ch);
+    Ok(Some(crop.resize_exact(
+        out_w,
+        out_h,
+        image::imageops::FilterType::Lanczos3,
+    )))
+}
+
+fn decode_jpeg_bytes(
+    bytes: &[u8],
     width: u32,
-    seek_seconds: f64,
-    timeout_secs: u64,
-    cancel: &CancellationToken,
+    fit: Fit,
+    jpeg_max_pixels: u64,
 ) -> Result<image::DynamicImage, ThumbError> {
-    let seek = format!("{seek_seconds:.3}");
-    let mut child = Command::new(ffmpeg)
-        .args(["-nostdin", "-loglevel", "error", "-ss", &seek, "-i"])
-        .arg(source)
-        .args([
-            "-frames:v",
-            "1",
-            "-an",
-            "-vf",
-            &format!("scale={width}:-2"),
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            ThumbError::failed("ffmpeg", format!("failed to start ffmpeg: {error}"))
-        })?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ThumbError::failed("ffmpeg", "ffmpeg stdout is unavailable"))?;
-    let mut stderr = child.stderr.take();
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(stderr) = stderr.as_mut() {
-            let _ = stderr.read_to_end(&mut bytes);
-        }
-        bytes
-    });
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    loop {
-        if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            let _ = stderr_reader.join();
-            return Err(ThumbError::Cancelled);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let bytes = reader.join().unwrap_or_default();
-                let stderr = stderr_reader.join().unwrap_or_default();
-                if !status.success() || bytes.is_empty() {
-                    tracing::warn!(
-                        status = %status,
-                        stderr = %String::from_utf8_lossy(&stderr[..stderr.len().min(2000)]).trim(),
-                        "ffmpeg frame extraction failed"
-                    );
-                    return Err(ThumbError::failed(
-                        "ffmpeg",
-                        format!("ffmpeg exited with {status}"),
-                    ));
-                }
-                return image::load_from_memory(&bytes).map_err(|error| {
-                    ThumbError::failed(
-                        "decode",
-                        format!("ffmpeg produced an invalid frame: {error}"),
-                    )
-                });
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                let _ = stderr_reader.join();
-                return Err(ThumbError::failed(
-                    "ffmpeg",
-                    format!("failed to poll ffmpeg: {error}"),
-                ));
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            let _ = stderr_reader.join();
-            return Err(ThumbError::failed(
-                "ffmpeg_timeout",
-                format!("ffmpeg exceeded {timeout_secs}s"),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    #[cfg(windows)]
+    {
+        let _ = jpeg_max_pixels;
+        return crate::wic::decode_bytes(bytes, width, fit, 0)
+            .map_err(|error| ThumbError::failed("decode", error));
     }
-}
-
-pub fn detect_ffmpeg() -> Option<PathBuf> {
-    let output = Command::new("ffmpeg").arg("-version").output().ok()?;
-    output.status.success().then(|| PathBuf::from("ffmpeg"))
-}
-
-pub(crate) struct ImageHeader {
-    pub width: u32,
-    pub height: u32,
-    pub jpeg: bool,
-    pub cmyk: bool,
+    #[cfg(not(windows))]
+    {
+        crate::jpeg_large::decode_bytes(bytes, width, fit, jpeg_max_pixels)
+            .map_err(|error| ThumbError::failed("decode", error))
+    }
 }
 
 /// Reads only the image header. Used by grid-thumbnail gating and the
 /// pre-open preview check; never decodes pixel data.
 pub(crate) fn inspect_image(path: &Path) -> Option<ImageHeader> {
-    let reader = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
-    let format = reader.format()?;
-    if format == image::ImageFormat::Jpeg {
-        let file = std::fs::File::open(path).ok()?;
-        let mut decoder = jpeg_decoder::Decoder::new(file);
-        decoder.read_info().ok()?;
-        let info = decoder.info()?;
-        return Some(ImageHeader {
-            width: info.width as u32,
-            height: info.height as u32,
-            jpeg: true,
-            cmyk: info.pixel_format == jpeg_decoder::PixelFormat::CMYK32,
-        });
-    }
-    // Read dimensions from the reader that already sniffed the content.
-    // `image::image_dimensions(path)` reopens the file and picks the decoder
-    // from the extension, so a PNG downloaded as `.jpg` would fail here.
-    let (width, height) = reader.into_dimensions().ok()?;
-    Some(ImageHeader {
-        width,
-        height,
-        jpeg: false,
-        cmyk: false,
-    })
+    crate::imageops::image_header_from_source(path)
 }
 
 /// Drops cached failure records so a raised pixel/byte limit takes effect
@@ -1048,19 +1469,6 @@ pub(crate) async fn clear_failure_records(cache_dir: &Path) {
     .await;
 }
 
-async fn write_failure_record(path: &Path, reason: &str, message: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = crate::platform::create_private_dir_all(parent);
-    }
-    let record = json!({
-        "reason": reason,
-        "message": message,
-        "version": 4,
-        "at": crate::db::unix_now(),
-    });
-    let _ = crate::platform::write_private_file(path, record.to_string().as_bytes());
-}
-
 fn settings_edge(state: &AppState) -> u32 {
     state
         .settings()
@@ -1068,45 +1476,6 @@ fn settings_edge(state: &AppState) -> u32 {
         .thumbnails
         .preview_edge
         .clamp(512, 4096)
-}
-
-fn cache_key(path: &Path, width: u32, fit: Fit, edge: u32) -> Result<String, AppError> {
-    let metadata = std::fs::metadata(path).map_err(io_error)?;
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let mut hasher = Sha256::new();
-    hasher.update(path.to_string_lossy().as_bytes());
-    hasher.update(metadata.len().to_le_bytes());
-    hasher.update(mtime.to_le_bytes());
-    hasher.update(width.to_le_bytes());
-    hasher.update(edge.to_le_bytes());
-    hasher.update(fit.as_str().as_bytes());
-    hasher.update(b"thumb-v4");
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
-pub(crate) fn thumb_paths(
-    cache_dir: &Path,
-    source: &Path,
-    width: u32,
-    fit: Fit,
-    edge: u32,
-) -> Result<(String, PathBuf, PathBuf), AppError> {
-    let key = cache_key(source, width, fit, edge)?;
-    let cache_path = cache_dir
-        .join(&key[0..2])
-        .join(&key[2..4])
-        .join(format!("{key}.jpg"));
-    let failure_path = cache_path.with_extension("fail");
-    Ok((key, cache_path, failure_path))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1146,6 +1515,8 @@ pub async fn image_info(
         return Ok(axum::Json(json!({
             "width": null,
             "height": null,
+            "display_width": null,
+            "display_height": null,
             "pixels": null,
             "limit": null,
             "previewable": previewable,
@@ -1161,27 +1532,134 @@ pub async fn image_info(
     }
     let settings = state.settings();
     let source = resolved.absolute.clone();
-    let header = tokio::task::spawn_blocking(move || inspect_image(&source))
+    if crate::raw::is_raw(&source) {
+        let preview_source = source.clone();
+        let dimensions =
+            tokio::task::spawn_blocking(move || crate::raw::preview_dimensions(&preview_source))
+                .await
+                .map_err(|err| {
+                    AppError::internal(anyhow::anyhow!("RAW preview task failed: {err}"))
+                })?;
+        let Some((width, height)) = dimensions else {
+            return Ok(axum::Json(json!({
+                "width": null,
+                "height": null,
+                "display_width": null,
+                "display_height": null,
+                "pixels": null,
+                "limit": null,
+                "previewable": false,
+                "reason": "raw_preview",
+            })));
+        };
+        let pixels = u64::from(width) * u64::from(height);
+        let limit = settings.settings.thumbnails.max_pixels;
+        let previewable = pixels <= limit;
+        return Ok(axum::Json(json!({
+            "width": width,
+            "height": height,
+            "display_width": width,
+            "display_height": height,
+            "pixels": pixels,
+            "limit": limit,
+            "previewable": previewable,
+            "reason": if previewable { serde_json::Value::Null } else { json!("too_large") },
+        })));
+    }
+    if is_avif_extension(&source) {
+        let probe = source.clone();
+        let dimensions =
+            tokio::task::spawn_blocking(move || crate::properties::avif_dimensions(&probe))
+                .await
+                .map_err(|err| {
+                    AppError::internal(anyhow::anyhow!("AVIF header task failed: {err}"))
+                })?;
+        let limit = settings.settings.thumbnails.max_pixels;
+        let pixels = dimensions.map(|(width, height)| u64::from(width) * u64::from(height));
+        let previewable = pixels.is_none_or(|pixels| pixels <= limit);
+        return Ok(axum::Json(json!({
+            "width": dimensions.map(|(width, _)| width),
+            "height": dimensions.map(|(_, height)| height),
+            "display_width": dimensions.map(|(width, _)| width),
+            "display_height": dimensions.map(|(_, height)| height),
+            "pixels": pixels,
+            "limit": limit,
+            "previewable": previewable,
+            "reason": if previewable { serde_json::Value::Null } else { json!("too_large") },
+        })));
+    }
+    let pages = if matches!(
+        source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "tif" | "tiff"
+    ) {
+        let page_source = source.clone();
+        tokio::task::spawn_blocking(move || tiff_page_count(&page_source))
+            .await
+            .map_err(|err| AppError::internal(anyhow::anyhow!("TIFF page task failed: {err}")))?
+    } else {
+        None
+    };
+    let tiff_stream = if matches!(
+        source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "tif" | "tiff"
+    ) {
+        let probe = source.clone();
+        tokio::task::spawn_blocking(move || crate::tiff_stream::probe(&probe).is_some())
+            .await
+            .map_err(|err| AppError::internal(anyhow::anyhow!("TIFF probe task failed: {err}")))?
+    } else {
+        false
+    };
+    let header_source = source.clone();
+    let header = tokio::task::spawn_blocking(move || inspect_image(&header_source))
         .await
         .map_err(|err| AppError::internal(anyhow::anyhow!("image header task failed: {err}")))?;
     let Some(header) = header else {
         return Ok(axum::Json(json!({
             "width": null,
             "height": null,
+            "display_width": null,
+            "display_height": null,
             "pixels": null,
             "limit": null,
             "previewable": false,
             "reason": "unsupported",
         })));
     };
+    let orientation_source = source.clone();
+    let orientation =
+        tokio::task::spawn_blocking(move || crate::properties::orientation(&orientation_source))
+            .await
+            .unwrap_or(1);
+    let (display_width, display_height) = if orientation >= 5 {
+        (header.height, header.width)
+    } else {
+        (header.width, header.height)
+    };
     let pixels = header.width as u64 * header.height as u64;
-    let limit = if header.jpeg && !header.cmyk {
+    let limit = if header.jpeg {
         settings.settings.thumbnails.jpeg_max_pixels
     } else {
         settings.settings.thumbnails.max_pixels
     };
     let (previewable, reason) = if metadata.len() > settings.settings.thumbnails.max_source_bytes {
         (false, Some("max_source"))
+    } else if header.jpeg || tiff_stream {
+        if header.jpeg && pixels > limit {
+            (false, Some("too_large"))
+        } else {
+            (true, None)
+        }
     } else if pixels > limit {
         (false, Some("too_large"))
     } else {
@@ -1190,10 +1668,13 @@ pub async fn image_info(
     Ok(axum::Json(json!({
         "width": header.width,
         "height": header.height,
+        "display_width": display_width,
+        "display_height": display_height,
         "pixels": pixels,
         "limit": limit,
         "previewable": previewable,
         "reason": reason,
+        "pages": pages,
     })))
 }
 
@@ -1221,7 +1702,7 @@ pub async fn status(
         .clamp(16, settings_edge(&state));
     let cache_dir = settings.settings.cache_dir.join("thumbs");
     let (_key, cache_path, failure_path) =
-        thumb_paths(&cache_dir, &resolved.absolute, edge, fit, edge)?;
+        thumb_paths(&cache_dir, &resolved.absolute, edge, fit, edge, 0)?;
     if tokio::fs::metadata(&cache_path).await.is_ok() {
         return Ok(axum::Json(json!({ "state": "ready" })));
     }
@@ -1318,7 +1799,7 @@ pub async fn retry(
     }
     for width in widths {
         let (_key, cache_path, failure_path) =
-            thumb_paths(&cache_dir, &resolved.absolute, width, fit, width)?;
+            thumb_paths(&cache_dir, &resolved.absolute, width, fit, width, 0)?;
         if tokio::fs::remove_file(&cache_path).await.is_ok() {
             cleared += 1;
         }
@@ -1349,87 +1830,6 @@ async fn audit(state: &Arc<AppState>, user_id: i64, action: &str, path: &str, he
         .await;
 }
 
-fn image_response(bytes: Vec<u8>, key: &str) -> Result<Response, AppError> {
-    let mut response = Response::new(Body::from(bytes));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
-    );
-    response.headers_mut().insert(
-        header::ETAG,
-        HeaderValue::from_str(&format!("\"{key}\""))
-            .map_err(|err| AppError::internal(anyhow::anyhow!(err)))?,
-    );
-    Ok(response)
-}
-
-static LAST_CACHE_PRUNE: AtomicU64 = AtomicU64::new(0);
-
-/// `prune_cache` stats every cached thumbnail. Running it after every
-/// generated image turns thumbnail generation quadratic on large caches.
-fn maybe_prune_cache(directory: &Path, max_bytes: u64) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
-    let last = LAST_CACHE_PRUNE.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 60 {
-        return;
-    }
-    if LAST_CACHE_PRUNE
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    let _ = prune_cache(directory, max_bytes);
-}
-
-fn prune_cache(directory: &Path, max_bytes: u64) -> anyhow::Result<()> {
-    if max_bytes == 0 {
-        return Ok(());
-    }
-    let mut files = Vec::new();
-    collect_cache_files(directory, &mut files);
-    let mut total: u64 = files.iter().map(|(_, size, _)| *size).sum();
-    if total <= max_bytes {
-        return Ok(());
-    }
-    let target = max_bytes.saturating_mul(90) / 100;
-    files.sort_by_key(|(_, _, modified)| *modified);
-    for (path, size, _) in files {
-        if total <= target {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(size);
-        }
-    }
-    Ok(())
-}
-
-fn collect_cache_files(
-    directory: &Path,
-    files: &mut Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
-) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if metadata.is_dir() {
-            collect_cache_files(&entry.path(), files);
-        } else if metadata.is_file() {
-            files.push((entry.path(), metadata.len(), metadata.modified().ok()));
-        }
-    }
-}
-
 fn io_error(error: std::io::Error) -> AppError {
     AppError::internal(anyhow::Error::from(error))
 }
@@ -1450,11 +1850,37 @@ mod image_header_tests {
         assert_eq!((header.width, header.height), (8, 6));
         assert!(!header.jpeg);
     }
+
+    #[test]
+    fn transparent_preview_keeps_alpha_and_clears_hidden_rgb() {
+        use super::encode_image_output;
+        let image = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 255, 0, 255])
+            .expect("rgba image");
+        let encoded = encode_image_output(&image::DynamicImage::ImageRgba8(image), 82)
+            .expect("encode preview");
+        assert!(encoded.starts_with(b"\x89PNG"));
+        let decoded = image::load_from_memory(&encoded)
+            .expect("decode png")
+            .to_rgba8();
+        let transparent = decoded.get_pixel(0, 0);
+        assert_eq!(transparent.0[3], 0);
+        assert_eq!(&transparent.0[..3], &[0, 0, 0]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn opaque_preview_stays_jpeg() {
+        use super::encode_image_output;
+        let image = image::RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).expect("rgb image");
+        let encoded = encode_image_output(&image::DynamicImage::ImageRgb8(image), 82)
+            .expect("encode preview");
+        assert!(encoded.starts_with(b"\xFF\xD8"));
+    }
 }
 
 #[cfg(test)]
 mod duration_tests {
-    use super::parse_duration;
+    use super::video::parse_duration;
 
     #[test]
     fn parses_ffmpeg_duration() {

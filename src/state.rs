@@ -171,6 +171,7 @@ pub struct AppState {
     pub ffmpeg: Option<PathBuf>,
     pub thumb_semaphore: Arc<Semaphore>,
     pub thumb_preview_semaphore: Arc<Semaphore>,
+    pub large_image_semaphore: Arc<Semaphore>,
     zip_semaphore: Mutex<Arc<Semaphore>>,
     pub jobs: Arc<JobManager>,
     pub gate: Arc<crate::gate::ChangeGate>,
@@ -315,12 +316,14 @@ impl AppState {
             .preview_workers
             .clamp(1, thumb_workers);
         let thumb_list_workers = thumb_workers.saturating_sub(preview_workers).max(1);
-        let ffmpeg =
-            if snapshot.settings.thumbnails.video || snapshot.settings.media.audio_transcode {
-                crate::thumbs::detect_ffmpeg()
-            } else {
-                None
-            };
+        let ffmpeg = if snapshot.settings.thumbnails.video
+            || snapshot.settings.thumbnails.avif
+            || snapshot.settings.media.audio_transcode
+        {
+            crate::thumbs::detect_ffmpeg()
+        } else {
+            None
+        };
         let events = EventBus::new(256);
         let jobs = JobManager::new(
             db.clone(),
@@ -365,6 +368,7 @@ impl AppState {
             ffmpeg,
             thumb_semaphore: Arc::new(Semaphore::new(thumb_list_workers)),
             thumb_preview_semaphore: Arc::new(Semaphore::new(preview_workers)),
+            large_image_semaphore: Arc::new(Semaphore::new(1)),
             zip_semaphore: Mutex::new(Arc::new(Semaphore::new(zip_permits))),
             jobs,
             gate: Arc::new(crate::gate::ChangeGate::default()),

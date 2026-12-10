@@ -4,7 +4,11 @@
 
 FileHub 是一个单可执行文件的自托管文件管理器。它在浏览器里提供文件浏览、断点续传、分享、搜索、缩略图和管理后台，运行时不需要 Node 或独立数据库服务；如果偏好 Docker，也提供官方镜像。
 
+> **Docker：** `docker run -d --name filehub -p 8080:8080 -v filehub-data:/data ghcr.io/llesue/filehub:latest`，固定版本、Compose 和升级说明见 [Docker](#docker)。
+
 前端是嵌入 Rust 二进制的 Svelte 5 SPA，元数据存放在 SQLite，文件仍然在文件系统里。Linux 发布物是单个静态 musl 二进制；Windows 使用同一套代码，单独产出 `filehub.exe`。
+
+0.3.2 版本大量借鉴了 Micasa 项目在大图查看、tile 缓存、缩略图调度、图像解码和灯箱交互上的经验；实现按 FileHub 的浏览器/服务端架构重新适配，不共享代码。
 
 ![FileHub 主界面](docs/assets/filehub-home-grid.png)
 
@@ -140,7 +144,13 @@ sudo install -d -o 1000 -g 1000 -m 700 /srv/filehub
 -v /mnt/media:/mnt/media:ro
 ```
 
-[`docker/compose.yaml`](docker/compose.yaml) 是带只读根文件系统和 capability 收敛的 Compose 示例。官方镜像不包含 `ffmpeg`，视频缩略图和音频转码默认不可用；需要时基于官方镜像派生，把静态 `ffmpeg` 和 `ffprobe` 复制到 `/usr/local/bin`。升级方式是拉取新标签并重建容器，数据库迁移会在启动时自动执行；升级前先备份 `/data`。
+也可以直接运行 Compose 示例：
+
+```bash
+docker compose -f docker/compose.yaml up -d
+```
+
+[`docker/compose.yaml`](docker/compose.yaml) 使用只读根文件系统并收敛 capability。官方镜像不包含 `ffmpeg`，视频缩略图和音频转码默认不可用；需要时基于官方镜像派生，把静态 `ffmpeg` 和 `ffprobe` 复制到 `/usr/local/bin`。升级方式是拉取新标签并重建容器，数据库迁移会在启动时自动执行；升级前先备份 `/data`。
 
 ### Windows
 
@@ -358,7 +368,7 @@ tests/        Rust 集成测试
 ## 已知边界
 
 - 不支持非 UTF-8 文件名，也不进入索引/搜索
-- 不生成 HEIC/HEIF/RAW 缩略图
+- 不生成 HEIC/HEIF 缩略图；RAW 使用文件内嵌的 JPEG 预览
 - 视频缩略图依赖可选的系统 `ffmpeg`
 - Windows USN 增量索引已实现，但上线前应先在目标 NTFS 卷上验证 rename/delete/USN 失效回退场景。
 - 每个数据库只支持一个 FileHub 实例

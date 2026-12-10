@@ -14,6 +14,7 @@ pub struct Settings {
     pub users_root: PathBuf,
     pub cache_dir: PathBuf,
     pub thumbnails: ThumbnailsSettings,
+    pub preview: PreviewSettings,
     pub symlinks: SymlinkSettings,
     pub index: IndexSettings,
     pub hash: HashSettings,
@@ -43,6 +44,7 @@ impl Default for Settings {
             users_root: crate::platform::default_data_dir().join("users"),
             cache_dir: crate::platform::default_data_dir().join("cache"),
             thumbnails: ThumbnailsSettings::default(),
+            preview: PreviewSettings::default(),
             symlinks: SymlinkSettings::default(),
             index: IndexSettings::default(),
             hash: HashSettings::default(),
@@ -79,10 +81,27 @@ pub struct ThumbnailsSettings {
     pub max_pixels: u64,
     pub jpeg_max_pixels: u64,
     pub video: bool,
+    pub avif: bool,
     pub video_seek_seconds: u64,
     pub video_seek_percent: u32,
     pub video_timeout_secs: u64,
     pub cache_max_bytes: u64,
+    /// Build 1:1 tiles for images whose estimated decode cost exceeds the
+    /// trigger. Tiles make huge progressive JPEG, PNG and TIFF files cheap to
+    /// pan at 100%.
+    pub tile_cache: bool,
+    pub tile_trigger_ms: u32,
+    pub tile_min_pixels: u64,
+    pub tile_max_pixels: u64,
+    pub tile_size: u32,
+    pub tile_cache_max_bytes: u64,
+    pub tile_cache_max_age_days: u64,
+    pub tile_max_file_bytes: u64,
+    pub tile_ms_per_mp_progressive: f32,
+    pub tile_ms_per_mp_tiff: f32,
+    pub tile_ms_per_mp_png: f32,
+    pub tile_ms_per_mp_other: f32,
+    pub tile_cpu_max_percent: f32,
 }
 
 impl Default for ThumbnailsSettings {
@@ -96,10 +115,39 @@ impl Default for ThumbnailsSettings {
             max_pixels: 50_000_000,
             jpeg_max_pixels: 1_000_000_000,
             video: true,
+            avif: true,
             video_seek_seconds: 1,
             video_seek_percent: 33,
             video_timeout_secs: 15,
             cache_max_bytes: 2 * 1024 * 1024 * 1024,
+            tile_cache: true,
+            tile_trigger_ms: 500,
+            tile_min_pixels: 8_000_000,
+            tile_max_pixels: 300_000_000,
+            tile_size: 1024,
+            tile_cache_max_bytes: 5 * 1024 * 1024 * 1024,
+            tile_cache_max_age_days: 7,
+            tile_max_file_bytes: 1024 * 1024 * 1024,
+            tile_ms_per_mp_progressive: 8.0,
+            tile_ms_per_mp_tiff: 20.0,
+            tile_ms_per_mp_png: 3.0,
+            tile_ms_per_mp_other: 4.0,
+            tile_cpu_max_percent: 65.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewSettings {
+    /// Enter the 360° panorama viewer automatically for 2:1 images.
+    pub auto_panorama: bool,
+}
+
+impl Default for PreviewSettings {
+    fn default() -> Self {
+        Self {
+            auto_panorama: true,
         }
     }
 }
@@ -511,6 +559,21 @@ impl Settings {
         }
         if self.thumbnails.video_seek_percent > 100 {
             bail!("thumbnails.video_seek_percent must be between 0 and 100");
+        }
+        if !(256..=4096).contains(&self.thumbnails.tile_size) {
+            bail!("thumbnails.tile_size must be between 256 and 4096");
+        }
+        if self.thumbnails.tile_max_pixels < self.thumbnails.tile_min_pixels {
+            bail!("thumbnails.tile_max_pixels must be at least tile_min_pixels");
+        }
+        if self.thumbnails.tile_trigger_ms > 30_000 {
+            bail!("thumbnails.tile_trigger_ms must be at most 30000");
+        }
+        if self.thumbnails.tile_cache_max_age_days == 0 {
+            bail!("thumbnails.tile_cache_max_age_days must be greater than zero");
+        }
+        if !(0.0..=100.0).contains(&self.thumbnails.tile_cpu_max_percent) {
+            bail!("thumbnails.tile_cpu_max_percent must be between 0 and 100");
         }
         if self.uploads.chunk_size == 0 {
             bail!("uploads.chunk_size must be greater than zero");

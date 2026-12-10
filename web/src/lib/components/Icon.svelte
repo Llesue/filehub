@@ -41,6 +41,9 @@
     | 'server'
     | 'globe'
     | 'lock'
+    | 'rotate-cw'
+    | 'rotate-ccw'
+    | 'check'
     | 'plus'
     | 'unlink'
     | 'volume'
@@ -195,6 +198,14 @@
   {:else if name === 'lock'}
     <rect x="5" y="10" width="14" height="10" rx="2" />
     <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+  {:else if name === 'rotate-cw'}
+    <path d="M20 11a8 8 0 1 0-2.3 6.7" />
+    <path d="M20 4v7h-7" />
+  {:else if name === 'rotate-ccw'}
+    <path d="M4 11a8 8 0 1 1 2.3 6.7" />
+    <path d="M4 4v7h7" />
+  {:else if name === 'check'}
+    <path d="m5 12 4 4L19 6" />
   {:else if name === 'plus'}
     <path d="M12 5v14M5 12h14" />
   {:else if name === 'unlink'}

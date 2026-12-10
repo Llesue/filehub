@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FileHub API
-  version: 0.3.1
+  version: 0.3.2
   description: FileHub 自托管文件管理器 API。所有业务接口前缀 /api/v1。
 servers:
   - url: /
@@ -288,7 +288,7 @@ paths:
     get:
       tags: [files]
       summary: 图片头信息与预览可行性预检
-      description: 只读图片头，不解码像素。超过 JPEG/其他图片像素上限或源文件大小上限时 `previewable=false`，客户端不应打开灯箱。
+      description: 只读图片头，不解码像素。JPEG 使用独立的 JPEG 像素上限；可流式解码的大 TIFF 不再因源像素数被拒绝。超过硬上限或源文件大小上限时 `previewable=false`。
       parameters:
         - { name: root, in: query, required: true, schema: { type: integer, format: int64 } }
         - { name: path, in: query, required: true, schema: { type: string } }
@@ -302,16 +302,20 @@ paths:
                 properties:
                   width: { type: integer, nullable: true }
                   height: { type: integer, nullable: true }
+                  display_width: { type: integer, nullable: true, description: 应用 EXIF 方向后的显示宽度 }
+                  display_height: { type: integer, nullable: true, description: 应用 EXIF 方向后的显示高度 }
                   pixels: { type: integer, format: int64, nullable: true }
                   limit: { type: integer, format: int64, nullable: true }
                   previewable: { type: boolean }
                   reason: { type: string, nullable: true, enum: [too_large, max_source, unsupported, null] }
+                  pages: { type: integer, nullable: true, description: 多页 TIFF 的页数 }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
   /api/v1/properties:
     get:
       tags: [files]
       summary: 文件/目录属性（含图片尺寸与 EXIF）
+      description: 图片文件额外返回 `image.width`、`image.height`、`image.format`、`image.color_space`；多页 TIFF 返回 `image.pages`，RAW 返回 `image.raw_preview=true`，AVIF 返回 `image.server_preview=ffmpeg`，等距圆柱投影的 2:1 图片返回 `image.panorama=true`，动态 PNG/WebP 返回 `image.animated=true`。
       parameters:
         - { name: root, in: query, required: true, schema: { type: integer, format: int64 } }
         - { name: path, in: query, required: true, schema: { type: string } }
@@ -648,16 +652,67 @@ paths:
       parameters:
         - { name: root, in: query, required: true, schema: { type: integer, format: int64 } }
         - { name: path, in: query, required: true, schema: { type: string } }
-        - { name: w, in: query, schema: { type: integer, minimum: 16, maximum: 4096, default: 256 } }
-        - { name: edge, in: query, schema: { type: integer, minimum: 16, maximum: 4096, description: 长边上限受 thumbnails.preview_edge 限制 } }
+        - { name: w, in: query, schema: { type: integer, minimum: 16, maximum: 8192, default: 256 } }
+        - { name: edge, in: query, schema: { type: integer, minimum: 16, maximum: 8192, description: 长边上限受 thumbnails.preview_edge 限制；panorama=1 时允许到 8192 } }
         - { name: fit, in: query, schema: { type: string, enum: [width, short, long], default: width } }
+        - { name: page, in: query, schema: { type: integer, minimum: 0, default: 0 }, description: 多页 TIFF 的页序号（从 0 开始） }
         - { name: wait, in: query, schema: { type: integer, enum: [0, 1], default: 0 } }
+        - { name: panorama, in: query, schema: { type: integer, enum: [0, 1], default: 0 }, description: 全景灯箱请求 8192px 长边预览 }
       responses:
         '200':
-          description: image/jpeg；异步占位响应为 image/png
+          description: image/jpeg；透明图返回 image/png；异步占位响应为 image/png
           headers:
             X-FileHub-Thumb-State:
               schema: { type: string, enum: [pending] }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/thumb/crop:
+    get:
+      tags: [files]
+      summary: 灯箱放大后的高分辨率裁剪
+      description: 坐标基于应用 EXIF 方向后的源图，返回 JPEG。结果按源文件大小/mtime、裁剪矩形、页码和缩放写入缩略图缓存。仅支持本地根；RAW 使用内嵌 JPEG，多页 TIFF 支持 `page`。
+      parameters:
+        - { name: root, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: path, in: query, required: true, schema: { type: string } }
+        - { name: x, in: query, required: true, schema: { type: integer, minimum: 0 } }
+        - { name: y, in: query, required: true, schema: { type: integer, minimum: 0 } }
+        - { name: w, in: query, required: true, schema: { type: integer, minimum: 1 } }
+        - { name: h, in: query, required: true, schema: { type: integer, minimum: 1 } }
+        - { name: scale, in: query, schema: { type: number, minimum: 0.05, maximum: 4, default: 1 } }
+        - { name: page, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: tiles, in: query, schema: { type: integer, enum: [0, 1], default: 1 }, description: '`0` 不触发生成 1:1 tile 缓存（移动端）；已有缓存仍会使用' }
+      responses:
+        '200': { description: image/jpeg；透明裁剪返回 image/png }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+  /api/v1/fs/image-rotate:
+    post:
+      tags: [files]
+      summary: 按 90° 旋转图片方向
+      description: 只改写 JPEG/TIFF 的 EXIF Orientation，不重新编码像素；RAW 和不支持的格式返回 400。需要写权限和 CSRF。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [root, path, direction]
+              properties:
+                root: { type: integer, format: int64 }
+                path: { type: string }
+                direction: { type: string, enum: [cw, ccw] }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
   /api/v1/thumb/cancel:
     post:
@@ -1639,6 +1694,18 @@ paths:
     get:
       tags: [files]
       summary: 当前用户用量与配额
+      responses:
+        '200': { description: OK }
+  /api/v1/thumb/tile-status:
+    get:
+      tags: [files]
+      summary: 查询大图 1:1 tile 缓存状态
+      description: 返回 ready / building / deferred / failed / disabled / missing。允许建缓存时会顺带启动后台任务。
+      parameters:
+        - { name: root, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: path, in: query, required: true, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: tiles, in: query, schema: { type: integer, enum: [0, 1], default: 1 } }
       responses:
         '200': { description: OK }
   /api/v1/thumb/status:

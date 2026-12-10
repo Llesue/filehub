@@ -273,6 +273,7 @@ async fn apply_owner(state: &Arc<AppState>, mount: &super::db::FederationMount, 
         .db
         .federation_update_mount_owner(mount.id, name, version)
         .await;
+    crate::federation::mounts::clear_avatar_cache(state);
     state.events.publish(
         "roots.changed",
         Some(mount.user_id),

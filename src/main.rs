@@ -31,6 +31,21 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Build the 1:1 tile cache for a huge image
+    #[command(hide = true)]
+    Tiles {
+        /// Source image
+        source: PathBuf,
+        /// Cache directory (the directory that contains `tiles/`)
+        #[arg(long)]
+        cache: PathBuf,
+        /// Image page, for multi-page TIFF
+        #[arg(long, default_value_t = 0)]
+        page: u32,
+        /// Tile size override
+        #[arg(long)]
+        tile: Option<u32>,
+    },
     /// First-run setup and upgrade
     Setup {
         /// Accept the defaults without prompting
@@ -98,6 +113,18 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let cli = Cli::parse();
+    if let Some(Command::Tiles {
+        source,
+        cache,
+        page,
+        tile,
+    }) = &cli.command
+    {
+        let path = filehub::tiles::generate_cli(source, cache, *page, *tile)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        println!("{}", path.display());
+        return Ok(());
+    }
     if let Some(Command::Service { action }) = &cli.command {
         #[cfg(windows)]
         {

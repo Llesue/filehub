@@ -4,7 +4,11 @@
 
 FileHub is a self-hosted file manager built around a single executable. It gives you a browser-based file browser, resumable uploads, sharing, search, thumbnails, and a small administration console without Node or a separate database server at runtime. An optional container image is available if you prefer Docker.
 
+> **Docker:** `docker run -d --name filehub -p 8080:8080 -v filehub-data:/data ghcr.io/llesue/filehub:latest` — see [Docker](#docker) for pinned tags, Compose, and upgrades.
+
 The web UI is a Svelte 5 SPA embedded into the Rust binary. Data lives in SQLite (compiled in with `rusqlite`) and the filesystem. A release build is one static Linux binary; Windows builds use the same codebase and produce a separate `filehub.exe`.
+
+Version 0.3.2 borrows heavily from the Micasa project's experience with large-image viewing, tile caching, thumbnail scheduling, image decoding and lightbox interaction. The implementations were adapted to FileHub's browser/server architecture rather than shared as code.
 
 ![FileHub home directory](docs/assets/filehub-home-grid.png)
 
@@ -125,7 +129,13 @@ On first start, open the UI and use the setup token from `docker logs filehub` (
 -v /mnt/media:/mnt/media:ro
 ```
 
-See [`docker/compose.yaml`](docker/compose.yaml) for a Compose example with a read-only root filesystem and dropped capabilities. The image does not bundle `ffmpeg`, so video thumbnails and audio transcoding are disabled; to enable them, derive an image and copy static `ffmpeg` and `ffprobe` into `/usr/local/bin`. Upgrade by pulling the new tag and recreating the container; migrations run on startup. Back up `/data` first.
+Or run the Compose example directly:
+
+```bash
+docker compose -f docker/compose.yaml up -d
+```
+
+[`docker/compose.yaml`](docker/compose.yaml) uses a read-only root filesystem and dropped capabilities. The image does not bundle `ffmpeg`, so video thumbnails and audio transcoding are disabled; to enable them, derive an image and copy static `ffmpeg` and `ffprobe` into `/usr/local/bin`. Upgrade by pulling the new tag and recreating the container; migrations run on startup. Back up `/data` first.
 
 ### Windows
 
@@ -345,7 +355,7 @@ tests/        Rust integration tests
 ## Known limitations
 
 - Non-UTF-8 filenames are not supported and are excluded from indexing/search.
-- HEIC/HEIF/RAW thumbnails are not generated.
+- HEIC/HEIF thumbnails are not generated; RAW files use their embedded JPEG preview.
 - Video thumbnails require an optional system `ffmpeg`.
 - Windows USN incremental indexing is implemented but should be validated against the target NTFS volume before production rollout.
 - FileHub is designed for a single application instance per database.

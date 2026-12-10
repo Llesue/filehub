@@ -3,6 +3,45 @@
   import { slide } from 'svelte/transition';
   import { SvelteMap } from 'svelte/reactivity';
   import { api, type AdminRoot, type ServerPath, type SettingsResponse, type User } from '../api';
+  import {
+    DOWNLOAD_KEYS,
+    FEATURE_KEYS,
+    FEDERATION_KEYS,
+    INDEX_KEYS,
+    JOB_KEYS,
+    LOG_KEYS,
+    indexBoolFields,
+    indexListFields,
+    indexNumberFields,
+    jobResourceFields,
+    jobRetentionFields,
+    logNumberFields,
+    mediaBoolFields,
+    mediaByteFields,
+    securityBoolFields,
+    securityListFields,
+    securityNumberFields,
+    stunListFields,
+    thumbBoolFields,
+    thumbByteFields,
+    thumbNumberFields,
+    unzipByteFields,
+    unzipNumberFields,
+    uploadByteFields,
+    uploadNumberFields,
+    MEDIA_KEYS,
+    NEW_USER_KEYS,
+    NUMBER_DEFAULTS,
+    PREVIEW_KEYS,
+    RESTART_KEYS,
+    SECURITY_KEYS,
+    UNZIP_KEYS,
+    UPLOAD_KEYS,
+    type BoolField,
+    type ByteField,
+    type ListField,
+    type NumberField,
+  } from '../adminFields';
   import { branding, brandMark, loadBranding } from '../branding';
   import { language, localeOf, t } from '../i18n';
   import { showNotice } from '../notices';
@@ -23,9 +62,89 @@
   import ModeSwitch from './ModeSwitch.svelte';
   import Switch from './Switch.svelte';
 
+  let numberSettings = $state<Record<string, number>>({ ...NUMBER_DEFAULTS });
+  let numberReady = $state(false);
+  let listSettings = $state<Record<string, string>>({
+    'index.ignore': '.git\nnode_modules\n@eaDir',
+    'security.trusted_proxies': '',
+    'federation.stun_servers': 'stun:stun.miwifi.com:3478\nstun:stun.cloudflare.com:3478',
+  });
+  let listReady = $state(false);
+  let stunChecking = $state(false);
+  let stunCheckError = $state('');
+  let stunCheck = $state<Awaited<ReturnType<typeof api.checkStun>> | null>(null);
+
+  $effect(() => {
+    if (!settings) return;
+    if (!numberReady) {
+      for (const key of Object.keys(NUMBER_DEFAULTS)) {
+        const value = Number(setting(key));
+        numberSettings[key] = Number.isFinite(value) ? value : (NUMBER_DEFAULTS[key] ?? 0);
+      }
+      numberReady = true;
+    }
+    if (!listReady) {
+      const ignore = setting('index.ignore');
+      listSettings['index.ignore'] = Array.isArray(ignore)
+        ? ignore.join('\n')
+        : String(ignore ?? '');
+      const proxies = setting('security.trusted_proxies');
+      listSettings['security.trusted_proxies'] = Array.isArray(proxies)
+        ? proxies.join('\n')
+        : String(proxies ?? '');
+      const stun = setting('federation.stun_servers');
+      listSettings['federation.stun_servers'] = Array.isArray(stun)
+        ? stun.join('\n')
+        : String(stun ?? '');
+      listReady = true;
+    }
+  });
+
+  function saveNumberField(field: NumberField): void {
+    const value = Number(numberSettings[field.key]);
+    if (!Number.isFinite(value) || value < field.min || value > field.max) {
+      markSettingState(field.key, 'error', t($language, '数值超出允许范围'));
+      return;
+    }
+    queueSetting(field.key, Math.round(value));
+  }
+
+  function saveListField(field: ListField): void {
+    const values = (listSettings[field.key] ?? '')
+      .split(/[\n,]/)
+      .map((value) => value.trim())
+      .filter(Boolean);
+    queueSetting(field.key, values);
+    if (field.key === 'federation.stun_servers') {
+      stunCheck = null;
+      stunCheckError = '';
+    }
+  }
+
+  async function checkStun(field: ListField): Promise<void> {
+    const servers = (listSettings[field.key] ?? '')
+      .split(/[\n,]/)
+      .map((value) => value.trim())
+      .filter(Boolean);
+    stunChecking = true;
+    stunCheckError = '';
+    stunCheck = null;
+    try {
+      stunCheck = await api.checkStun(servers, csrf);
+    } catch (error) {
+      stunCheckError = error instanceof Error ? error.message : String(error);
+    } finally {
+      stunChecking = false;
+    }
+  }
+
+  function byteValue(key: string, fallback: number): number {
+    const value = Number(setting(key));
+    return Number.isFinite(value) ? value : fallback;
+  }
+
   const collapseDuration =
-    typeof window !== 'undefined' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
       ? 0
       : 180;
 
@@ -340,9 +459,7 @@
     }
   }
 
-  async function assignPaths(
-    items: Array<{ path: ServerPath; readOnly: boolean }>,
-  ): Promise<void> {
+  async function assignPaths(items: Array<{ path: ServerPath; readOnly: boolean }>): Promise<void> {
     if (!assignUser) return;
     const assignedNow: string[] = [];
     try {
@@ -554,8 +671,7 @@
         }
         if ('ui.brand_name' in values) void loadBranding();
       } catch (error) {
-        const message =
-          error instanceof Error ? error.message : t($language, '系统设置保存失败');
+        const message = error instanceof Error ? error.message : t($language, '系统设置保存失败');
         showNotice(message);
         for (const key of Object.keys(values)) {
           if (!pendingSettings.has(key)) markSettingState(key, 'error', message);
@@ -705,12 +821,23 @@
   let previewEdge = $state(2048);
   let jpegMaxMp = $state(1000);
   let maxPixelsMp = $state(50);
+  let tileTriggerMs = $state(500);
+  let tileMinMp = $state(8);
+  let tileMaxMp = $state(300);
+  let tileCacheMaxGb = $state(5);
+  let tileCacheAgeDays = $state(7);
   let thumbSettingsReady = $state(false);
   $effect(() => {
     if (settings && !thumbSettingsReady) {
       previewEdge = Number(setting('thumbnails.preview_edge') ?? 2048);
       jpegMaxMp = Number(setting('thumbnails.jpeg_max_pixels') ?? 1_000_000_000) / 1_000_000;
       maxPixelsMp = Number(setting('thumbnails.max_pixels') ?? 50_000_000) / 1_000_000;
+      tileTriggerMs = Number(setting('thumbnails.tile_trigger_ms') ?? 500);
+      tileMinMp = Number(setting('thumbnails.tile_min_pixels') ?? 8_000_000) / 1_000_000;
+      tileMaxMp = Number(setting('thumbnails.tile_max_pixels') ?? 300_000_000) / 1_000_000;
+      tileCacheMaxGb =
+        Number(setting('thumbnails.tile_cache_max_bytes') ?? 5 * 1024 ** 3) / 1024 ** 3;
+      tileCacheAgeDays = Number(setting('thumbnails.tile_cache_max_age_days') ?? 7);
       thumbSettingsReady = true;
     }
   });
@@ -748,6 +875,11 @@
     saveNumber('thumbnails.preview_edge', previewEdge, 512, 4096);
     saveNumber('thumbnails.jpeg_max_pixels', jpegMaxMp, 1, 100_000, 1_000_000);
     saveNumber('thumbnails.max_pixels', maxPixelsMp, 1, 100_000, 1_000_000);
+    saveNumber('thumbnails.tile_trigger_ms', tileTriggerMs, 0, 30_000);
+    saveNumber('thumbnails.tile_min_pixels', tileMinMp, 1, 100_000, 1_000_000);
+    saveNumber('thumbnails.tile_max_pixels', tileMaxMp, 1, 100_000, 1_000_000);
+    saveNumber('thumbnails.tile_cache_max_bytes', tileCacheMaxGb, 1, 100, 1024 ** 3);
+    saveNumber('thumbnails.tile_cache_max_age_days', tileCacheAgeDays, 1, 3650);
   }
 
   let zipMaxFiles = $state(1000);
@@ -766,345 +898,6 @@
     saveNumber('downloads.zip_concurrency', zipConcurrency, 1, 64);
   }
 
-  type NumberField = {
-    key: string;
-    label: string;
-    min: number;
-    max: number;
-    unit?: string;
-    hint?: string;
-  };
-  type ByteField = { key: string; label: string; min: number; max: number; hint?: string };
-  type BoolField = { key: string; label: string; hint?: string };
-  type ListField = { key: string; label: string; hint?: string; check?: boolean };
-
-  const NUMBER_DEFAULTS: Record<string, number> = {
-    'thumbnails.workers': 5,
-    'thumbnails.preview_workers': 1,
-    'thumbnails.video_timeout_secs': 15,
-    'index.quick_scan_minutes': 60,
-    'index.full_scan_hours': 24,
-    'index.max_entries_per_dir': 200_000,
-    'uploads.session_ttl_hours': 24,
-    'uploads.concurrency_per_user': 32,
-    'downloads.unzip_max_entries': 1000,
-    'downloads.unzip_max_ratio': 200,
-    'jobs.io_workers': 1,
-    'jobs.interactive_workers': 2,
-    'jobs.transfer_workers': 2,
-    'jobs.dir_size_workers': 2,
-    'jobs.index_workers': 2,
-    'jobs.archive_workers': 2,
-    'jobs.media_workers': 1,
-    'jobs.archive_per_user': 2,
-    'jobs.queue_max': 256,
-    'jobs.thumbnail_queue_max': 64,
-    'jobs.dir_size_ttl_seconds': 300,
-    'jobs.dir_size_error_retry_seconds': 60,
-    'jobs.usage_cache_seconds': 900,
-    'jobs.audit_retention_days': 90,
-    'jobs.audit_max_rows': 200_000,
-    'jobs.job_retention_days': 30,
-    'security.session_ttl_hours': 168,
-    'security.public_rate_limit_per_minute': 240,
-    'max_entries_per_user': 1_000_000,
-    'log.retention_days': 14,
-    'symlinks.max_depth': 32,
-    'symlinks.max_hops': 40,
-  };
-
-  let numberSettings = $state<Record<string, number>>({ ...NUMBER_DEFAULTS });
-  let numberReady = $state(false);
-  let listSettings = $state<Record<string, string>>({
-    'index.ignore': '.git\nnode_modules\n@eaDir',
-    'security.trusted_proxies': '',
-    'federation.stun_servers': 'stun:stun.miwifi.com:3478\nstun:stun.cloudflare.com:3478',
-  });
-  let listReady = $state(false);
-  let stunChecking = $state(false);
-  let stunCheckError = $state('');
-  let stunCheck = $state<Awaited<ReturnType<typeof api.checkStun>> | null>(null);
-
-  $effect(() => {
-    if (!settings) return;
-    if (!numberReady) {
-      for (const key of Object.keys(NUMBER_DEFAULTS)) {
-        const value = Number(setting(key));
-        numberSettings[key] = Number.isFinite(value)
-          ? value
-          : (NUMBER_DEFAULTS[key] ?? 0);
-      }
-      numberReady = true;
-    }
-    if (!listReady) {
-      const ignore = setting('index.ignore');
-      listSettings['index.ignore'] = Array.isArray(ignore)
-        ? ignore.join('\n')
-        : String(ignore ?? '');
-      const proxies = setting('security.trusted_proxies');
-      listSettings['security.trusted_proxies'] = Array.isArray(proxies)
-        ? proxies.join('\n')
-        : String(proxies ?? '');
-      const stun = setting('federation.stun_servers');
-      listSettings['federation.stun_servers'] = Array.isArray(stun)
-        ? stun.join('\n')
-        : String(stun ?? '');
-      listReady = true;
-    }
-  });
-
-  function saveNumberField(field: NumberField): void {
-    const value = Number(numberSettings[field.key]);
-    if (!Number.isFinite(value) || value < field.min || value > field.max) {
-      markSettingState(field.key, 'error', t($language, '数值超出允许范围'));
-      return;
-    }
-    queueSetting(field.key, Math.round(value));
-  }
-
-  function saveListField(field: ListField): void {
-    const values = (listSettings[field.key] ?? '')
-      .split(/[\n,]/)
-      .map((value) => value.trim())
-      .filter(Boolean);
-    queueSetting(field.key, values);
-    if (field.key === 'federation.stun_servers') {
-      stunCheck = null;
-      stunCheckError = '';
-    }
-  }
-
-  async function checkStun(field: ListField): Promise<void> {
-    const servers = (listSettings[field.key] ?? '')
-      .split(/[\n,]/)
-      .map((value) => value.trim())
-      .filter(Boolean);
-    stunChecking = true;
-    stunCheckError = '';
-    stunCheck = null;
-    try {
-      stunCheck = await api.checkStun(servers, csrf);
-    } catch (error) {
-      stunCheckError = error instanceof Error ? error.message : String(error);
-    } finally {
-      stunChecking = false;
-    }
-  }
-
-  function byteValue(key: string, fallback: number): number {
-    const value = Number(setting(key));
-    return Number.isFinite(value) ? value : fallback;
-  }
-
-  const thumbNumberFields: NumberField[] = [
-    { key: 'thumbnails.workers', label: '缩略图并发', min: 1, max: 32, hint: '建议 4–6，视频多时降低' },
-    { key: 'thumbnails.preview_workers', label: '预览并发', min: 1, max: 16, hint: '建议 1–2' },
-    { key: 'thumbnails.video_timeout_secs', label: '视频缩略图超时', min: 1, max: 300, unit: '秒' },
-  ];
-  const thumbByteFields: ByteField[] = [
-    { key: 'thumbnails.cache_max_bytes', label: '缩略图缓存上限', min: 0, max: 1024 ** 5 },
-    { key: 'thumbnails.max_source_bytes', label: '源文件大小上限', min: 1, max: 1024 ** 5 },
-  ];
-  const thumbBoolFields: BoolField[] = [
-    { key: 'thumbnails.video', label: '视频缩略图', hint: '需要 ffmpeg' },
-  ];
-
-  const uploadNumberFields: NumberField[] = [
-    { key: 'uploads.session_ttl_hours', label: '上传会话有效期', min: 1, max: 720, unit: '小时' },
-    { key: 'uploads.concurrency_per_user', label: '每用户并发上传', min: 1, max: 256 },
-  ];
-  const uploadByteFields: ByteField[] = [
-    { key: 'uploads.max_file_bytes', label: '单文件上限', min: 1, max: 1024 ** 5 },
-    { key: 'uploads.chunk_size', label: '分块大小', min: 64 * 1024, max: 64 * 1024 ** 2 },
-  ];
-
-  const unzipNumberFields: NumberField[] = [
-    { key: 'downloads.unzip_max_entries', label: '最大条目数', min: 1, max: 1_000_000 },
-    { key: 'downloads.unzip_max_ratio', label: '最大压缩比', min: 2, max: 10_000, hint: '建议 100–500' },
-  ];
-  const unzipByteFields: ByteField[] = [
-    { key: 'downloads.unzip_max_bytes', label: '解压总大小上限', min: 0, max: 1024 ** 5 },
-    { key: 'downloads.unzip_max_entry_bytes', label: '单文件解压上限', min: 0, max: 1024 ** 5 },
-    { key: 'downloads.unzip_ratio_check_bytes', label: '压缩比检查阈值', min: 0, max: 1024 ** 5 },
-  ];
-
-  const indexNumberFields: NumberField[] = [
-    { key: 'index.quick_scan_minutes', label: '快速扫描间隔', min: 1, max: 10_080, unit: '分钟' },
-    { key: 'index.full_scan_hours', label: '全量扫描间隔', min: 1, max: 8_760, unit: '小时' },
-    { key: 'index.max_entries_per_dir', label: '单目录条目上限', min: 1000, max: 2_000_000 },
-  ];
-  const indexBoolFields: BoolField[] = [
-    { key: 'index.auto_index_on_browse', label: '浏览时自动索引' },
-    { key: 'index.scheduled_scans', label: '定时扫描' },
-  ];
-  const indexListFields: ListField[] = [
-    { key: 'index.ignore', label: '索引忽略项', hint: '每行一个目录名' },
-  ];
-
-  const jobResourceFields: NumberField[] = [
-    { key: 'jobs.io_workers', label: '通用 IO worker', min: 1, max: 16 },
-    { key: 'jobs.interactive_workers', label: '交互任务 worker', min: 1, max: 16 },
-    { key: 'jobs.transfer_workers', label: '复制/移动内部线程', min: 1, max: 16 },
-    { key: 'jobs.dir_size_workers', label: '目录大小 worker', min: 1, max: 16 },
-    { key: 'jobs.index_workers', label: '索引 worker', min: 1, max: 16 },
-    { key: 'jobs.archive_workers', label: 'ZIP/解压 worker', min: 1, max: 16 },
-    { key: 'jobs.media_workers', label: '视频转码 worker', min: 1, max: 8 },
-    { key: 'jobs.archive_per_user', label: '每用户 archive 上限', min: 1, max: 32 },
-    { key: 'jobs.queue_max', label: '任务队列上限', min: 8, max: 10_000 },
-    { key: 'jobs.thumbnail_queue_max', label: '缩略图队列上限', min: 8, max: 1000 },
-  ];
-  const jobRetentionFields: NumberField[] = [
-    { key: 'jobs.dir_size_ttl_seconds', label: '目录大小缓存 TTL', min: 10, max: 86_400, unit: '秒' },
-    { key: 'jobs.dir_size_error_retry_seconds', label: '目录大小失败重试', min: 5, max: 3600, unit: '秒' },
-    { key: 'jobs.usage_cache_seconds', label: '用量缓存 TTL', min: 10, max: 86_400, unit: '秒' },
-    { key: 'jobs.audit_retention_days', label: '审计保留天数', min: 1, max: 3650, unit: '天' },
-    { key: 'jobs.audit_max_rows', label: '审计最大行数', min: 1000, max: 10_000_000 },
-    { key: 'jobs.job_retention_days', label: '任务记录保留天数', min: 1, max: 3650, unit: '天' },
-  ];
-
-  const securityNumberFields: NumberField[] = [
-    { key: 'security.session_ttl_hours', label: '登录会话有效期', min: 1, max: 8760, unit: '小时' },
-    { key: 'security.public_rate_limit_per_minute', label: '公开接口每分钟上限', min: 1, max: 100_000 },
-    { key: 'max_entries_per_user', label: '每用户条目上限', min: 0, max: 10_000_000, hint: '0 = 不限制，默认 100 万' },
-    { key: 'symlinks.max_depth', label: '符号链接最大深度', min: 1, max: 128 },
-    { key: 'symlinks.max_hops', label: '符号链接最大跳数', min: 1, max: 128 },
-  ];
-  const securityBoolFields: BoolField[] = [
-    { key: 'security.cookie_secure', label: '仅 HTTPS Cookie', hint: 'HTTPS 部署必须开启' },
-    { key: 'symlinks.allow_create', label: '允许创建符号链接' },
-    { key: 'symlinks.follow_in_index', label: '索引跟随符号链接', hint: '高风险' },
-    { key: 'symlinks.follow_admin_links', label: '跟随管理员信任链接', hint: '高风险' },
-  ];
-  const securityListFields: ListField[] = [
-    { key: 'security.trusted_proxies', label: '可信代理 IP/CIDR', hint: '每行一个，仅填反向代理地址' },
-  ];
-  const stunListFields: ListField[] = [
-    {
-      key: 'federation.stun_servers',
-      label: 'STUN 服务器',
-      hint: '每行一个，按从上到下顺序检测，使用第一个可用的地址。',
-      check: true,
-    },
-  ];
-
-  const mediaByteFields: ByteField[] = [
-    { key: 'media.audio_cache_max_bytes', label: '转码缓存上限', min: 0, max: 1024 ** 5 },
-  ];
-  const mediaBoolFields: BoolField[] = [
-    { key: 'media.audio_transcode', label: '视频音频转码', hint: '需要 ffmpeg，重启生效' },
-  ];
-  const logNumberFields: NumberField[] = [
-    { key: 'log.retention_days', label: '日志保留天数', min: 1, max: 365, unit: '天' },
-  ];
-
-  const RESTART_KEYS = new Set([
-    'jobs.io_workers',
-    'jobs.interactive_workers',
-    'jobs.dir_size_workers',
-    'jobs.index_workers',
-    'jobs.archive_workers',
-    'jobs.media_workers',
-    'jobs.queue_max',
-    'jobs.thumbnail_queue_max',
-    'thumbnails.workers',
-    'thumbnails.preview_workers',
-    'thumbnails.video',
-    'media.audio_transcode',
-  ]);
-
-  const FEATURE_KEYS = ['thumbnails.enabled', 'editor.enabled', 'terminal_enabled'];
-  const FEDERATION_KEYS = [
-    'federation.enabled_outbound',
-    'federation.enabled_inbound',
-    'federation.allow_plaintext_lan',
-    'federation.allow_loopback',
-    'federation.max_mounts_per_user',
-    'federation.max_grants_per_user',
-    'federation.stream_concurrency',
-    'federation.max_chain_depth',
-    'federation.stun_servers',
-  ];
-  const DOWNLOAD_KEYS = [
-    'downloads.zip_max_bytes',
-    'downloads.zip_max_files',
-    'downloads.zip_concurrency',
-    'default_quota_bytes',
-  ];
-  const PREVIEW_KEYS = [
-    'thumbnails.preview_edge',
-    'thumbnails.jpeg_max_pixels',
-    'thumbnails.max_pixels',
-  ];
-  const NEW_USER_KEYS = [
-    'show_hidden_default',
-    'ui.default_theme',
-    'ui.default_locale',
-    'upload_conflict_default',
-  ];
-  const UPLOAD_KEYS = [
-    'uploads.max_file_bytes',
-    'uploads.chunk_size',
-    'uploads.session_ttl_hours',
-    'uploads.concurrency_per_user',
-  ];
-  const UNZIP_KEYS = [
-    'downloads.unzip_max_entries',
-    'downloads.unzip_max_bytes',
-    'downloads.unzip_max_entry_bytes',
-    'downloads.unzip_max_ratio',
-    'downloads.unzip_ratio_check_bytes',
-  ];
-  const INDEX_KEYS = [
-    'index.auto_index_on_browse',
-    'index.scheduled_scans',
-    'index.quick_scan_minutes',
-    'index.full_scan_hours',
-    'index.max_entries_per_dir',
-    'index.ignore',
-  ];
-  const MEDIA_KEYS = [
-    'thumbnails.workers',
-    'thumbnails.preview_workers',
-    'thumbnails.video_timeout_secs',
-    'thumbnails.cache_max_bytes',
-    'thumbnails.max_source_bytes',
-    'thumbnails.video',
-    'media.audio_transcode',
-    'media.audio_cache_max_bytes',
-  ];
-  const JOB_KEYS = [
-    'jobs.io_workers',
-    'jobs.interactive_workers',
-    'jobs.transfer_workers',
-    'jobs.dir_size_workers',
-    'jobs.index_workers',
-    'jobs.archive_workers',
-    'jobs.media_workers',
-    'jobs.archive_per_user',
-    'jobs.queue_max',
-    'jobs.thumbnail_queue_max',
-    'jobs.dir_size_ttl_seconds',
-    'jobs.dir_size_error_retry_seconds',
-    'jobs.usage_cache_seconds',
-    'jobs.dir_size_use_logical',
-    'jobs.audit_retention_days',
-    'jobs.audit_max_rows',
-    'jobs.job_retention_days',
-  ];
-  const SECURITY_KEYS = [
-    'security.session_ttl_hours',
-    'security.cookie_secure',
-    'security.public_rate_limit_per_minute',
-    'security.trusted_proxies',
-    'max_entries_per_user',
-    'symlinks.allow_create',
-    'symlinks.follow_in_index',
-    'symlinks.follow_admin_links',
-    'symlinks.max_depth',
-    'symlinks.max_hops',
-  ];
-  const LOG_KEYS = ['log.retention_days'];
-
   let highRiskUnlocked = $state(false);
   let highRiskPrompt = $state(false);
   let highRiskPassword = $state('');
@@ -1120,9 +913,7 @@
     const ignore = setting('index.ignore');
     listSettings['index.ignore'] = Array.isArray(ignore) ? ignore.join('\n') : '';
     const proxies = setting('security.trusted_proxies');
-    listSettings['security.trusted_proxies'] = Array.isArray(proxies)
-      ? proxies.join('\n')
-      : '';
+    listSettings['security.trusted_proxies'] = Array.isArray(proxies) ? proxies.join('\n') : '';
     const stun = setting('federation.stun_servers');
     listSettings['federation.stun_servers'] = Array.isArray(stun)
       ? stun.join('\n')
@@ -1130,6 +921,12 @@
     previewEdge = Number(setting('thumbnails.preview_edge') ?? 2048);
     jpegMaxMp = Number(setting('thumbnails.jpeg_max_pixels') ?? 1_000_000_000) / 1_000_000;
     maxPixelsMp = Number(setting('thumbnails.max_pixels') ?? 50_000_000) / 1_000_000;
+    tileTriggerMs = Number(setting('thumbnails.tile_trigger_ms') ?? 500);
+    tileMinMp = Number(setting('thumbnails.tile_min_pixels') ?? 8_000_000) / 1_000_000;
+    tileMaxMp = Number(setting('thumbnails.tile_max_pixels') ?? 300_000_000) / 1_000_000;
+    tileCacheMaxGb =
+      Number(setting('thumbnails.tile_cache_max_bytes') ?? 5 * 1024 ** 3) / 1024 ** 3;
+    tileCacheAgeDays = Number(setting('thumbnails.tile_cache_max_age_days') ?? 7);
     zipMaxFiles = Number(setting('downloads.zip_max_files') ?? 1000);
     zipConcurrency = Number(setting('downloads.zip_concurrency') ?? 1);
     brandNameInput = String(setting('ui.brand_name') ?? 'FileHub');
@@ -1197,8 +994,10 @@
 {#snippet groupHeading(title: string, keys: string[])}
   <div class="group-heading">
     <h3>{t($language, title)}</h3>
-    <button type="button" class="small ghost" onclick={() => void resetGroup(keys, t($language, title))}
-      >{t($language, '恢复默认')}</button
+    <button
+      type="button"
+      class="small ghost"
+      onclick={() => void resetGroup(keys, t($language, title))}>{t($language, '恢复默认')}</button
     >
   </div>
 {/snippet}
@@ -1216,8 +1015,7 @@
         min={field.min}
         max={field.max}
         value={numberSettings[field.key] ?? field.min}
-        oninput={(event) =>
-          (numberSettings[field.key] = Number(event.currentTarget.value))}
+        oninput={(event) => (numberSettings[field.key] = Number(event.currentTarget.value))}
         onblur={() => saveNumberField(field)}
         onkeydown={blurOnEnter}
       />
@@ -1277,8 +1075,7 @@
       rows="4"
       bind:value={listSettings[field.key]}
       onblur={() => saveListField(field)}
-      spellcheck="false"
-    ></textarea>
+      spellcheck="false"></textarea>
     {#if field.check}
       <div class="stun-tools">
         <button
@@ -1337,17 +1134,13 @@
   </header>
 
   <nav class="admin-tabs" aria-label={t($language, '系统管理页面')}>
-    <button
-      type="button"
-      class:active={adminTab === 'access'}
-      onclick={() => (adminTab = 'access')}
+    <button type="button" class:active={adminTab === 'access'} onclick={() => (adminTab = 'access')}
       >{t($language, '用户与外部链接')}</button
     >
     <button
       type="button"
       class:active={adminTab === 'settings'}
-      onclick={() => (adminTab = 'settings')}
-      >{t($language, '系统设置')}</button
+      onclick={() => (adminTab = 'settings')}>{t($language, '系统设置')}</button
     >
   </nav>
 
@@ -1407,10 +1200,7 @@
         >
       </div>
       <p class="settings-hint">
-        {t(
-          $language,
-          '外部路径是服务器上已存在的目录。管理员先在这里添加并命名，再分配给用户。',
-        )}
+        {t($language, '外部路径是服务器上已存在的目录。管理员先在这里添加并命名，再分配给用户。')}
       </p>
       {#if paths.length > 0}
         <div class="path-list" data-fh-component="external-path-list">
@@ -1516,8 +1306,9 @@
               disabled={userBusy[user.id]}
               onclick={() => (quotaUser = user)}
             >
-              <span>{t($language, '配额')} {formatBytes(user.quota_bytes)}</span
-              ><PencilHint size={11} />
+              <span>{t($language, '配额')} {formatBytes(user.quota_bytes)}</span><PencilHint
+                size={11}
+              />
             </button>
             <span class="meta">{t($language, '已用')} {usedLabel(user.id)}</span>
             <button type="button" class="text-button" onclick={() => (passwordUser = user)}
@@ -1590,7 +1381,11 @@
             {#if user.disabled}<span class="danger-text">{t($language, '已禁用')}</span>{/if}
           </div>
           {#if expandedUsers[user.id]}
-            <div class="roots" id={`user-roots-${user.id}`} transition:slide={{ duration: collapseDuration }}>
+            <div
+              class="roots"
+              id={`user-roots-${user.id}`}
+              transition:slide={{ duration: collapseDuration }}
+            >
               {#if (roots[user.id] ?? []).length > 0}
                 <div class="root-list ui-access-list" data-fh-component="user-root-list">
                   {#each roots[user.id] ?? [] as root (root.id)}
@@ -1598,8 +1393,7 @@
                       <div class="ui-access-main">
                         <div class="ui-access-title">
                           <span class="ui-access-name">{root.alias}</span>
-                          <span class="ui-access-path" title={root.real_path}
-                            >{root.real_path}</span
+                          <span class="ui-access-path" title={root.real_path}>{root.real_path}</span
                           >
                         </div>
                         {#if root.covered_by}
@@ -1622,15 +1416,18 @@
                         <button
                           type="button"
                           class="ui-action ui-action-danger"
-                          onclick={() => (removeRootTarget = { user, root })}>{t($language, '删除')}</button
+                          onclick={() => (removeRootTarget = { user, root })}
+                          >{t($language, '删除')}</button
                         >
                       </div>
                     </div>
                   {/each}
                 </div>
               {/if}
-              <button type="button" class="ui-action assign-button" onclick={() => (assignUser = user)}
-                >{t($language, '+ 分配外部路径')}</button
+              <button
+                type="button"
+                class="ui-action assign-button"
+                onclick={() => (assignUser = user)}>{t($language, '+ 分配外部路径')}</button
               >
             </div>
           {/if}
@@ -1730,8 +1527,10 @@
 [data-fh-component='remote-grant'] [data-fh-part='path'] {
   color: var(--text-3);
 }`}</pre>
-          <a href="https://github.com/Llesue/filehub/blob/main/docs/custom-css.md" target="_blank" rel="noreferrer"
-            >{t($language, '查看完整自定义 CSS 文档')}</a
+          <a
+            href="https://github.com/Llesue/filehub/blob/main/docs/custom-css.md"
+            target="_blank"
+            rel="noreferrer">{t($language, '查看完整自定义 CSS 文档')}</a
           >
         </details>
       </div>
@@ -1769,7 +1568,6 @@
           >
         </div>
       </div>
-
 
       <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('远程访问', FEDERATION_KEYS)}
@@ -1858,7 +1656,9 @@
                 />
               </div>
               <label class="zip-field"
-                ><span>{t($language, '最大文件数')}{@render saveState('downloads.zip_max_files')}</span>
+                ><span
+                  >{t($language, '最大文件数')}{@render saveState('downloads.zip_max_files')}</span
+                >
                 <input
                   bind:value={zipMaxFiles}
                   type="number"
@@ -1869,7 +1669,9 @@
                 /></label
               >
               <label class="zip-field"
-                ><span>{t($language, '并发数')}{@render saveState('downloads.zip_concurrency')}</span>
+                ><span
+                  >{t($language, '并发数')}{@render saveState('downloads.zip_concurrency')}</span
+                >
                 <input
                   bind:value={zipConcurrency}
                   type="number"
@@ -1910,10 +1712,16 @@
       <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('缩略图与预览', PREVIEW_KEYS)}
         <p class="settings-hint">
-          {t($language, '预览长边范围 512–4096；像素上限按百万像素（MP）计；修改 worker 后需重启。')}
+          {t(
+            $language,
+            '预览长边范围 512–4096；像素上限按百万像素（MP）计；修改 worker 后需重启。',
+          )}
         </p>
         <p class="settings-warning">
-          {t($language, '风险：缩略图 worker 和像素上限过高会显著增加内存占用；8 核 / 12GB 建议 workers 4–6、单张像素 ≤50MP。')}
+          {t(
+            $language,
+            '风险：缩略图 worker 和像素上限过高会显著增加内存占用；8 核 / 12GB 建议 workers 4–6、单张像素 ≤50MP。',
+          )}
         </p>
         <div class="setting-grid">
           <label class="setting-row wide" data-fh-component="setting-row"
@@ -1946,9 +1754,7 @@
           <label class="setting-row wide" data-fh-component="setting-row"
             ><span
               >{t($language, 'JPEG 像素上限')}
-              <small class="setting-source"
-                >{settingSource('thumbnails.jpeg_max_pixels')}</small
-              >
+              <small class="setting-source">{settingSource('thumbnails.jpeg_max_pixels')}</small>
               {@render saveState('thumbnails.jpeg_max_pixels')}</span
             >
             <div class="quota-setting">
@@ -1977,6 +1783,109 @@
                 onblur={saveThumbSettings}
                 onkeydown={blurOnEnter}
               /><span>MP</span>
+            </div></label
+          >
+          <label class="setting-row wide" data-fh-component="setting-row"
+            ><span
+              >{t($language, '大图 1:1 tile 缓存')}
+              <small class="setting-source">{settingSource('thumbnails.tile_cache')}</small>
+              {@render saveState('thumbnails.tile_cache')}</span
+            >
+            <Switch
+              checked={Boolean(setting('thumbnails.tile_cache'))}
+              onchange={(checked) => queueSetting('thumbnails.tile_cache', checked)}
+            /></label
+          >
+          <label class="setting-row wide" data-fh-component="setting-row"
+            ><span
+              >{t($language, '缓存触发阈值')}
+              <small class="setting-source">{settingSource('thumbnails.tile_trigger_ms')}</small>
+              {@render saveState('thumbnails.tile_trigger_ms')}</span
+            >
+            <div class="quota-setting">
+              <input
+                bind:value={tileTriggerMs}
+                type="number"
+                min="0"
+                max="30000"
+                step="50"
+                onblur={saveThumbSettings}
+                onkeydown={blurOnEnter}
+              /><span>ms</span>
+            </div></label
+          >
+          <label class="setting-row wide" data-fh-component="setting-row"
+            ><span
+              >{t($language, '缓存最小像素')}
+              <small class="setting-source">{settingSource('thumbnails.tile_min_pixels')}</small>
+              {@render saveState('thumbnails.tile_min_pixels')}</span
+            >
+            <div class="quota-setting">
+              <input
+                bind:value={tileMinMp}
+                type="number"
+                min="1"
+                step="1"
+                onblur={saveThumbSettings}
+                onkeydown={blurOnEnter}
+              /><span>MP</span>
+            </div></label
+          >
+          <label class="setting-row wide" data-fh-component="setting-row"
+            ><span
+              >{t($language, '缓存最大像素')}
+              <small class="setting-source">{settingSource('thumbnails.tile_max_pixels')}</small>
+              {@render saveState('thumbnails.tile_max_pixels')}</span
+            >
+            <div class="quota-setting">
+              <input
+                bind:value={tileMaxMp}
+                type="number"
+                min="1"
+                step="1"
+                onblur={saveThumbSettings}
+                onkeydown={blurOnEnter}
+              /><span>MP</span>
+            </div></label
+          >
+          <label class="setting-row wide" data-fh-component="setting-row"
+            ><span
+              >{t($language, '缓存总上限')}
+              <small class="setting-source"
+                >{settingSource('thumbnails.tile_cache_max_bytes')}</small
+              >
+              {@render saveState('thumbnails.tile_cache_max_bytes')}</span
+            >
+            <div class="quota-setting">
+              <input
+                bind:value={tileCacheMaxGb}
+                type="number"
+                min="1"
+                max="100"
+                step="1"
+                onblur={saveThumbSettings}
+                onkeydown={blurOnEnter}
+              /><span>GB</span>
+            </div></label
+          >
+          <label class="setting-row wide" data-fh-component="setting-row"
+            ><span
+              >{t($language, '缓存保留天数')}
+              <small class="setting-source"
+                >{settingSource('thumbnails.tile_cache_max_age_days')}</small
+              >
+              {@render saveState('thumbnails.tile_cache_max_age_days')}</span
+            >
+            <div class="quota-setting">
+              <input
+                bind:value={tileCacheAgeDays}
+                type="number"
+                min="1"
+                max="3650"
+                step="1"
+                onblur={saveThumbSettings}
+                onkeydown={blurOnEnter}
+              /><span>{t($language, '天')}</span>
             </div></label
           >
         </div>
@@ -2043,7 +1952,10 @@
       <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('解压限制', UNZIP_KEYS)}
         <p class="settings-warning">
-          {t($language, '风险：上限过大可能让恶意 ZIP 占满磁盘/内存。建议总大小 ≤2GB、单文件 ≤2GB、压缩比 ≤200。')}
+          {t(
+            $language,
+            '风险：上限过大可能让恶意 ZIP 占满磁盘/内存。建议总大小 ≤2GB、单文件 ≤2GB、压缩比 ≤200。',
+          )}
         </p>
         <div class="setting-grid">
           {#each unzipNumberFields as field (field.key)}{@render numberRow(field)}{/each}
@@ -2080,7 +1992,10 @@
       <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('任务与资源', JOB_KEYS)}
         <p class="settings-warning">
-          {t($language, '风险：提高 worker/队列会抢占 CPU、内存和磁盘 IO；8 核机器建议 worker 总数不超过 8，队列建议 128–1024。worker 和队列修改后需重启。')}
+          {t(
+            $language,
+            '风险：提高 worker/队列会抢占 CPU、内存和磁盘 IO；8 核机器建议 worker 总数不超过 8，队列建议 128–1024。worker 和队列修改后需重启。',
+          )}
         </p>
         <div class="setting-grid">
           {#each jobResourceFields as field (field.key)}{@render numberRow(field)}{/each}
@@ -2116,7 +2031,10 @@
           {/if}
         </div>
         <p class="settings-warning">
-          {t($language, '高风险：符号链接跟随、Cookie 安全开关和可信代理会影响访问边界。只在你清楚后果时修改。')}
+          {t(
+            $language,
+            '高风险：符号链接跟随、Cookie 安全开关和可信代理会影响访问边界。只在你清楚后果时修改。',
+          )}
         </p>
         {#if highRiskPrompt && !highRiskUnlocked}
           <form
@@ -2169,7 +2087,6 @@
           >
         </div>
       </div>
-
     </section>
   {/if}
 </section>

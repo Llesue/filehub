@@ -6,13 +6,33 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  guard:
+    name: Verify release tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag commit is on main
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          tag_commit=$(git rev-list -n 1 "$GITHUB_REF")
+          git merge-base --is-ancestor "$tag_commit" origin/main
+
   linux-x86_64:
     name: Linux x86_64 musl
+    needs: guard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,6 +84,7 @@ jobs:
 
   linux-aarch64:
     name: Linux aarch64 musl
+    needs: guard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -114,6 +135,7 @@ jobs:
 
   windows-x86_64:
     name: Windows x86_64 MSVC
+    needs: guard
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -256,8 +278,8 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    # A stable tag waits for the Docker image; a prerelease has no Docker job.
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.linux-x86_64.result == 'success' && needs.linux-aarch64.result == 'success' && needs.windows-x86_64.result == 'success' && (needs.docker.result == 'success' || needs.docker.result == 'skipped') }}
+    # Only stable tags publish a release. Beta tags are build-only.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') && needs.linux-x86_64.result == 'success' && needs.linux-aarch64.result == 'success' && needs.windows-x86_64.result == 'success' && (needs.docker.result == 'success' || needs.docker.result == 'skipped') }}
     needs: [linux-x86_64, linux-aarch64, windows-x86_64, docker]
     runs-on: ubuntu-latest
     permissions:
@@ -289,8 +311,9 @@ jobs:
 
       - name: Release notes
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          python3 - "$VERSION" > release-notes.md <<'PY'
+          NOTE_VERSION="${GITHUB_REF_NAME#v}"
+          NOTE_VERSION="${NOTE_VERSION%%-*}"
+          python3 - "$NOTE_VERSION" > release-notes.md <<'PY'
           import re
           import sys
           from pathlib import Path
@@ -322,11 +345,15 @@ jobs:
           ref = os.environ.get("GITHUB_REF_NAME", f"v{version}")
           previous = ""
           try:
-              previous = subprocess.check_output(
-                  ["git", "describe", "--tags", "--abbrev=0", f"{ref}^"],
+              tags = subprocess.check_output(
+                  ["git", "tag", "--merged", f"{ref}^", "--sort=-v:refname"],
                   text=True,
                   stderr=subprocess.DEVNULL,
-              ).strip()
+              ).splitlines()
+              previous = next(
+                  (tag for tag in tags if re.fullmatch(r"v\d+\.\d+\.\d+", tag)),
+                  "",
+              )
           except subprocess.CalledProcessError:
               previous = ""
           if previous:

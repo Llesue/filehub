@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::time::Duration;
 
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::auth;
@@ -1845,6 +1845,7 @@ pub async fn thumb(
             edge,
             edge,
             fit,
+            0,
             share.creator_id,
             &headers,
             Some(crate::thumbs::ThumbScope {
@@ -1914,6 +1915,7 @@ pub async fn thumb(
         edge,
         edge,
         fit,
+        0,
         share.creator_id,
         &headers,
         Some(crate::thumbs::ThumbScope {

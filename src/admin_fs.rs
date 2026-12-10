@@ -371,6 +371,12 @@ pub async fn delete_root(
         .find_root(root_id, user_id)
         .await
         .map_err(AppError::internal)?;
+    if let Some(root) = &root
+        && root.is_remote()
+        && let Ok(Some(mount)) = state.db.federation_mount_by_root(root_id, user_id).await
+    {
+        let _ = crate::federation::mounts::remove_mount(&state, user_id, &mount, None).await;
+    }
     let deleted = state
         .db
         .delete_root(root_id, user_id)

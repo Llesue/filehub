@@ -8,7 +8,35 @@ export type FileKind =
   | 'binary'
   | 'unknown';
 
-const image = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'ico', 'tif', 'tiff']);
+const image = new Set([
+  'jpg',
+  'jpeg',
+  'png',
+  'gif',
+  'webp',
+  'avif',
+  'bmp',
+  'ico',
+  'tif',
+  'tiff',
+  'cr2',
+  'cr3',
+  'nef',
+  'nrw',
+  'arw',
+  'sr2',
+  'srf',
+  'raf',
+  'dng',
+  'orf',
+  'rw2',
+  'rwl',
+  'pef',
+  'srw',
+  '3fr',
+  'iiq',
+  'raw',
+]);
 const video = new Set(['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v']);
 const audio = new Set(['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac', 'opus', 'oga']);
 const text = new Set([
@@ -194,6 +222,11 @@ export function extensionOf(name: string): string {
 
 function validExtension(extension: string): boolean {
   return extension.length > 0 && extension.length <= 16 && /^[a-z0-9._-]+$/.test(extension);
+}
+
+export function isRasterImageName(name: string): boolean {
+  const extension = extensionOf(name);
+  return validExtension(extension) && image.has(extension);
 }
 
 export function classifyFile(

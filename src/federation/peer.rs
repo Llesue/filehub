@@ -1480,6 +1480,7 @@ pub async fn thumb(
         edge,
         edge,
         fit,
+        0,
         grant.user_id,
         &headers,
         Some(crate::thumbs::ThumbScope {
@@ -2884,7 +2885,7 @@ pub async fn thumb_warm(
             continue;
         }
         let Ok((key, cache_path, _)) =
-            crate::thumbs::thumb_paths(&cache_dir, &resolved.absolute, width, fit, edge)
+            crate::thumbs::thumb_paths(&cache_dir, &resolved.absolute, width, fit, edge, 0)
         else {
             skipped += 1;
             continue;
@@ -2913,6 +2914,7 @@ pub async fn thumb_warm(
             width,
             edge,
             fit,
+            0,
             grant.user_id,
             &headers,
             Some(scope),
