@@ -19,6 +19,7 @@
 - Linux JPEG decoding uses the C libjpeg-turbo TurboJPEG API; Windows uses WIC for JPEG decoding, cropping and shell-thumbnail fallbacks.
 - Tile caches are content-addressed, 1024 px, alpha-aware, limited to 5 GiB and cleaned after 7 days without use. The trigger threshold adapts to measured decode cost and defers work when CPU or memory is low.
 - Animated PNG and WebP files play the original animation instead of a static server thumbnail.
+- The details histogram follows video playback from the current frame instead of showing the poster thumbnail.
 - Windows builds link the C runtime statically and no longer need the Visual C++ redistributable.
 - Builds fail when artifacts exceed their size budget, and the web app keeps the initial bundle under the configured gzip limit.
 

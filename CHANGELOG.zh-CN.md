@@ -19,6 +19,7 @@
 - Linux JPEG 解码使用 C libjpeg-turbo TurboJPEG API；Windows 使用 WIC 解码/裁剪 JPEG，并保留 Shell 缩略图兜底。
 - tile 缓存按内容寻址，1024px，支持透明通道，总上限 5 GiB，7 天未用自动清理。触发阈值按实测解码耗时自适应，CPU 或内存不足时推迟任务。
 - 动态 PNG/WebP 播放原图动画，不再显示静态缩略图。
+- 详情面板直方图跟随视频当前播放帧，不再显示封面缩略图。
 - Windows 构建静态链接 C 运行时，不再需要 Visual C++ 运行库。
 - 产物体积超限时构建失败；Web 主包保持 gzip 预算内。
 
