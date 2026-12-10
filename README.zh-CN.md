@@ -4,7 +4,7 @@
 
 FileHub 是一个单可执行文件的自托管文件管理器。它在浏览器里提供文件浏览、断点续传、分享、搜索、缩略图和管理后台，运行时不需要 Node 或独立数据库服务；如果偏好 Docker，也提供官方镜像。
 
-> **0.3.2：** 这次版本从 Micasa 项目借鉴了很多功能和实现思路，包括大图查看、tile 缓存、缩略图调度、图像解码和灯箱交互；实现按 FileHub 的浏览器/服务端架构重新适配。
+> **0.3.2：** 做 Micasa 项目的过程中我们学到了很多。这次把这些功能和设置反哺给 FileHub，包括大图查看、tile 缓存、缩略图调度、图像解码和灯箱交互；实现按 FileHub 的浏览器/服务端架构重新适配。
 
 > **Docker：** `docker run -d --name filehub -p 8080:8080 -v filehub-data:/data ghcr.io/llesue/filehub:latest`，固定版本、Compose 和升级说明见 [Docker](#docker)。
 
