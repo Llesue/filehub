@@ -35,7 +35,7 @@
 - Decoded tiles stay in a bounded 64 MB memory LRU; tile probes and the `used` timestamps are cached/throttled, so panning and status polling do less disk I/O.
 - The web entry bundle is about 47% smaller (214 KB to 113 KB gzipped); admin, shares, audit, preferences, preview, terminal and editor screens load on demand.
 - Release binaries use fat LTO and are about 8% smaller: the Linux x86_64 artifact dropped from 30 MiB to 28 MiB.
-- Large-image viewing, tile memory caching, filmstrip thumbnail scheduling, image decoding and lightbox interaction incorporate techniques learned from the Micasa project, adapted for FileHub's browser/server architecture.
+- Large-image viewing, tile memory caching, filmstrip thumbnail scheduling, image decoding and lightbox interaction borrow many features and implementation ideas from the Micasa project, adapted for FileHub's browser/server architecture.
 
 ## v0.3.1 - 2026-12-06
 
