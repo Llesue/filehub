@@ -2,7 +2,7 @@
 
 ## v0.3.2 - 2026-12-11
 
-Building the Micasa project taught us a lot; this release feeds many of those features and settings back into FileHub.
+Building the [Micasa](https://github.com/Llesue/micasa) project taught us a lot; this release feeds many of those features and settings back into FileHub.
 
 ### Added
 

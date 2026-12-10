@@ -2,7 +2,7 @@
 
 ## v0.3.2 - 2026-12-11
 
-做 Micasa 项目的过程中我们学到了很多；这次把这些功能和设置反哺给 FileHub。
+做 [Micasa](https://github.com/Llesue/micasa) 项目的过程中我们学到了很多；这次把这些功能和设置反哺给 FileHub。
 
 ### 新增
 
