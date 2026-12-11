@@ -238,11 +238,24 @@ fn decoded_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some(dimensions(&decoder))
 }
 
-fn mcu_extent(_decoder: &Decoder, _horizontal: bool) -> u32 {
-    // 32 is a multiple of every TurboJPEG iMCU width/height (8/16/32), so
-    // aligning to it satisfies the crop-boundary requirement without relying
-    // on the non-exported tjMCUWidth/tjMCUHeight data symbols.
-    32
+// TurboJPEG's tjMCUWidth/tjMCUHeight arrays, indexed by TJSAMP.
+const MCU_WIDTH: [u32; 9] = [8, 16, 16, 8, 8, 32, 8, 32, 16];
+const MCU_HEIGHT: [u32; 9] = [8, 8, 16, 8, 16, 8, 32, 16, 32];
+
+fn mcu_size(subsamp: i32) -> Option<(u32, u32)> {
+    let index = usize::try_from(subsamp).ok()?;
+    Some((*MCU_WIDTH.get(index)?, *MCU_HEIGHT.get(index)?))
+}
+
+/// TurboJPEG requires crop boundaries to align to the *scaled* iMCU size.
+fn scaled_extent(value: u32, factor: Option<&tj::tjscalingfactor>) -> u32 {
+    factor
+        .map(|factor| {
+            (u64::from(value) * factor.num as u64)
+                .div_ceil(factor.denom as u64)
+                .max(1) as u32
+        })
+        .unwrap_or(value)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,10 +313,16 @@ fn decode_crop_bytes(
     let mut crop_y = scale_y(source_rect.1);
     let crop_w = scale_x(source_rect.2).max(1);
     let crop_h = scale_y(source_rect.3).max(1);
-    let mcu_w = mcu_extent(&decoder, true);
-    let mcu_h = mcu_extent(&decoder, false);
-    let align_x = crop_x % mcu_w.max(1);
-    let align_y = crop_y % mcu_h.max(1);
+    let subsamp = get(decoder.handle, tj::TJPARAM_TJPARAM_SUBSAMP);
+    let Some((mcu_w, mcu_h)) = mcu_size(subsamp) else {
+        return Err(format!(
+            "JPEG subsampling {subsamp} does not support cropping"
+        ));
+    };
+    let scaled_mcu_w = scaled_extent(mcu_w, factor.as_ref());
+    let scaled_mcu_h = scaled_extent(mcu_h, factor.as_ref());
+    let align_x = crop_x % scaled_mcu_w;
+    let align_y = crop_y % scaled_mcu_h;
     crop_x = crop_x.saturating_sub(align_x);
     crop_y = crop_y.saturating_sub(align_y);
     let region_w = (crop_w + align_x)
@@ -398,4 +417,26 @@ pub(crate) fn decode_scaled(
 pub(crate) fn probe_dimensions(source: &Path) -> Option<(u32, u32)> {
     let bytes = read_source(source).ok()?;
     decoded_dimensions(&bytes)
+}
+
+#[cfg(test)]
+mod crop_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn scaled_mcu_uses_turbojpeg_scaled_extent() {
+        let five_eighths = tj::tjscalingfactor { num: 5, denom: 8 };
+        assert_eq!(scaled_extent(8, Some(&five_eighths)), 5);
+        assert_eq!(scaled_extent(16, Some(&five_eighths)), 10);
+        assert_eq!(scaled_extent(8, None), 8);
+    }
+
+    #[test]
+    fn mcu_size_matches_turbojpeg_tables() {
+        assert_eq!(mcu_size(tj::TJSAMP_TJSAMP_444), Some((8, 8)));
+        assert_eq!(mcu_size(tj::TJSAMP_TJSAMP_420), Some((16, 16)));
+        assert_eq!(mcu_size(tj::TJSAMP_TJSAMP_422), Some((16, 8)));
+        assert_eq!(mcu_size(tj::TJSAMP_TJSAMP_411), Some((32, 8)));
+        assert_eq!(mcu_size(-1), None);
+    }
 }

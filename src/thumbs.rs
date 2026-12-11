@@ -196,6 +196,12 @@ pub async fn crop(
         return image_response(bytes, &key);
     }
     let header = inspect_image(&source);
+    let max_pixels = settings.settings.thumbnails.max_pixels;
+    let direct_possible = match extension.as_str() {
+        "png" | "apng" | "bmp" | "ico" => header
+            .is_some_and(|header| u64::from(header.width) * u64::from(header.height) <= max_pixels),
+        _ => true,
+    };
     let tile_due = header.is_some_and(|header| {
         crate::tiles::should_cache(
             &source,
@@ -225,7 +231,7 @@ pub async fn crop(
         match tile_result {
             Ok(Ok(Some(image))) => {
                 tracing::debug!(path = %source.display(), "tile cache crop");
-                let encoded = encode_image_output(&image, 90)?;
+                let encoded = encode_crop_output(&image, 90, crop_lossless(&extension))?;
                 if let Some(parent) = cache_path.parent() {
                     let _ = crate::platform::create_private_dir_all(parent);
                 }
@@ -243,36 +249,40 @@ pub async fn crop(
         if allow_tiles {
             crate::tiles::maybe_start(&state, source.clone(), page);
         }
-        if let Some(image) = crop_from_preview(
-            &cache_dir,
-            settings.settings.thumbnails.preview_edge,
-            &source,
-            PreviewCrop {
-                page,
-                width,
-                height,
-                rect: crate::tiles::CropRect { x, y, w, h },
-                out_w,
-                out_h,
-            },
-        )
-        .await?
-        {
-            let encoded = encode_image_output(&image, 90)?;
-            let mut response = image_response(encoded, &key)?;
-            // The preview is only a stopgap until the 1:1 tiles are ready.
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            return Ok(response);
+        // JPEG/TIFF (and small PNG/BMP/ICO) can fall through to a direct
+        // original crop. Large PNG/BMP/ICO cannot be decoded by the image
+        // crate under the preview limit, so keep the preview as a loading
+        // placeholder until the tile cache is ready.
+        if !direct_possible {
+            if let Some(image) = crop_from_preview(
+                &cache_dir,
+                settings.settings.thumbnails.preview_edge,
+                &source,
+                PreviewCrop {
+                    page,
+                    width,
+                    height,
+                    rect: crate::tiles::CropRect { x, y, w, h },
+                    out_w,
+                    out_h,
+                },
+            )
+            .await?
+            {
+                let encoded = encode_crop_output(&image, 90, crop_lossless(&extension))?;
+                let mut response = image_response(encoded, &key)?;
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return Ok(response);
+            }
+            return Err(AppError::too_large(
+                "preview is still being generated for this very large image",
+            ));
         }
-        return Err(AppError::too_large(
-            "preview is still being generated for this very large image",
-        ));
     }
     let job_source = source.clone();
     let job_preview = preview;
-    let max_pixels = settings.settings.thumbnails.max_pixels;
     let jpeg_max_pixels = settings.settings.thumbnails.jpeg_max_pixels;
     let jpeg_large = matches!(extension.as_str(), "jpg" | "jpeg")
         && !raw_like
@@ -285,9 +295,10 @@ pub async fn crop(
     // Decode the source large enough that the crop region itself has at least
     // the requested output resolution, instead of scaling the whole image down
     // to the crop width and then upscaling the crop.
-    let needed_width =
-        ((u64::from(width.max(1)) * u64::from(out_w)).div_ceil(u64::from(w.max(1)))).min(8192);
-    let decode_width = needed_width.clamp(u64::from(out_w), 8192) as u32;
+    let needed_width = ((u64::from(width.max(1)) * u64::from(out_w)).div_ceil(u64::from(w.max(1))))
+        .min(u64::from(width.max(1)))
+        .max(1);
+    let decode_width = needed_width as u32;
     let cancel = tokio_util::sync::CancellationToken::new();
     let _permit = state
         .thumb_preview_semaphore
@@ -309,7 +320,7 @@ pub async fn crop(
             #[cfg(windows)]
             {
                 match crate::wic::crop_dynamic(&job_source, x, y, w, h, out_w, out_h, page) {
-                    Ok(image) => return encode_image_output(&image, 90),
+                    Ok(image) => return encode_crop_output(&image, 90, crop_lossless(&extension)),
                     Err(error) => {
                         tracing::warn!(path = %job_source.display(), %error, "WIC JPEG crop failed");
                         return Err(ThumbError::failed("decode", error));
@@ -320,19 +331,19 @@ pub async fn crop(
             {
                 let rgb = crate::jpeg_large::crop_rgb(&job_source, x, y, w, h, out_w, out_h)
                     .map_err(|error| ThumbError::failed("decode", error))?;
-                return encode_image_output(&image::DynamicImage::ImageRgb8(rgb), 90);
+                return encode_crop_output(&image::DynamicImage::ImageRgb8(rgb), 90, crop_lossless(&extension));
             }
         }
         if tiff_large {
             #[cfg(windows)]
             if let Ok(image) = crate::wic::crop_dynamic(&job_source, x, y, w, h, out_w, out_h, page)
             {
-                return encode_image_output(&image, 90);
+                return encode_crop_output(&image, 90, crop_lossless(&extension));
             }
             let image =
                 crate::tiff_stream::crop_dynamic(&job_source, x, y, w, h, out_w, out_h, page, None)
                     .map_err(|error| ThumbError::failed("decode", error))?;
-            return encode_image_output(&image, 90);
+            return encode_crop_output(&image, 90, crop_lossless(&extension));
         }
         let image = if let Some(bytes) = job_preview.as_deref() {
             decode_jpeg_bytes(bytes, decode_width, Fit::Width, jpeg_max_pixels)?
@@ -368,7 +379,7 @@ pub async fn crop(
         } else {
             crop
         };
-        encode_image_output(&resized, 90)
+        encode_crop_output(&resized, 90, crop_lossless(&extension))
     })
     .await
     .map_err(|error| AppError::internal(anyhow::anyhow!("crop task failed: {error}")))?;
@@ -500,6 +511,25 @@ pub(crate) fn wants_wait(value: Option<&str>) -> bool {
     value.is_some_and(|value| matches!(value, "1" | "true" | "yes" | "on"))
 }
 
+fn cached_thumbnail_matches(bytes: &[u8], width: u32, header: Option<ImageHeader>) -> bool {
+    if width < 1024 {
+        return true;
+    }
+    let Some(header) = header else {
+        return true;
+    };
+    let Some((cached_width, cached_height)) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+    else {
+        return false;
+    };
+    let source_long = u64::from(header.width.max(header.height));
+    let expected_long = u64::from(width).min(source_long);
+    u64::from(cached_width.max(cached_height)).saturating_add(1) >= expected_long
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn thumbnail_response(
     state: &Arc<AppState>,
@@ -528,9 +558,13 @@ pub(crate) async fn thumbnail_response(
         return not_modified(&cache_key);
     }
 
+    let source_header = inspect_image(&source);
     if let Ok(bytes) = tokio::fs::read(&cache_path).await {
-        touch_cache_file_async(cache_path.clone()).await;
-        return image_response(bytes, &cache_key);
+        if cached_thumbnail_matches(&bytes, width, source_header) {
+            touch_cache_file_async(cache_path.clone()).await;
+            return image_response(bytes, &cache_key);
+        }
+        let _ = tokio::fs::remove_file(&cache_path).await;
     }
     if tokio::fs::metadata(&failure_path).await.is_ok() {
         let stale = tokio::fs::read(&failure_path)
@@ -564,8 +598,13 @@ pub(crate) async fn thumbnail_response(
         let job_cache_max_bytes = settings.settings.thumbnails.cache_max_bytes;
         let job_prune_dir = job_cache_dir.clone();
         let job_ffmpeg = state.ffmpeg.clone();
-        let large = inspect_image(&source)
-            .is_some_and(|header| u64::from(header.width) * u64::from(header.height) > max_pixels);
+        // Only the full 2048 preview reserves the single large-image slot.
+        // Grid and 1024 loading thumbnails must not block it; they use the
+        // list lane and usually decode from the embedded thumbnail.
+        let large = width >= 2048
+            && source_header.is_some_and(|header| {
+                u64::from(header.width) * u64::from(header.height) > max_pixels
+            });
         let job_key = cache_key.clone();
         let job_log_source = job_source.clone();
         let cancel_scope = scope.as_ref().and_then(|scope| {
@@ -594,13 +633,13 @@ pub(crate) async fn thumbnail_response(
                 user_id,
                 payload,
                 1,
-                width >= 1024,
+                width >= 2048,
                 move |ctx| async move {
                     let cancel = ctx.token();
                     // Select the lane by output size: a 256px list thumbnail must
                     // never occupy the reserved full-size preview lane, even for
                     // a 50MP source image.
-                    let semaphore = if width >= 1024 {
+                    let semaphore = if width >= 2048 {
                         Arc::clone(&job_state.thumb_preview_semaphore)
                     } else {
                         Arc::clone(&job_state.thumb_semaphore)
@@ -934,7 +973,7 @@ fn generate_thumbnail(
         && crate::tiff_stream::probe(source).is_some();
     let embedded_thumbnail = if !raw_like
         && guessed == Some(image::ImageFormat::Jpeg)
-        && ((jpeg_large && width < 1024) || width <= 192)
+        && ((jpeg_large && width <= 1024) || width <= 192)
     {
         crate::jpeg_probe::embedded_thumbnail(source)
     } else {
@@ -1142,6 +1181,38 @@ fn encode_image_output(image: &image::DynamicImage, quality: u8) -> Result<Vec<u
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality)
         .encode_image(&rgb)
         .map_err(|error| ThumbError::failed("encode", format!("JPEG encode failed: {error}")))?;
+    Ok(encoded)
+}
+
+fn crop_lossless(extension: &str) -> bool {
+    matches!(extension, "png" | "apng" | "bmp" | "ico")
+}
+
+fn encode_crop_output(
+    image: &image::DynamicImage,
+    quality: u8,
+    lossless: bool,
+) -> Result<Vec<u8>, ThumbError> {
+    if !lossless {
+        return encode_image_output(image, quality);
+    }
+    let mut rgba = image.to_rgba8();
+    for pixel in rgba.pixels_mut() {
+        if pixel[3] == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+        }
+    }
+    let mut encoded = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut encoded)
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|error| ThumbError::failed("encode", format!("PNG encode failed: {error}")))?;
     Ok(encoded)
 }
 
@@ -1866,6 +1937,41 @@ mod image_header_tests {
         assert_eq!(transparent.0[3], 0);
         assert_eq!(&transparent.0[..3], &[0, 0, 0]);
         assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn rejects_stale_small_thumbnail_for_large_preview() {
+        use super::{ImageHeader, cached_thumbnail_matches};
+        let encode = |width: u32, height: u32| {
+            let image = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+                .encode_image(&image)
+                .unwrap();
+            bytes
+        };
+        let header = ImageHeader {
+            width: 10_782,
+            height: 5_275,
+            jpeg: true,
+            progressive: true,
+            components: 3,
+        };
+        assert!(!cached_thumbnail_matches(
+            &encode(159, 78),
+            2048,
+            Some(header)
+        ));
+        assert!(cached_thumbnail_matches(
+            &encode(2048, 1002),
+            2048,
+            Some(header)
+        ));
+        assert!(cached_thumbnail_matches(
+            &encode(159, 78),
+            160,
+            Some(header)
+        ));
     }
 
     #[test]

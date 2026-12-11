@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.3.3 - 2026-12-11
+
+### Fixed
+
+- 100% lightbox crops now fall back to the original source when the tile cache is not ready, and use tiles when ready, instead of falling back to an upscaled preview.
+- Large PNG, BMP and ICO images above the direct-decode limit now use the tile cache instead of failing the crop and leaving the preview on screen.
+- Cached thumbnails are validated against the requested size, so a stale small thumbnail can no longer make a full lightbox preview look blurry.
+- Leaving the 360° panorama viewer no longer leaves the blurred loading layer on screen; the flat preview stays loaded underneath.
+- Short file names such as `cry.gif` are no longer truncated to `cry....`.
+- Large JPEG crops align to the scaled TurboJPEG iMCU size, fixing failures at 5/8 and 3/8 scaling.
+- JPEG crops above 8192 px no longer decode a downsampled source before cropping.
+
+### Changed
+
+- The tile cache is now a best-effort cache: missing, deferred or failed tiles fall back to the original crop; the preview is only a loading placeholder.
+- PNG, BMP and ICO direct crops are encoded as PNG; JPEG crops remain JPEG q90. Tiles remain JPEG q92, with PNG for alpha.
+- The 1024 px loading image no longer occupies the reserved lightbox preview slot, so grid thumbnails cannot block the 2048 px preview.
+
+### Performance
+
+- Windows reuses a single full-resolution decode after the first WIC crop fallback; repeat crops for the same image drop from about 10.7 s to about 18 ms.
+- Windows tile builds use the WIC JPEG encoder; a 232-tile 235 MP CMYK progressive JPEG drops from about 17.2 s to 13.9 s.
+
 ## v0.3.2 - 2026-12-11
 
 Building the [Micasa](https://github.com/Llesue/micasa) project taught us a lot; this release feeds many of those features and settings back into FileHub.

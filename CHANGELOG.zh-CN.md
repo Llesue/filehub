@@ -1,5 +1,28 @@
 # 更新日志
 
+## v0.3.3 - 2026-12-11
+
+### 修复
+
+- 灯箱 100% 裁剪在 tile 未就绪时回退原图，tile 就绪时使用 tile，不再退回放大的 preview。
+- 超过直接解码上限的大 PNG/BMP/ICO 改用 tile 缓存，不再裁剪失败后停留在 preview。
+- 缩略图缓存增加尺寸校验，陈旧的小图不会再让灯箱大图预览变糊。
+- 退出 360° 全景后不再残留模糊占位层，平面预览始终保留在下面。
+- 短文件名（如 `cry.gif`）不再被截断成 `cry....`。
+- 大 JPEG 裁剪按缩放后的 TurboJPEG iMCU 对齐，修复 5/8、3/8 缩放失败。
+- 超过 8192px 的 JPEG 裁剪不再先降采样。
+
+### 改进
+
+- tile 缓存改为尽力而为：未命中、deferred 或失败时回退原图裁剪；preview 只作为加载占位。
+- PNG/BMP/ICO 直裁输出 PNG；JPEG 保持 q90；tile 保持 q92（透明用 PNG）。
+- 1024px 加载图不再占用灯箱保留的 preview 通道，网格缩略图不会阻塞 2048 预览。
+
+### 性能
+
+- Windows 在首次 WIC crop 回退后复用全分辨率解码，同一图后续裁剪从约 10.7 秒降到约 18 毫秒。
+- Windows tile 构建改用 WIC JPEG 编码器，235MP CMYK progressive JPEG 的 232 块 tile 从约 17.2 秒降到 13.9 秒。
+
 ## v0.3.2 - 2026-12-11
 
 做 [Micasa](https://github.com/Llesue/micasa) 项目的过程中我们学到了很多；这次把这些功能和设置反哺给 FileHub。

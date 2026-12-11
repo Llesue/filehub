@@ -78,6 +78,8 @@
   let tilePollToken = 0;
   let page = $state(0);
   let pageCount = $state(0);
+  const PREVIEW_URL_REVISION = 1;
+
   let panoramaActive = $state(false);
   let panoramaDismissed = $state(false);
   let animated = $state(false);
@@ -280,7 +282,7 @@
     current
       ? thumbSrcFor
         ? thumbSrcFor(current)
-        : api.thumbUrl(root, entryPath, 320, rotateVersion, true, page)
+        : api.thumbUrl(root, entryPath, 1024, rotateVersion + PREVIEW_URL_REVISION, true, page)
       : '',
   );
   let previewSrc = $derived(
@@ -291,12 +293,12 @@
           ? url
           : thumbSrcFor
             ? thumbSrcFor(current)
-            : api.previewThumbUrl(root, entryPath, previewEdge, rotateVersion, page)
+            : api.previewThumbUrl(root, entryPath, previewEdge, rotateVersion + PREVIEW_URL_REVISION, page)
       : '',
   );
   let panoramaSrc = $derived(
     current
-      ? api.previewThumbUrl(root, entryPath, Math.max(previewEdge, 8192), rotateVersion, page, true)
+      ? api.previewThumbUrl(root, entryPath, Math.max(previewEdge, 8192), rotateVersion + PREVIEW_URL_REVISION, page, true)
       : '',
   );
 
@@ -317,6 +319,7 @@
       const image = frameEl?.querySelector<HTMLImageElement>('.preview-hi');
       if (image?.complete && image.naturalWidth > 0) {
         loadTracker.settle('base', baseLoadToken, true);
+        if (!hiResLoaded) applyHiResLoad(image);
       }
     }
   });
@@ -411,6 +414,18 @@
     const layout = layoutVersion;
     void layout;
     const moving = dragging || pinching;
+    const frameWidth = frame?.offsetWidth ?? 0;
+    // A fit view can already be 100% (or smaller) on large screens. In that
+    // case the 2048 preview is not enough, so request an original-source crop
+    // even though zoom is still 1. Keep larger images on the preview path.
+    const nativeCrop =
+      !animated &&
+      !isGifPreview &&
+      natural > previewEdge &&
+      naturalHeight > 0 &&
+      frameWidth > 0 &&
+      natural <= frameWidth * 1.05 &&
+      natural * naturalHeight <= 50_000_000;
     cropToken += 1;
     if (
       !frame ||
@@ -425,7 +440,7 @@
       !natural ||
       !ratio ||
       !hiResLoaded ||
-      currentZoom <= 1.05 ||
+      (currentZoom <= 1.05 && !nativeCrop) ||
       moving ||
       (current && /\.avif$/i.test(current.name))
     ) {
@@ -480,7 +495,7 @@
       // asking the server for a crop above its output limit.
       const scale = Math.min(4, Math.max(0.05, ((right - left) * dpr) / w));
       const url = api.cropUrl(root, entryPath, x, y, w, h, scale, version, pageIndex, !mobile);
-      if (!mobile && currentZoom > 1.05) startTilePolling();
+      if (!mobile && (currentZoom > 1.05 || nativeCrop)) startTilePolling();
       if (url === cropUrl && cropRect) return;
       const token = ++cropToken;
       const loadToken = loadTracker.begin('crop');
@@ -754,6 +769,11 @@
 
   function handleHiResLoad(event: Event): void {
     const image = event.currentTarget as HTMLImageElement;
+    if (image.getAttribute('src') !== previewSrc) return;
+    applyHiResLoad(image);
+  }
+
+  function applyHiResLoad(image: HTMLImageElement): void {
     if (image.getAttribute('src') !== previewSrc) return;
     loadTracker.settle('base', baseLoadToken, true);
     if (isSvgPreview) {
@@ -1706,15 +1726,6 @@
             >{t($language, '下载原图')}</a
           >
         </div>
-      {:else if panoramaActive && previewSrc}
-        <div class="panorama-shell">
-          <PanoramaViewer
-            src={panoramaSrc || previewSrc}
-            alt={current.name}
-            onExit={exitPanorama}
-            onLoad={() => loadTracker.settle('pano', panoramaLoadToken, true)}
-          />
-        </div>
       {:else}
         <div
           class="preview-frame"
@@ -1723,6 +1734,7 @@
           class:natural={naturalWidth > 0 && !isSvgPreview}
           class:alpha-fit={hasAlpha && /\.png$/i.test(current?.name ?? '')}
           class:zoom-animating={zoomAnimating}
+          class:panorama-hidden={panoramaActive}
           style={`--ratio:${frameRatio};--natural:${naturalWidth}px;transform:translate(${offsetX}px, ${offsetY}px) scale(${zoom})`}
         >
           {#if !isSvgPreview}
@@ -1771,8 +1783,18 @@
             />
           {/if}
         </div>
+        {#if panoramaActive && previewSrc}
+          <div class="panorama-shell">
+            <PanoramaViewer
+              src={panoramaSrc || previewSrc}
+              alt={current.name}
+              onExit={exitPanorama}
+              onLoad={() => loadTracker.settle('pano', panoramaLoadToken, true)}
+            />
+          </div>
+        {/if}
       {/if}
-      {#if cropUrl && isImagePreview && !isSvgPreview && !isGifPreview}
+      {#if !panoramaActive && cropUrl && isImagePreview && !isSvgPreview && !isGifPreview}
         <img class="preview-crop" style={cropStyle} src={cropUrl} alt="" aria-hidden="true" />
       {/if}
     {/if}
@@ -2165,6 +2187,11 @@
 
   .preview-frame.ready {
     visibility: visible;
+  }
+
+  .preview-frame.panorama-hidden {
+    visibility: hidden;
+    pointer-events: none;
   }
 
   .preview-frame.zoom-animating {

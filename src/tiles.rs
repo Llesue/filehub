@@ -259,7 +259,17 @@ pub(crate) fn should_cache(
     let calibration = load_calibration(cache_dir, settings);
     let estimate =
         pixels as f64 / 1_000_000.0 * f64::from(calibration.ms_per_mp[class.index()].max(0.01));
-    settings.tile_trigger_ms == 0 || estimate >= f64::from(settings.tile_trigger_ms)
+    // PNG/BMP/ICO have no large-image streaming crop path. Above the preview
+    // pixel limit, tile them even if the cost estimate is low; otherwise the
+    // 50M+ direct crop would fail and leave the lightbox on the preview.
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let force_tile = matches!(extension.as_str(), "png" | "apng" | "bmp" | "ico")
+        && pixels > settings.max_pixels;
+    settings.tile_trigger_ms == 0 || force_tile || estimate >= f64::from(settings.tile_trigger_ms)
 }
 
 pub(crate) fn estimated_peak_bytes(
@@ -836,14 +846,38 @@ fn write_tiles(
             handles.push(scope.spawn(move || -> Result<u64, String> {
                 let mut bytes_written = 0u64;
                 for &(tx, ty, x, y, w, h) in chunk_specs {
-                    let encoded = match pixels {
+                    let path = dir.join(format!(
+                        "{tx}_{ty}.{}",
+                        if matches!(pixels, Pixels::Rgba(_)) {
+                            "png"
+                        } else {
+                            "jpg"
+                        }
+                    ));
+                    match pixels {
                         Pixels::Rgb(image) => {
                             let crop = image::imageops::crop_imm(image, x, y, w, h).to_image();
+                            #[cfg(windows)]
+                            {
+                                // WIC's JPEG encoder is substantially faster
+                                // than the pure-Rust encoder for tile batches.
+                                if crate::wic::encode_jpeg_file(&path, w, h, crop.as_raw()).is_ok()
+                                {
+                                    bytes_written = bytes_written.saturating_add(
+                                        std::fs::metadata(&path)
+                                            .map(|value| value.len())
+                                            .unwrap_or(0),
+                                    );
+                                    continue;
+                                }
+                            }
                             let mut bytes = Vec::new();
                             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92)
                                 .encode_image(&crop)
                                 .map_err(|error| format!("tile JPEG encode: {error}"))?;
-                            bytes
+                            bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+                            crate::platform::write_private_file(&path, &bytes)
+                                .map_err(|error| format!("tile write: {error}"))?;
                         }
                         Pixels::Rgba(image) => {
                             let mut crop = image::imageops::crop_imm(image, x, y, w, h).to_image();
@@ -858,20 +892,11 @@ fn write_tiles(
                             image::codecs::png::PngEncoder::new(&mut bytes)
                                 .write_image(crop.as_raw(), w, h, image::ExtendedColorType::Rgba8)
                                 .map_err(|error| format!("tile PNG encode: {error}"))?;
-                            bytes
+                            bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+                            crate::platform::write_private_file(&path, &bytes)
+                                .map_err(|error| format!("tile write: {error}"))?;
                         }
-                    };
-                    bytes_written = bytes_written.saturating_add(encoded.len() as u64);
-                    let extension = if matches!(pixels, Pixels::Rgba(_)) {
-                        "png"
-                    } else {
-                        "jpg"
-                    };
-                    crate::platform::write_private_file(
-                        &dir.join(format!("{tx}_{ty}.{extension}")),
-                        &encoded,
-                    )
-                    .map_err(|error| format!("tile write: {error}"))?;
+                    }
                 }
                 Ok(bytes_written)
             }));

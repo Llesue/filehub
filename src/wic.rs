@@ -7,13 +7,16 @@
 //! blocking worker threads; COM objects never cross threads.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use image::{DynamicImage, RgbImage, RgbaImage};
-use windows::Win32::Foundation::GENERIC_READ;
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
-    IWICBitmapDecoder, IWICBitmapFrameDecode, IWICBitmapSourceTransform, IWICImagingFactory,
-    IWICStream, WICBitmapTransformRotate0, WICDecodeMetadataCacheOnDemand, WICRect,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat32bppCMYK,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICBitmapFrameEncode,
+    IWICBitmapSourceTransform, IWICImagingFactory, IWICStream, WICBitmapEncoderNoCache,
+    WICBitmapTransformRotate0, WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IStream,
@@ -21,6 +24,53 @@ use windows::Win32::System::Com::{
 use windows::core::{Interface, PCWSTR};
 
 use crate::imageops::{Fit, apply_orientation, source_crop};
+
+struct FullCacheEntry {
+    key: String,
+    image: Arc<DynamicImage>,
+}
+
+// A single decoded full-resolution image. WIC's region CopyPixels fails on
+// some huge JPEG/TIFF codecs; without this cache every lightbox crop would
+// decode the whole image again (10-17s on a 235MP CMYK JPEG). The cache is a
+// bounded, last-used single slot; it is only populated on that slow fallback.
+static FULL_CACHE: Mutex<Option<FullCacheEntry>> = Mutex::new(None);
+
+const MAX_FULL_CACHE_BYTES: u64 = 1_500_000_000;
+
+fn full_cache_key(path: &Path, page: u32, orientation: u32) -> String {
+    let metadata = std::fs::metadata(path).ok();
+    let len = metadata.as_ref().map(|value| value.len()).unwrap_or(0);
+    let modified = metadata
+        .and_then(|value| value.modified().ok())
+        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}:{len}:{modified}:{page}:{orientation}",
+        path.to_string_lossy()
+    )
+}
+
+fn cached_full(key: &str) -> Option<Arc<DynamicImage>> {
+    FULL_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .filter(|entry| entry.key == key)
+        .map(|entry| Arc::clone(&entry.image))
+}
+
+fn store_full(key: String, image: Arc<DynamicImage>) {
+    let bytes = u64::from(image.width())
+        .saturating_mul(u64::from(image.height()))
+        .saturating_mul(4);
+    if bytes > MAX_FULL_CACHE_BYTES {
+        return;
+    }
+    *FULL_CACHE.lock().unwrap_or_else(|error| error.into_inner()) =
+        Some(FullCacheEntry { key, image });
+}
 
 struct ComGuard(bool);
 
@@ -264,10 +314,23 @@ pub(crate) fn crop_dynamic(
         )
     };
     if copied.is_err() {
-        // Some WIC JPEG decoders reject region CopyPixels for very large
-        // images (the JPEG path is still usable through a full scaled decode).
-        // Decode at native size only as a fallback, then crop in memory.
-        let full = decode_scaled(path, source_width.max(source_height), Fit::Long, page)?;
+        // Some WIC JPEG/TIFF decoders reject region CopyPixels for very large
+        // images. Decode at native size once, keep it in a single-slot cache,
+        // and serve subsequent crops from memory instead of re-decoding the
+        // whole image (10-17s per crop for a 235MP CMYK JPEG).
+        let key = full_cache_key(path, page, u32::from(orientation));
+        let full = if let Some(full) = cached_full(&key) {
+            full
+        } else {
+            let full = Arc::new(decode_scaled(
+                path,
+                source_width.max(source_height),
+                Fit::Long,
+                page,
+            )?);
+            store_full(key, Arc::clone(&full));
+            full
+        };
         let image = full.crop_imm(source_x, source_y, source_w, source_h);
         let image = apply_orientation(image, orientation);
         return if image.width() != out_w || image.height() != out_h {
@@ -330,4 +393,73 @@ fn convert(
     RgbaImage::from_raw(width, height, rgba)
         .map(DynamicImage::ImageRgba8)
         .ok_or_else(|| "WIC returned an unexpected RGBA buffer".to_owned())
+}
+
+/// Encode an RGB tile through WIC's JPEG encoder. Windows' encoder is much
+/// faster than the pure-Rust image encoder for hundreds of 1024px tiles.
+pub(crate) fn encode_jpeg_file(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+) -> Result<(), String> {
+    let expected = width as usize * height as usize * 3;
+    if rgb.len() != expected {
+        return Err("WIC JPEG encode: unexpected RGB buffer length".to_owned());
+    }
+    let result = (|| -> Result<(), String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _com = ComGuard(hr.is_ok());
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|error| format!("WIC factory: {error}"))?;
+        let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
+        for pixel in rgb.chunks_exact(3) {
+            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+        let bitmap = unsafe {
+            factory.CreateBitmapFromMemory(
+                width,
+                height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                width * 4,
+                &bgra,
+            )
+        }
+        .map_err(|error| format!("WIC bitmap: {error}"))?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let stream =
+            unsafe { factory.CreateStream() }.map_err(|error| format!("WIC stream: {error}"))?;
+        unsafe { stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0) }
+            .map_err(|error| format!("WIC stream init: {error}"))?;
+        let encoder = unsafe { factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null()) }
+            .map_err(|error| format!("WIC JPEG encoder: {error}"))?;
+        unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }
+            .map_err(|error| format!("WIC JPEG init: {error}"))?;
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        unsafe { encoder.CreateNewFrame(&mut frame, std::ptr::null_mut()) }
+            .map_err(|error| format!("WIC JPEG frame: {error}"))?;
+        let frame = frame.ok_or_else(|| "WIC JPEG frame missing".to_owned())?;
+        unsafe { frame.Initialize(None) }
+            .map_err(|error| format!("WIC JPEG frame init: {error}"))?;
+        unsafe { frame.SetSize(width, height) }
+            .map_err(|error| format!("WIC JPEG size: {error}"))?;
+        let mut format = GUID_WICPixelFormat32bppPBGRA;
+        unsafe { frame.SetPixelFormat(&mut format) }
+            .map_err(|error| format!("WIC JPEG format: {error}"))?;
+        unsafe { frame.WriteSource(&bitmap, std::ptr::null()) }
+            .map_err(|error| format!("WIC JPEG write: {error}"))?;
+        unsafe { frame.Commit() }.map_err(|error| format!("WIC JPEG frame commit: {error}"))?;
+        unsafe { encoder.Commit() }.map_err(|error| format!("WIC JPEG commit: {error}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }

@@ -1,6 +1,6 @@
 [package]
 name = "filehub"
-version = "0.3.2"
+version = "0.3.3"
 license = "MIT"
 edition = "2024"
 rust-version = "1.100"
@@ -71,6 +71,7 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_UI_Shell",
 ] }
 windows-service = { version = "0.8.1" }

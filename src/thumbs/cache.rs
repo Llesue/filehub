@@ -94,7 +94,7 @@ pub(super) fn cache_key(
     hasher.update(edge.to_le_bytes());
     hasher.update(fit.as_str().as_bytes());
     hasher.update(page.to_le_bytes());
-    hasher.update(b"thumb-v9");
+    hasher.update(b"thumb-v10");
     Ok(hasher
         .finalize()
         .iter()

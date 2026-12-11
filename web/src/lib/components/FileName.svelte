@@ -32,7 +32,7 @@
 
   .name-ext {
     flex: 0 0 auto;
-    max-width: 45%;
+    max-width: 10ch;
     overflow: hidden;
     text-overflow: ellipsis;
   }
