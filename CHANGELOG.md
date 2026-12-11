@@ -21,7 +21,7 @@
 ### Performance
 
 - Windows reuses a single full-resolution decode after the first WIC crop fallback; repeat crops for the same image drop from about 10.7 s to about 18 ms.
-- Windows tile builds use the WIC JPEG encoder; a 232-tile 235 MP CMYK progressive JPEG drops from about 17.2 s to 13.9 s.
+- Windows tile builds use the WIC JPEG encoder; a 232-tile 235 MP CMYK progressive JPEG builds in about 13.9 s.
 
 ## v0.3.2 - 2026-12-11
 

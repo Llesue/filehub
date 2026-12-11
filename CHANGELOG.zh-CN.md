@@ -21,7 +21,7 @@
 ### 性能
 
 - Windows 在首次 WIC crop 回退后复用全分辨率解码，同一图后续裁剪从约 10.7 秒降到约 18 毫秒。
-- Windows tile 构建改用 WIC JPEG 编码器，235MP CMYK progressive JPEG 的 232 块 tile 从约 17.2 秒降到 13.9 秒。
+- Windows tile 构建改用 WIC JPEG 编码器，235MP CMYK progressive JPEG 的 232 块 tile 约 13.9 秒完成。
 
 ## v0.3.2 - 2026-12-11
 
