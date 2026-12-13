@@ -74,6 +74,22 @@ pub struct PeerClient {
     stream: reqwest::Client,
 }
 
+/// Parameters for a peer search. Kept as a separate struct so the mounting
+/// side can pass every filter through without a long argument list.
+#[derive(Debug, Default)]
+pub struct PeerSearch<'a> {
+    pub query: &'a str,
+    pub limit: usize,
+    pub cursor: Option<&'a str>,
+    pub path: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub modified_after: Option<i64>,
+    pub modified_before: Option<i64>,
+    pub is_dir: Option<bool>,
+}
+
 impl PeerClient {
     pub fn new(
         base_url: &str,
@@ -322,18 +338,37 @@ impl PeerClient {
     pub async fn search(
         &self,
         grant: i64,
-        query: &str,
-        limit: usize,
+        params: PeerSearch<'_>,
         timeout_secs: u64,
-        cursor: Option<&str>,
     ) -> Result<Value, PeerError> {
         let mut parameters = vec![
             ("grant".to_owned(), grant.to_string()),
-            ("q".to_owned(), query.to_owned()),
-            ("limit".to_owned(), limit.to_string()),
+            ("q".to_owned(), params.query.to_owned()),
+            ("limit".to_owned(), params.limit.to_string()),
         ];
-        if let Some(cursor) = cursor.filter(|value| !value.is_empty()) {
+        if let Some(cursor) = params.cursor.filter(|value| !value.is_empty()) {
             parameters.push(("cursor".to_owned(), cursor.to_owned()));
+        }
+        if let Some(path) = params.path {
+            parameters.push(("path".to_owned(), path.to_owned()));
+        }
+        if let Some(kind) = params.kind {
+            parameters.push(("kind".to_owned(), kind.to_owned()));
+        }
+        if let Some(min_size) = params.min_size {
+            parameters.push(("min_size".to_owned(), min_size.to_string()));
+        }
+        if let Some(max_size) = params.max_size {
+            parameters.push(("max_size".to_owned(), max_size.to_string()));
+        }
+        if let Some(modified_after) = params.modified_after {
+            parameters.push(("modified_after".to_owned(), modified_after.to_string()));
+        }
+        if let Some(modified_before) = params.modified_before {
+            parameters.push(("modified_before".to_owned(), modified_before.to_string()));
+        }
+        if let Some(is_dir) = params.is_dir {
+            parameters.push(("is_dir".to_owned(), is_dir.to_string()));
         }
         self.json(
             self.auth(

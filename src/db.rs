@@ -308,6 +308,29 @@ pub struct IndexEntry {
     pub mime_type: String,
     pub has_preview: bool,
     pub is_hidden: bool,
+    /// Relevance bucket used by search results; 0 is best.
+    pub rank: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IndexCursor {
+    pub rank: u8,
+    pub mtime: i64,
+    pub id: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexSearchSpec {
+    /// Original query, used for the exact-name rank bucket.
+    pub full_query: String,
+    /// JSON array of terms, consumed by SQLite `json_each` for ranking.
+    pub terms_json: String,
+    /// FTS expression for terms of at least three characters.
+    pub fts_query: Option<String>,
+    /// Anchor term in `index_name_bigrams` when any term is exactly two CJK chars.
+    pub bigram_anchor: Option<String>,
+    /// Additional two-CJK terms, matched with EXISTS.
+    pub extra_bigrams: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1876,6 +1899,7 @@ impl Db {
                     mime_type: row.get(6)?,
                     has_preview: row.get::<_, i64>(7)? != 0,
                     is_hidden: row.get::<_, i64>(8)? != 0,
+                    rank: 0,
                 })
             })?;
             let entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2022,6 +2046,7 @@ impl Db {
                         mime_type: row.get(6)?,
                         has_preview: row.get::<_, i64>(7)? != 0,
                         is_hidden: row.get::<_, i64>(8)? != 0,
+                        rank: 0,
                     })
                 },
             )?;
@@ -2035,114 +2060,176 @@ impl Db {
         .await
     }
 
-    /// Searches all accessible roots in one FTS pass with unioned path ranges.
-    /// This prevents a root with few matches from scanning the whole FTS set on
-    /// its own, which is the main source of multi-second searches.
+    /// Searches all accessible roots in one FTS/bigram pass with unioned path
+    /// ranges. Ranking is exact name, prefix, word boundary, then contains;
+    /// ties use modification time desc and id asc. The cursor is the last
+    /// `(rank, mtime, id)` tuple, so pages never repeat or skip entries.
     pub async fn search_entries_all(
         &self,
-        query: &str,
+        spec: IndexSearchSpec,
         root_ranges: Vec<(String, String)>,
         show_hidden: bool,
         limit: i64,
-        cursor: Option<i64>,
+        cursor: Option<IndexCursor>,
         filters: IndexSearchFilters,
-    ) -> anyhow::Result<(Vec<IndexEntry>, Option<i64>)> {
+    ) -> anyhow::Result<(Vec<IndexEntry>, Option<IndexCursor>)> {
         if root_ranges.is_empty() {
             return Ok((Vec::new(), None));
         }
-        let query = query.to_owned();
         self.call(move |connection| {
+            use rusqlite::types::Value;
             let limit = limit.clamp(1, 200);
-            let fts_query = format!("\"{}\"", query.replace('"', "\"\""));
-            let mut sql = String::from(
-                "SELECT e.id, e.name, e.real_path, e.is_dir, e.size, e.mtime, e.created_at, \
-                        e.mime_type, e.has_preview, e.is_hidden \
-                 FROM index_fts JOIN index_entries e ON e.id = index_fts.rowid \
-                 JOIN indexed_dirs d ON d.id = e.dir_id \
-                 WHERE d.status IN ('ready', 'stale') AND d.visible = 1 \
-                   AND index_fts MATCH ?1 AND (",
+            let rank_expr = "(SELECT MIN(CASE \
+                WHEN lower(e.name) = lower(t.value) THEN 0 \
+                WHEN lower(substr(e.name, 1, length(t.value))) = lower(t.value) THEN 1 \
+                WHEN instr(lower(e.name), lower(t.value)) > 1 \
+                  AND instr(' ._-([{', substr(lower(e.name), instr(lower(e.name), lower(t.value)) - 1, 1)) > 0 THEN 2 \
+                ELSE 3 END) FROM json_each(?1) AS t)";
+            let mut params: Vec<Value> = vec![
+                Value::Text(spec.terms_json.clone()),
+                Value::Text(spec.full_query.clone()),
+            ];
+            let (from, match_clause) = if let Some(fts) = spec.fts_query.as_ref() {
+                params.push(Value::Text(fts.clone()));
+                (
+                    "FROM index_fts JOIN index_entries e ON e.id = index_fts.rowid \
+                     JOIN indexed_dirs d ON d.id = e.dir_id",
+                    "index_fts MATCH ?3".to_owned(),
+                )
+            } else {
+                params.push(Value::Text(spec.bigram_anchor.clone().unwrap_or_default()));
+                (
+                    "FROM index_name_bigrams b JOIN index_entries e ON e.id = b.entry_id \
+                     JOIN indexed_dirs d ON d.id = e.dir_id",
+                    "b.gram = ?3".to_owned(),
+                )
+            };
+
+            let mut sql = format!(
+                "SELECT * FROM (SELECT e.id, e.name, e.real_path, e.is_dir, e.size, e.mtime, \
+                 e.created_at, e.mime_type, e.has_preview, e.is_hidden, \
+                 CASE WHEN lower(e.name) = lower(?2) THEN 0 ELSE {rank_expr} END AS rank \
+                 {from} WHERE d.status IN ('ready', 'stale') AND d.visible = 1 AND {match_clause}"
             );
-            let mut params: Vec<rusqlite::types::Value> =
-                vec![rusqlite::types::Value::Text(fts_query)];
-            let mut index = 2;
+
+            for gram in &spec.extra_bigrams {
+                params.push(Value::Text(gram.clone()));
+                let index = params.len();
+                sql.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM index_name_bigrams bx \
+                     WHERE bx.entry_id = e.id AND bx.gram = ?{index})"
+                ));
+            }
+
+            sql.push_str(" AND (");
             for (position, (start, end)) in root_ranges.iter().enumerate() {
                 if position > 0 {
                     sql.push_str(" OR ");
                 }
+                params.push(Value::Text(start.clone()));
+                let start_index = params.len();
+                params.push(Value::Text(end.clone()));
+                let end_index = params.len();
                 sql.push_str(&format!(
-                    "(e.real_path >= ?{index} AND e.real_path < ?{})",
-                    index + 1
+                    "(e.real_path >= ?{start_index} AND e.real_path < ?{end_index})"
                 ));
-                params.push(rusqlite::types::Value::Text(start.clone()));
-                params.push(rusqlite::types::Value::Text(end.clone()));
-                index += 2;
             }
-            sql.push_str(&format!(
-                ") AND (?{index} = 1 OR e.is_hidden = 0) \
-                 AND (?{next} IS NULL OR e.size >= ?{next}) \
-                 AND (?{after} IS NULL OR e.size <= ?{after}) \
-                 AND (?{mtime_after} IS NULL OR e.mtime >= ?{mtime_after}) \
-                 AND (?{mtime_before} IS NULL OR e.mtime <= ?{mtime_before}) \
-                 AND (?{is_dir} IS NULL OR e.is_dir = ?{is_dir}) \
-                 AND (?{mime} IS NULL OR e.mime_type LIKE ?{mime}) \
-                 AND index_fts.rowid > ?{cursor} \
-                 LIMIT ?{limit_param}",
-                next = index + 1,
-                after = index + 2,
-                mtime_after = index + 3,
-                mtime_before = index + 4,
-                is_dir = index + 5,
-                mime = index + 6,
-                cursor = index + 7,
-                limit_param = index + 8,
-            ));
-            // The format above uses `?{index}` at the start and named offsets;
-            // push values in the same order.
-            params.push(rusqlite::types::Value::Integer(show_hidden as i64));
+            sql.push(')');
+
+            params.push(Value::Integer(show_hidden as i64));
+            let hidden_index = params.len();
+            sql.push_str(&format!(" AND (?{hidden_index} = 1 OR e.is_hidden = 0)"));
+
             params.push(
                 filters
                     .min_size
-                    .map(|value| rusqlite::types::Value::Integer(value.min(i64::MAX as u64) as i64))
-                    .unwrap_or(rusqlite::types::Value::Null),
+                    .map(|value| Value::Integer(value.min(i64::MAX as u64) as i64))
+                    .unwrap_or(Value::Null),
             );
+            let min_index = params.len();
+            sql.push_str(&format!(" AND (?{min_index} IS NULL OR e.size >= ?{min_index})"));
+
             params.push(
                 filters
                     .max_size
-                    .map(|value| rusqlite::types::Value::Integer(value.min(i64::MAX as u64) as i64))
-                    .unwrap_or(rusqlite::types::Value::Null),
+                    .map(|value| Value::Integer(value.min(i64::MAX as u64) as i64))
+                    .unwrap_or(Value::Null),
             );
+            let max_index = params.len();
+            sql.push_str(&format!(" AND (?{max_index} IS NULL OR e.size <= ?{max_index})"));
+
             params.push(
                 filters
                     .modified_after
-                    .map(rusqlite::types::Value::Integer)
-                    .unwrap_or(rusqlite::types::Value::Null),
+                    .map(Value::Integer)
+                    .unwrap_or(Value::Null),
             );
+            let after_index = params.len();
+            sql.push_str(&format!(
+                " AND (?{after_index} IS NULL OR e.mtime >= ?{after_index})"
+            ));
+
             params.push(
                 filters
                     .modified_before
-                    .map(rusqlite::types::Value::Integer)
-                    .unwrap_or(rusqlite::types::Value::Null),
+                    .map(Value::Integer)
+                    .unwrap_or(Value::Null),
             );
+            let before_index = params.len();
+            sql.push_str(&format!(
+                " AND (?{before_index} IS NULL OR e.mtime <= ?{before_index})"
+            ));
+
             params.push(
                 filters
                     .is_dir
-                    .map(|value| rusqlite::types::Value::Integer(value as i64))
-                    .unwrap_or(rusqlite::types::Value::Null),
+                    .map(|value| Value::Integer(value as i64))
+                    .unwrap_or(Value::Null),
             );
+            let dir_index = params.len();
+            sql.push_str(&format!(
+                " AND (?{dir_index} IS NULL OR e.is_dir = ?{dir_index})"
+            ));
+
             params.push(
                 filters
                     .mime_prefix
                     .clone()
-                    .map(rusqlite::types::Value::Text)
-                    .unwrap_or(rusqlite::types::Value::Null),
+                    .map(Value::Text)
+                    .unwrap_or(Value::Null),
             );
-            params.push(rusqlite::types::Value::Integer(cursor.unwrap_or(0)));
-            params.push(rusqlite::types::Value::Integer(limit + 1));
+            let mime_index = params.len();
+            sql.push_str(&format!(
+                " AND (?{mime_index} IS NULL OR e.mime_type LIKE ?{mime_index})"
+            ));
+
+            sql.push(')');
+            if let Some(cursor) = cursor {
+                params.push(Value::Integer(cursor.rank as i64));
+                let rank_index = params.len();
+                params.push(Value::Integer(cursor.mtime));
+                let mtime_index = params.len();
+                params.push(Value::Integer(cursor.id));
+                let id_index = params.len();
+                sql.push_str(&format!(
+                    " WHERE (rank > ?{rank_index} \
+                       OR (rank = ?{rank_index} AND mtime < ?{mtime_index}) \
+                       OR (rank = ?{rank_index} AND mtime = ?{mtime_index} AND id > ?{id_index}))"
+                ));
+            }
+            sql.push_str(" ORDER BY rank ASC, mtime DESC, id ASC LIMIT ?");
+            params.push(Value::Integer(limit + 1));
+            let limit_index = params.len();
+            sql.push_str(&format!("{limit_index}"));
 
             let mut statement = connection.prepare(&sql)?;
             let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
                 Ok((
-                    row.get::<_, i64>(0)?,
+                    IndexCursor {
+                        rank: row.get::<_, i64>(10)?.clamp(0, u8::MAX as i64) as u8,
+                        mtime: row.get(5)?,
+                        id: row.get(0)?,
+                    },
                     IndexEntry {
                         name: row.get(1)?,
                         real_path: row.get(2)?,
@@ -2153,145 +2240,17 @@ impl Db {
                         mime_type: row.get(7)?,
                         has_preview: row.get::<_, i64>(8)? != 0,
                         is_hidden: row.get::<_, i64>(9)? != 0,
+                        rank: row.get::<_, i64>(10)?.clamp(0, u8::MAX as i64) as u8,
                     },
                 ))
             })?;
-            let mut rows: Vec<(i64, IndexEntry)> = rows.collect::<rusqlite::Result<_>>()?;
+            let mut rows: Vec<(IndexCursor, IndexEntry)> =
+                rows.collect::<rusqlite::Result<_>>()?;
             let has_more = rows.len() > limit as usize;
             if has_more {
                 rows.truncate(limit as usize);
             }
-            let next_cursor = has_more.then(|| rows.last().map(|(id, _)| *id)).flatten();
-            Ok((
-                rows.into_iter().map(|(_, entry)| entry).collect(),
-                next_cursor,
-            ))
-        })
-        .await
-    }
-
-    /// Short CJK query path: exact bigram lookup, ordered by entry id so the
-    /// same cursor pagination as the trigram path can be reused.
-    pub async fn search_entries_bigram(
-        &self,
-        gram: &str,
-        root_ranges: Vec<(String, String)>,
-        show_hidden: bool,
-        limit: i64,
-        cursor: Option<i64>,
-        filters: IndexSearchFilters,
-    ) -> anyhow::Result<(Vec<IndexEntry>, Option<i64>)> {
-        if root_ranges.is_empty() {
-            return Ok((Vec::new(), None));
-        }
-        let gram = gram.to_owned();
-        self.call(move |connection| {
-            let limit = limit.clamp(1, 200);
-            let mut sql = String::from(
-                "SELECT e.id, e.name, e.real_path, e.is_dir, e.size, e.mtime, e.created_at, \
-                        e.mime_type, e.has_preview, e.is_hidden \
-                 FROM index_name_bigrams b JOIN index_entries e ON e.id = b.entry_id \
-                 JOIN indexed_dirs d ON d.id = e.dir_id \
-                 WHERE d.status IN ('ready', 'stale') AND d.visible = 1 \
-                   AND b.gram = ?1 AND (",
-            );
-            let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(gram)];
-            let mut index = 2;
-            for (position, (start, end)) in root_ranges.iter().enumerate() {
-                if position > 0 {
-                    sql.push_str(" OR ");
-                }
-                sql.push_str(&format!(
-                    "(e.real_path >= ?{index} AND e.real_path < ?{})",
-                    index + 1
-                ));
-                params.push(rusqlite::types::Value::Text(start.clone()));
-                params.push(rusqlite::types::Value::Text(end.clone()));
-                index += 2;
-            }
-            sql.push_str(&format!(
-                ") AND (?{index} = 1 OR e.is_hidden = 0) \
-                 AND (?{next} IS NULL OR e.size >= ?{next}) \
-                 AND (?{after} IS NULL OR e.size <= ?{after}) \
-                 AND (?{mtime_after} IS NULL OR e.mtime >= ?{mtime_after}) \
-                 AND (?{mtime_before} IS NULL OR e.mtime <= ?{mtime_before}) \
-                 AND (?{is_dir} IS NULL OR e.is_dir = ?{is_dir}) \
-                 AND (?{mime} IS NULL OR e.mime_type LIKE ?{mime}) \
-                 AND b.entry_id > ?{cursor} \
-                 ORDER BY b.entry_id ASC LIMIT ?{limit_param}",
-                next = index + 1,
-                after = index + 2,
-                mtime_after = index + 3,
-                mtime_before = index + 4,
-                is_dir = index + 5,
-                mime = index + 6,
-                cursor = index + 7,
-                limit_param = index + 8,
-            ));
-            params.push(rusqlite::types::Value::Integer(show_hidden as i64));
-            params.push(
-                filters
-                    .min_size
-                    .map(|value| rusqlite::types::Value::Integer(value.min(i64::MAX as u64) as i64))
-                    .unwrap_or(rusqlite::types::Value::Null),
-            );
-            params.push(
-                filters
-                    .max_size
-                    .map(|value| rusqlite::types::Value::Integer(value.min(i64::MAX as u64) as i64))
-                    .unwrap_or(rusqlite::types::Value::Null),
-            );
-            params.push(
-                filters
-                    .modified_after
-                    .map(rusqlite::types::Value::Integer)
-                    .unwrap_or(rusqlite::types::Value::Null),
-            );
-            params.push(
-                filters
-                    .modified_before
-                    .map(rusqlite::types::Value::Integer)
-                    .unwrap_or(rusqlite::types::Value::Null),
-            );
-            params.push(
-                filters
-                    .is_dir
-                    .map(|value| rusqlite::types::Value::Integer(value as i64))
-                    .unwrap_or(rusqlite::types::Value::Null),
-            );
-            params.push(
-                filters
-                    .mime_prefix
-                    .clone()
-                    .map(rusqlite::types::Value::Text)
-                    .unwrap_or(rusqlite::types::Value::Null),
-            );
-            params.push(rusqlite::types::Value::Integer(cursor.unwrap_or(0)));
-            params.push(rusqlite::types::Value::Integer(limit + 1));
-
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    IndexEntry {
-                        name: row.get(1)?,
-                        real_path: row.get(2)?,
-                        is_dir: row.get::<_, i64>(3)? != 0,
-                        size: row.get(4)?,
-                        mtime: row.get(5)?,
-                        created_at: row.get(6)?,
-                        mime_type: row.get(7)?,
-                        has_preview: row.get::<_, i64>(8)? != 0,
-                        is_hidden: row.get::<_, i64>(9)? != 0,
-                    },
-                ))
-            })?;
-            let mut rows: Vec<(i64, IndexEntry)> = rows.collect::<rusqlite::Result<_>>()?;
-            let has_more = rows.len() > limit as usize;
-            if has_more {
-                rows.truncate(limit as usize);
-            }
-            let next_cursor = has_more.then(|| rows.last().map(|(id, _)| *id)).flatten();
+            let next_cursor = has_more.then(|| rows.last().map(|(cursor, _)| *cursor)).flatten();
             Ok((
                 rows.into_iter().map(|(_, entry)| entry).collect(),
                 next_cursor,
@@ -2406,6 +2365,7 @@ impl Db {
                             mime_type: row.get(6)?,
                             has_preview: row.get::<_, i64>(7)? != 0,
                             is_hidden: row.get::<_, i64>(8)? != 0,
+                            rank: 0,
                         })
                     },
                 )?;
@@ -2468,6 +2428,7 @@ impl Db {
                             mime_type: row.get(6)?,
                             has_preview: row.get::<_, i64>(7)? != 0,
                             is_hidden: row.get::<_, i64>(8)? != 0,
+                            rank: 0,
                         })
                     },
                 )?;
@@ -2581,6 +2542,173 @@ mod tests {
             Db::subtree_bounds("/mnt/media/")
                 .contains(&("/mnt/media/".to_owned(), "/mnt/media0".to_owned()))
         );
+    }
+
+    fn test_entry(name: &str, real_path: &str, mtime: i64) -> super::IndexEntry {
+        super::IndexEntry {
+            name: name.to_owned(),
+            real_path: real_path.to_owned(),
+            is_dir: false,
+            size: 1024,
+            mtime,
+            created_at: 0,
+            mime_type: "application/pdf".to_owned(),
+            has_preview: false,
+            is_hidden: false,
+            rank: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn search_ranks_and_cursor_paginate_without_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("search.db"), 1).unwrap();
+        let root = "/data";
+        let dir_id = db.upsert_index_dir(root, 0).await.unwrap();
+        db.replace_index_entries(
+            dir_id,
+            vec![
+                test_entry("myreport.pdf", "/data/myreport.pdf", 400),
+                test_entry("annual-report.pdf", "/data/annual-report.pdf", 300),
+                test_entry("report-final.pdf", "/data/report-final.pdf", 100),
+                test_entry("report.pdf", "/data/report.pdf", 200),
+                test_entry("report", "/data/report", 500),
+            ],
+        )
+        .await
+        .unwrap();
+        db.finish_index_dir(dir_id, "ready", 5, 0, false, None)
+            .await
+            .unwrap();
+
+        let spec = super::IndexSearchSpec {
+            full_query: "report".to_owned(),
+            terms_json: r#"["report"]"#.to_owned(),
+            fts_query: Some("\"report\"".to_owned()),
+            bigram_anchor: None,
+            extra_bigrams: Vec::new(),
+        };
+        let ranges = Db::subtree_bounds(root);
+        let (first, cursor) = db
+            .search_entries_all(
+                spec.clone(),
+                ranges.clone(),
+                false,
+                2,
+                None,
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first.iter().map(|entry| entry.rank).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(first[0].name, "report");
+        assert_eq!(first[1].name, "report.pdf");
+        let cursor = cursor.expect("first page should have a cursor");
+
+        let (second, cursor) = db
+            .search_entries_all(
+                spec.clone(),
+                ranges.clone(),
+                false,
+                2,
+                Some(cursor),
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second.iter().map(|entry| entry.rank).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(second[0].name, "report-final.pdf");
+        assert_eq!(second[1].name, "annual-report.pdf");
+        let cursor = cursor.expect("second page should have a cursor");
+
+        let (third, next) = db
+            .search_entries_all(
+                spec,
+                ranges,
+                false,
+                2,
+                Some(cursor),
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            third.iter().map(|entry| entry.rank).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(third[0].name, "myreport.pdf");
+        assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_supports_multi_term_and_short_cjk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("search-mixed.db"), 1).unwrap();
+        let root = "/data";
+        let dir_id = db.upsert_index_dir(root, 0).await.unwrap();
+        db.replace_index_entries(
+            dir_id,
+            vec![
+                test_entry("report-2024.pdf", "/data/report-2024.pdf", 100),
+                test_entry("report-2023.pdf", "/data/report-2023.pdf", 200),
+                test_entry("报告.pdf", "/data/报告.pdf", 300),
+                test_entry("报告总结.doc", "/data/报告总结.doc", 400),
+            ],
+        )
+        .await
+        .unwrap();
+        db.finish_index_dir(dir_id, "ready", 4, 0, false, None)
+            .await
+            .unwrap();
+        let ranges = Db::subtree_bounds(root);
+
+        let multi = super::IndexSearchSpec {
+            full_query: "report 2024".to_owned(),
+            terms_json: r#"["report","2024"]"#.to_owned(),
+            fts_query: Some("\"report\" AND \"2024\"".to_owned()),
+            bigram_anchor: None,
+            extra_bigrams: Vec::new(),
+        };
+        let (entries, _) = db
+            .search_entries_all(
+                multi,
+                ranges.clone(),
+                false,
+                10,
+                None,
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "report-2024.pdf");
+
+        let cjk = super::IndexSearchSpec {
+            full_query: "报告".to_owned(),
+            terms_json: r#"["报告"]"#.to_owned(),
+            fts_query: None,
+            bigram_anchor: Some("报告".to_owned()),
+            extra_bigrams: Vec::new(),
+        };
+        let (entries, _) = db
+            .search_entries_all(
+                cjk,
+                ranges,
+                false,
+                10,
+                None,
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.name.contains("报告")));
     }
 
     #[tokio::test]

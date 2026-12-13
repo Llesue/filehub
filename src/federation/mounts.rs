@@ -1427,6 +1427,30 @@ async fn refresh_mount_health(
                 clear_avatar_cache(state);
             }
         }
+        // The health pass already fetched this grant; refresh the capability
+        // cache here so a peer upgrade is visible within one 20-second pass
+        // instead of waiting for the throttled roots-page refresh.
+        if let Some(grants) = &active.grants
+            && let Some(grant) = grant_for(grants, mount.grant_id)
+            && let Some(capabilities) = grant.get("capabilities")
+        {
+            let encoded = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".to_owned());
+            if encoded != mount.capabilities {
+                let _ = state
+                    .db
+                    .federation_update_mount_capabilities(mount.id, mount.user_id, &encoded)
+                    .await;
+                state.events.publish(
+                    "roots.changed",
+                    Some(mount.user_id),
+                    json!({
+                        "user_id": mount.user_id,
+                        "root_id": mount.root_id,
+                        "capabilities_changed": true,
+                    }),
+                );
+            }
+        }
         state
             .db
             .federation_update_mount_state(mount.id, true, None, None)

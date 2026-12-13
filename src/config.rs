@@ -392,6 +392,8 @@ pub struct FederationSettings {
     pub request_timeout_seconds: u64,
     pub thumb_timeout_seconds: u64,
     pub search_timeout_seconds: u64,
+    /// Per-peer budget for interactive search fan-out.
+    pub search_interactive_timeout_ms: u64,
     pub thumb_warm: bool,
     pub warm_batch: usize,
     /// Use the dedicated WebSocket data plane when the peer supports it.
@@ -444,6 +446,7 @@ impl Default for FederationSettings {
             request_timeout_seconds: 30,
             thumb_timeout_seconds: 180,
             search_timeout_seconds: 10,
+            search_interactive_timeout_ms: 2000,
             thumb_warm: true,
             warm_batch: 100,
             data_ws: true,
@@ -602,6 +605,8 @@ impl Settings {
         if self.federation.request_timeout_seconds == 0
             || self.federation.thumb_timeout_seconds == 0
             || self.federation.search_timeout_seconds == 0
+            || self.federation.search_interactive_timeout_ms == 0
+            || self.federation.search_interactive_timeout_ms > 10_000
         {
             bail!("federation timeouts must be greater than zero");
         }

@@ -1223,6 +1223,7 @@ fn read_directory_contents(
             mime_type: String::new(),
             has_preview: false,
             is_hidden: crate::fsops::is_hidden_name(&name, &metadata),
+            rank: 0,
         });
 
         if file_type.is_dir() {

@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.4.0 - 2026-12-13
+
+### Added
+
+- Search across local and mounted remote directories in one result list, with per-source status for offline, unindexed, timed-out and older peers.
+- Directory-scoped search: results start in the current folder (including subfolders) and automatically fall back to all sources when it has no matches.
+- Multi-keyword AND search; two-character CJK terms use the bigram index.
+- Relevance ordering (exact name, prefix, word boundary, contains), then newest modification time.
+- Search results now use the shared file browser with list, thumbnail and tile views, sorting, selection, bulk delete and share.
+- A globe marker before remote results shows the source on hover.
+- Remote search results from updated peers include preview metadata, so thumbnails render in search results.
+
+### Changed
+
+- `/api/v1/search/all` includes remote roots by default; pass `include_remote=0` for local-only.
+- Search scope and filters are consolidated in the path bar; the duplicate search title and result toolbar are gone.
+- Sidebar roots are visually deselected during search, and clicking any root exits search.
+- Remote peers advertise `search-path` and `search-terms`; capability changes are picked up by the health loop.
+- Search API adds `rank`, `scope`, `fallback`, `fallback_reason`, `scope_index_state` and `sources`.
+- New `federation.search_interactive_timeout_ms` setting, default 2000 ms.
+
+### Fixed
+
+- Single-root local search now supports cursor pagination.
+- Remote search now forwards type, size, modified-time and directory filters.
+- Empty search states no longer show a duplicate title, filter bar and sort controls.
+- Older peers degrade gracefully: scoped search falls back to all, and multi-keyword queries are marked as phrase-matched.
+
+### Performance
+
+- Remote searches run in parallel with an interactive per-peer timeout; known-offline mounts are skipped without a request.
+- FTS ranking and keyset pagination use one query per source, avoiding offset scans.
+
+### Security
+
+- Directory-scoped remote search validates the path on both sides and verifies the peer's applied scope before showing results.
+
 ## v0.3.3 - 2026-12-11
 
 ### Fixed

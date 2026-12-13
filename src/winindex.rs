@@ -116,6 +116,7 @@ pub fn scan(base: &Path, recursive: bool) -> Result<Vec<ScannedDir>, String> {
                     mime_type: String::new(),
                     has_preview: false,
                     is_hidden: false,
+                    rank: 0,
                 });
                 if child.is_dir {
                     queue.push_back((child.file_ref, path));
@@ -668,6 +669,7 @@ fn scan_one_dir(path: &Path, ignore: &[String]) -> Result<ScannedDir, String> {
             mime_type: String::new(),
             has_preview: false,
             is_hidden: false,
+            rank: 0,
         });
     }
     Ok(ScannedDir {

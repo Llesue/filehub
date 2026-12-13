@@ -598,6 +598,60 @@ async fn quick_scan_refreshes_changed_directories() {
 }
 
 #[tokio::test]
+async fn scoped_search_falls_back_to_all_roots() {
+    let app = setup_app().await;
+    std::fs::create_dir_all(app.home.join("d1")).unwrap();
+    std::fs::create_dir_all(app.home.join("d2")).unwrap();
+    std::fs::write(app.home.join("d1/inside.txt"), b"x").unwrap();
+    std::fs::write(app.home.join("d2/outside.txt"), b"x").unwrap();
+    let job = run_index(&app).await;
+    assert_eq!(job["status"], "completed", "{job}");
+
+    let scoped = send(
+        &app.router,
+        Method::GET,
+        &format!(
+            "/api/v1/search/all?q=inside&scope_root={}&scope_path=d1&include_remote=0",
+            app.root_id
+        ),
+        Some(&app.cookie),
+        None,
+    )
+    .await;
+    assert_eq!(scoped.status(), StatusCode::OK);
+    let body = json_body(scoped).await;
+    assert_eq!(body["scope"], "current");
+    assert_eq!(body["fallback"], false);
+    assert_eq!(body["entries"][0]["name"], "inside.txt");
+    assert_eq!(body["entries"][0]["root_id"], app.root_id);
+
+    let fallback = send(
+        &app.router,
+        Method::GET,
+        &format!(
+            "/api/v1/search/all?q=outside&scope_root={}&scope_path=d1&include_remote=0",
+            app.root_id
+        ),
+        Some(&app.cookie),
+        None,
+    )
+    .await;
+    assert_eq!(fallback.status(), StatusCode::OK);
+    let body = json_body(fallback).await;
+    assert_eq!(body["scope"], "all");
+    assert_eq!(body["fallback"], true);
+    assert_eq!(body["fallback_reason"], "empty");
+    let names: Vec<_> = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"outside.txt"));
+    assert!(!names.contains(&"inside.txt"));
+}
+
+#[tokio::test]
 async fn search_filters_size_kind_and_directory() {
     let app = setup_app().await;
     std::fs::write(app.home.join("doc.pdf"), b"%PDF-1.4").unwrap();
@@ -1006,7 +1060,20 @@ async fn unified_search_unions_roots_without_duplicates() {
     let (first_page, cursor) = app
         .state
         .db
-        .search_entries_all("note", ranges.clone(), true, 1, None, Default::default())
+        .search_entries_all(
+            filehub::db::IndexSearchSpec {
+                full_query: "note".to_owned(),
+                terms_json: r#"["note"]"#.to_owned(),
+                fts_query: Some("\"note\"".to_owned()),
+                bigram_anchor: None,
+                extra_bigrams: Vec::new(),
+            },
+            ranges.clone(),
+            true,
+            1,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(first_page.len(), 1);
@@ -1014,7 +1081,20 @@ async fn unified_search_unions_roots_without_duplicates() {
     let (second_page, _) = app
         .state
         .db
-        .search_entries_all("note", ranges, true, 1, Some(cursor), Default::default())
+        .search_entries_all(
+            filehub::db::IndexSearchSpec {
+                full_query: "note".to_owned(),
+                terms_json: r#"["note"]"#.to_owned(),
+                fts_query: Some("\"note\"".to_owned()),
+                bigram_anchor: None,
+                extra_bigrams: Vec::new(),
+            },
+            ranges,
+            true,
+            1,
+            Some(cursor),
+            Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(second_page.len(), 1);
@@ -1048,14 +1128,40 @@ async fn two_character_chinese_search_uses_bigrams() {
     let (entries, _) = app
         .state
         .db
-        .search_entries_bigram("山西", ranges.clone(), true, 10, None, Default::default())
+        .search_entries_all(
+            filehub::db::IndexSearchSpec {
+                full_query: "山西".to_owned(),
+                terms_json: r#"["山西"]"#.to_owned(),
+                fts_query: None,
+                bigram_anchor: Some("山西".to_owned()),
+                extra_bigrams: Vec::new(),
+            },
+            ranges.clone(),
+            true,
+            10,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(entries.iter().any(|entry| entry.name.contains("山西旅游")));
     let (entries, _) = app
         .state
         .db
-        .search_entries_bigram("手机", ranges, true, 10, None, Default::default())
+        .search_entries_all(
+            filehub::db::IndexSearchSpec {
+                full_query: "手机".to_owned(),
+                terms_json: r#"["手机"]"#.to_owned(),
+                fts_query: None,
+                bigram_anchor: Some("手机".to_owned()),
+                extra_bigrams: Vec::new(),
+            },
+            ranges,
+            true,
+            10,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(entries.iter().any(|entry| entry.name.contains("手机照片")));

@@ -12,10 +12,12 @@
   import ToastPanel from './lib/components/ToastPanel.svelte';
   import ConfirmDialog from './lib/components/ConfirmDialog.svelte';
   import DirStatsDialog from './lib/components/DirStatsDialog.svelte';
-  import FileTypeIcon from './lib/components/FileTypeIcon.svelte';
   import NameDialog from './lib/components/NameDialog.svelte';
   import NotificationCenter from './lib/components/NotificationCenter.svelte';
   import SearchBox from './lib/components/SearchBox.svelte';
+  import FileBrowser from './lib/components/FileBrowser.svelte';
+  import type { BrowserItem } from './lib/browser';
+  import './lib/components/filebrowser.css';
   import PropertiesDialog from './lib/components/PropertiesDialog.svelte';
   import RemoteMountDialog from './lib/components/RemoteMountDialog.svelte';
   import { remoteLatency } from './lib/remoteLatency.svelte';
@@ -63,18 +65,21 @@
     type TransferJobResult,
     type UserPreferences,
     type SearchEntry,
+    type SearchResponse,
+    type SearchSource,
     type Usage,
     type User,
     type VersionInfo,
   } from './lib/api';
   import { applyTheme, resolveTheme, type Theme, type ThemePreference } from './lib/theme';
-  import { splitFileName } from './lib/filename';
   import { classifyFile, isRasterImageName as isRasterImage } from './lib/fileKind';
   import { avatarColor, avatarInitial } from './lib/avatar';
 
   let theme = $state<Theme>('light');
   type SortField = 'name' | 'size' | 'modified';
+  type SearchSortField = SortField | 'relevance';
   type SortOrder = 'asc' | 'desc';
+  type SearchScopeMode = 'current' | 'all' | 'local' | 'root';
 
   const DEFAULT_VIEW: FileView = 'tile';
   const DEFAULT_SORT: { field: SortField; order: SortOrder } = {
@@ -191,9 +196,17 @@
   let searchNextCursor = $state<string | null>(null);
   let searchTooShort = $state(false);
   let searchFailed = $state(false);
-  let searchView = $state<'list' | 'grid'>('list');
-  let searchSort = $state<'name' | 'size' | 'modified'>('name');
+  let searchView = $state<'list' | 'thumb' | 'tile'>('list');
+  let searchViewInitialized = $state(false);
+  let searchSort = $state<SearchSortField>('relevance');
   let searchSortOrder = $state<'asc' | 'desc'>('asc');
+  let searchScopeMode = $state<SearchScopeMode>('current');
+  let searchScopeRoot = $state<number | null>(null);
+  let searchOriginRoot = $state<number | null>(null);
+  let searchOriginPath = $state('');
+  let searchFallbackReason = $state<string | null>(null);
+  let searchScopeIndexState = $state<string | null>(null);
+  let searchSources = $state<SearchSource[]>([]);
   let searchSelected = $state<string[]>([]);
   let searchShare = $state<{
     rootId: number;
@@ -205,7 +218,6 @@
   let searchInput = $state<HTMLInputElement | null>(null);
   let searchFiltersOpen = $state(false);
   let searchKind = $state('');
-  let searchScope = $state('');
   let searchMinMb = $state('');
   let searchMaxMb = $state('');
   let searchModified = $state('');
@@ -605,6 +617,7 @@
   }
 
   function openRemoteRoot(root: Root): void {
+    if (searchActive) exitSearch();
     const badge = remoteStateBadge(root);
     if (badge) {
       showToast(t($language, '远程目录不可用，请在挂载设置中重新连接'));
@@ -699,6 +712,33 @@
   let visibleEntries = $derived(
     entries.length > VIRTUAL_THRESHOLD ? entries.slice(virtualStart, virtualEnd) : entries,
   );
+
+  function toBrowserItem(entry: Entry): BrowserItem {
+    return {
+      key: entry.name,
+      rootId: activeRootId ?? 0,
+      path: joinPath(currentPath, entry.name),
+      name: entry.name,
+      isDir: entry.is_dir,
+      size: entry.size,
+      modified: entry.modified,
+      mimeType: entry.mime_type,
+      hasPreview: entry.has_preview,
+      hidden: isHiddenEntry(entry),
+      isSymlink: entry.is_symlink,
+      symlinkState: entry.symlink_state,
+      symlinkTarget: entry.symlink_target,
+      hardlinkCount: entry.hardlink_count,
+      readable: entry.readable,
+      writable: entry.writable,
+      canDelete: entry.can_delete,
+      shared: entry.shared,
+      isAudio: !entry.is_dir && isAudioName(entry.name),
+    };
+  }
+
+  let browserItems = $derived(visibleEntries.map(toBrowserItem));
+  let browserEntryByName = $derived(new Map(visibleEntries.map((entry) => [entry.name, entry])));
 
   $effect(() => {
     void entries.length;
@@ -1473,6 +1513,7 @@
   }
 
   function switchRoot(rootId: number): void {
+    if (searchActive) exitSearch();
     appView = 'files';
     activeRootId = rootId;
     currentPath = '';
@@ -2253,20 +2294,19 @@
     dirSizeErrors = {};
   }
 
-  function entrySize(entry: Entry): string {
-    if (!entry.is_dir) return formatSize(entry.size);
-    if (activeRootId === null) return t($language, '计算中…');
-    const size = dirSizes[`${activeRootId}:${joinPath(currentPath, entry.name)}`];
+  function entrySize(item: BrowserItem): string {
+    if (!item.isDir) return formatSize(item.size);
+    const size = dirSizes[`${item.rootId}:${item.path}`];
     if (size === undefined) {
-      return entry.size > 0 ? formatSize(entry.size) : t($language, '计算中…');
+      return item.size > 0 ? formatSize(item.size) : t($language, '计算中…');
     }
     if (size === null) return '—';
     return size.partial ? `≥ ${formatSize(size.size)}` : formatSize(size.size);
   }
 
-  function entrySizeStale(entry: Entry): boolean {
-    if (!entry.is_dir || activeRootId === null) return false;
-    return dirSizes[`${activeRootId}:${joinPath(currentPath, entry.name)}`]?.stale === true;
+  function entrySizeStale(item: BrowserItem): boolean {
+    if (!item.isDir) return false;
+    return dirSizes[`${item.rootId}:${item.path}`]?.stale === true;
   }
 
   function resortEntriesBySize(): void {
@@ -2294,20 +2334,20 @@
     });
   }
 
-  function entrySizeError(entry: Entry): string {
-    if (!entry.is_dir || activeRootId === null) return '';
-    const error = dirSizeErrors[`${activeRootId}:${joinPath(currentPath, entry.name)}`];
+  function entrySizeError(item: BrowserItem): string {
+    if (!item.isDir) return '';
+    const key = `${item.rootId}:${item.path}`;
+    const error = dirSizeErrors[key];
     if (error) return error;
-    const key = `${activeRootId}:${joinPath(currentPath, entry.name)}`;
     if (dirSizes[key]?.partial) {
       return t($language, '目录过大，显示的是已统计到的下限');
     }
-    return entrySizeStale(entry) ? t($language, '显示的是上次统计结果，正在后台更新…') : '';
+    return entrySizeStale(item) ? t($language, '显示的是上次统计结果，正在后台更新…') : '';
   }
 
-  function entrySizeDetails(entry: Entry): string {
-    if (!entry.is_dir || activeRootId === null) return '';
-    const value = dirSizes[`${activeRootId}:${joinPath(currentPath, entry.name)}`];
+  function entrySizeDetails(item: BrowserItem): string {
+    if (!item.isDir) return '';
+    const value = dirSizes[`${item.rootId}:${item.path}`];
     if (!value || value.actualSize === null || value.hardlinkFiles <= 0) return '';
     return t($language, '逻辑大小 {logical}，实际占用约 {actual}；包含 {count} 个硬链接文件。', {
       logical: formatSize(value.size),
@@ -2316,8 +2356,8 @@
     });
   }
 
-  function entrySizeTitle(entry: Entry): string {
-    return [entrySizeError(entry), entrySizeDetails(entry)].filter(Boolean).join('\n');
+  function entrySizeTitle(item: BrowserItem): string {
+    return [entrySizeError(item), entrySizeDetails(item)].filter(Boolean).join('\n');
   }
 
   function handleContentScroll(event: Event): void {
@@ -2589,7 +2629,7 @@
     }
   }
 
-  function submitSearch(): void {
+  function submitSearch(resetScope = true): void {
     const query = searchQuery.trim();
     if (!query || activeRootId === null) {
       exitSearch();
@@ -2614,7 +2654,22 @@
       searchTooShort = true;
       searchFailed = false;
       searchResults = [];
+      searchFallbackReason = null;
+      searchScopeIndexState = null;
+      searchSources = [];
       return;
+    }
+    if (resetScope) {
+      searchOriginRoot = activeRootId;
+      searchOriginPath = currentPath;
+      searchScopeMode = 'current';
+      searchScopeRoot = null;
+      if (!searchViewInitialized) {
+        searchView = compactMobile ? 'tile' : view;
+        searchSort = 'relevance';
+        searchSortOrder = 'asc';
+        searchViewInitialized = true;
+      }
     }
     searchTooShort = false;
     searchFailed = false;
@@ -2624,6 +2679,9 @@
     searchLoadingMore = false;
     searchNextCursor = null;
     searchResults = [];
+    searchFallbackReason = null;
+    searchScopeIndexState = null;
+    searchSources = [];
     void runSearch(query);
   }
 
@@ -2658,7 +2716,7 @@
   }
 
   function applySearchFilters(): void {
-    submitSearch();
+    submitSearch(false);
   }
 
   function resetSearchFilters(): void {
@@ -2668,10 +2726,30 @@
     searchModified = '';
   }
 
+  function searchHasFilters(): boolean {
+    return Boolean(
+      searchKind || searchMinMb.trim() || searchMaxMb.trim() || searchModified,
+    );
+  }
+
+  function clearSearchFilters(): void {
+    resetSearchFilters();
+    submitSearch(false);
+  }
+
   let searchSortedResults = $derived.by(() => {
     const direction = searchSortOrder === 'asc' ? 1 : -1;
     const sorted = [...searchResults];
     sorted.sort((left, right) => {
+      if (searchSort === 'relevance') {
+        const rank = (left.rank ?? 3) - (right.rank ?? 3);
+        if (rank !== 0) return rank;
+        if (left.modified !== right.modified) return right.modified - left.modified;
+        return left.name.localeCompare(right.name, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+      }
       if (left.is_dir !== right.is_dir) return left.is_dir ? -1 : 1;
       let compared: number;
       if (searchSort === 'name') {
@@ -2696,6 +2774,10 @@
     });
     return sorted;
   });
+
+  let activeView = $derived(searchActive ? searchView : view);
+  let activeSortField = $derived(searchActive ? searchSort : sortField);
+  let activeSortOrder = $derived(searchActive ? searchSortOrder : sortOrder);
 
   let searchSelectedRoot = $derived.by(() => {
     if (searchSelected.length === 0) return null;
@@ -2800,7 +2882,12 @@
     };
   }
 
-  function setSearchSort(field: 'name' | 'size' | 'modified'): void {
+  function setSearchSort(field: SearchSortField): void {
+    if (field === 'relevance') {
+      searchSort = 'relevance';
+      searchSortOrder = 'asc';
+      return;
+    }
     if (searchSort === field) {
       searchSortOrder = searchSortOrder === 'asc' ? 'desc' : 'asc';
     } else {
@@ -2820,6 +2907,229 @@
     }));
   }
 
+  let searchEntryByKey = $derived(
+    new Map(searchResults.map((entry) => [searchEntryKey(entry), entry])),
+  );
+
+  function toSearchBrowserItem(entry: SearchEntry): BrowserItem {
+    const root = roots.find((item) => item.id === entry.rootId);
+    const alias = root ? rootLabel(root.alias) : '';
+    return {
+      key: searchEntryKey(entry),
+      rootId: entry.rootId,
+      path: entry.path,
+      name: entry.name,
+      isDir: entry.is_dir,
+      size: entry.size,
+      modified: entry.modified,
+      mimeType: entry.mime_type,
+      hasPreview: entry.has_preview === true,
+      pathLabel: entry.path,
+      sourceLabel: root?.kind === 'remote' ? `${alias} · ${t($language, '远程')}` : alias,
+      sourceKind: root?.kind === 'remote' ? 'remote' : 'local',
+      canDelete: true,
+      isAudio: !entry.is_dir && isAudioName(entry.name),
+      rank: entry.rank ?? 3,
+    };
+  }
+
+  let searchBrowserItems = $derived(searchSortedResults.map(toSearchBrowserItem));
+
+  let searchOriginLabel = $derived.by(() => {
+    const root = roots.find((item) => item.id === searchOriginRoot);
+    const alias = root ? rootLabel(root.alias) : '';
+    const segment = searchOriginPath.split('/').filter(Boolean).pop();
+    return segment ?? alias;
+  });
+
+  function searchSizeLabel(item: BrowserItem): string {
+    const entry = searchEntryByKey.get(item.key);
+    if (!entry) return formatSize(item.size);
+    if (!entry.is_dir) return formatSize(entry.size);
+    if (entry.dir_size != null) return formatSize(entry.dir_size);
+    return '—';
+  }
+
+  function searchSizeStale(item: BrowserItem): boolean {
+    return searchEntryByKey.get(item.key)?.dir_size_stale === true;
+  }
+
+  function searchSizeTitle(item: BrowserItem): string {
+    const entry = searchEntryByKey.get(item.key);
+    if (!entry?.is_dir) return '';
+    const parts: string[] = [];
+    if (entry.entry_count != null) {
+      parts.push(t($language, '{count} 项', { count: entry.entry_count }));
+    }
+    if (entry.dir_size_stale) parts.push(t($language, '可能过期'));
+    return parts.join(' · ');
+  }
+
+  function searchScopeValue(): string {
+    return searchScopeMode === 'root' ? `root:${searchScopeRoot ?? ''}` : searchScopeMode;
+  }
+
+  function handleSearchScopeChange(value: string): void {
+    if (value === 'current') {
+      searchScopeMode = searchOriginRoot === null ? 'all' : 'current';
+    } else if (value === 'all') {
+      searchScopeMode = 'all';
+    } else if (value === 'local') {
+      searchScopeMode = 'local';
+    } else if (value.startsWith('root:')) {
+      const rootId = Number(value.slice(5));
+      if (!Number.isFinite(rootId)) return;
+      searchScopeMode = 'root';
+      searchScopeRoot = rootId;
+    } else {
+      return;
+    }
+    searchNextCursor = null;
+    searchResults = [];
+    searchSelected = [];
+    searchFallbackReason = null;
+    searchScopeIndexState = null;
+    searchSources = [];
+    void runSearch(searchQuery.trim());
+  }
+
+  function searchEverything(): void {
+    if (searchScopeMode === 'all') return;
+    searchScopeMode = 'all';
+    searchNextCursor = null;
+    searchResults = [];
+    searchSelected = [];
+    searchFallbackReason = null;
+    searchScopeIndexState = null;
+    searchSources = [];
+    void runSearch(searchQuery.trim());
+  }
+
+  function handleSearchBrowserSelect(event: MouseEvent, item: BrowserItem): void {
+    const entry = searchEntryByKey.get(item.key);
+    if (!entry) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey) {
+      toggleSearchSelection(entry);
+      return;
+    }
+    openSearchResult(entry);
+  }
+
+  function handleSearchBrowserToggle(item: BrowserItem): void {
+    const entry = searchEntryByKey.get(item.key);
+    if (entry) toggleSearchSelection(entry);
+  }
+
+  function handleSearchBrowserOpen(item: BrowserItem): void {
+    const entry = searchEntryByKey.get(item.key);
+    if (entry) openSearchResult(entry);
+  }
+
+  function handleSearchBrowserMenu(event: MouseEvent, item: BrowserItem): void {
+    const entry = searchEntryByKey.get(item.key);
+    if (entry) openSearchMenu(event, entry);
+  }
+
+  function handleSearchBrowserThumbError(event: Event, item: BrowserItem): void {
+    hideBrokenThumb(event, item.key);
+  }
+
+  function searchFallbackText(reason: string): string {
+    const labels: Record<string, string> = {
+      empty: '当前目录无结果，已搜索全部',
+      indexing: '当前目录正在建立索引，已搜索全部',
+      not_indexed: '当前目录尚未建立索引，已搜索全部',
+      index_error: '当前目录索引不可用，已搜索全部',
+      offline: '当前目录离线，已搜索全部',
+      scope_unsupported: '该远程目录暂不支持目录内搜索，已搜索全部',
+      timeout: '当前目录搜索超时，已搜索全部',
+      error: '当前目录搜索失败，已搜索全部',
+    };
+    return t($language, labels[reason] ?? '当前目录搜索失败，已搜索全部');
+  }
+
+  let searchSourceIssues = $derived.by(() => {
+    const issues: Array<{ label: string; text: string }> = [];
+    for (const source of searchSources) {
+      let text = '';
+      if (source.status === 'not_indexed') text = t($language, '未建索引');
+      else if (source.status === 'offline') text = t($language, '离线');
+      else if (source.status === 'timeout') text = t($language, '超时');
+      else if (source.status === 'rate_limited') text = t($language, '限流');
+      else if (source.status === 'unsupported') text = t($language, '不支持');
+      else if (source.status === 'error') text = t($language, '失败');
+      if (source.degraded_query) {
+        text = text
+          ? `${text} · ${t($language, '多关键词按整串匹配')}`
+          : t($language, '多关键词按整串匹配');
+      }
+      if (text) {
+        issues.push({ label: source.alias ?? `#${source.root_id}`, text });
+      }
+    }
+    return issues;
+  });
+
+  let searchIssueSummary = $derived.by(() => {
+    const shown = searchSourceIssues.slice(0, 2).map((issue) => `${issue.label} ${issue.text}`);
+    if (searchSourceIssues.length > 2) {
+      shown.push(
+        t($language, '等 {count} 个', { count: searchSourceIssues.length - 2 }),
+      );
+    }
+    return shown.join('、');
+  });
+
+  let searchAllSourcesUnavailable = $derived(
+    searchSources.length > 0 && searchSources.every((source) => source.status !== 'ok'),
+  );
+
+  function searchEmptyText(): string {
+    if (searchLoading) return t($language, '搜索中…');
+    if (searchTooShort) return t($language, '请输入至少 3 个字符（中文可输入 2 个）');
+    if (searchFailed) return t($language, '搜索失败');
+    if (searchAllSourcesUnavailable) return t($language, '没有可搜索的来源');
+    return t($language, '没有找到匹配的文件');
+  }
+
+  async function requestSearch(
+    query: string,
+    cursor: string | null,
+    signal: AbortSignal,
+  ): Promise<SearchResponse> {
+    const filters = searchFilterParams();
+    if (searchScopeMode === 'root' && searchScopeRoot !== null) {
+      return api.search(
+        searchScopeRoot,
+        query,
+        100,
+        signal,
+        filters,
+        cursor ?? undefined,
+        '',
+      );
+    }
+    return api.searchAll(query, 100, cursor, signal, filters, {
+      scopeRoot: searchScopeMode === 'current' ? (searchOriginRoot ?? undefined) : undefined,
+      scopePath: searchScopeMode === 'current' ? searchOriginPath : undefined,
+      fallback: 'all',
+      includeRemote: searchScopeMode !== 'local',
+    });
+  }
+
+  function applySearchResponse(result: SearchResponse): void {
+    searchResults = mapSearchEntries(result.entries);
+    searchNextCursor = result.next_cursor ?? null;
+    searchFallbackReason = result.fallback ? (result.fallback_reason ?? 'empty') : null;
+    searchScopeIndexState = result.scope_index_state ?? null;
+    searchSources = result.sources ?? [];
+    if (result.scope === 'all' && result.fallback && searchScopeMode !== 'root') {
+      searchScopeMode = 'all';
+    }
+    searchActive = true;
+    searchLoading = false;
+  }
+
   async function runSearch(query: string): Promise<void> {
     if (roots.length === 0) return;
     const token = ++searchToken;
@@ -2832,21 +3142,11 @@
     searchLoadingMore = false;
 
     try {
-      const scope = searchScope ? Number(searchScope) : null;
-      const result =
-        scope === null
-          ? await api.searchAll(query, 100, null, controller.signal, searchFilterParams())
-          : await api.search(scope, query, 100, controller.signal, searchFilterParams());
+      const result = await requestSearch(query, null, controller.signal);
       if (token !== searchToken || controller.signal.aborted || searchQuery.trim() !== query) {
         return;
       }
-      searchResults = mapSearchEntries(result.entries);
-      searchNextCursor =
-        'next_cursor' in result && typeof result.next_cursor === 'string'
-          ? result.next_cursor
-          : null;
-      searchActive = true;
-      searchLoading = false;
+      applySearchResponse(result);
     } catch (error) {
       if (token === searchToken && !isAbortError(error)) {
         searchFailed = true;
@@ -2867,11 +3167,7 @@
     searchMoreAbort = controller;
     searchLoadingMore = true;
     try {
-      const scope = searchScope ? Number(searchScope) : null;
-      const result =
-        scope === null
-          ? await api.searchAll(query, 100, cursor, controller.signal, searchFilterParams())
-          : await api.search(scope, query, 100, controller.signal, searchFilterParams(), cursor);
+      const result = await requestSearch(query, cursor, controller.signal);
       if (token !== searchToken || searchQuery.trim() !== query) return;
       const seen = new SvelteSet(searchResults.map(searchEntryKey));
       const appended = mapSearchEntries(result.entries).filter((entry) => {
@@ -2881,10 +3177,10 @@
         return true;
       });
       searchResults = [...searchResults, ...appended];
-      searchNextCursor =
-        'next_cursor' in result && typeof result.next_cursor === 'string'
-          ? result.next_cursor
-          : null;
+      searchNextCursor = result.next_cursor ?? null;
+      if (searchSources.length === 0 && result.sources?.length) {
+        searchSources = result.sources;
+      }
     } catch (error) {
       if (!isAbortError(error)) handleFilesError(error);
     } finally {
@@ -2983,6 +3279,14 @@
     searchQuery = '';
     searchResults = [];
     searchFiltersOpen = false;
+    searchFallbackReason = null;
+    searchScopeIndexState = null;
+    searchSources = [];
+    searchScopeMode = 'current';
+    searchScopeRoot = null;
+    searchOriginRoot = null;
+    searchOriginPath = '';
+    searchViewInitialized = false;
     resetSearchFilters();
   }
 
@@ -3116,6 +3420,14 @@
     if (entry.symlink_state === 'broken') return t($language, '软链接目标不存在');
     return entry.symlink_target
       ? `${t($language, '链接')} → ${entry.symlink_target}`
+      : t($language, '链接');
+  }
+
+  function itemSymlinkTitle(item: BrowserItem): string {
+    if (item.symlinkState === 'denied') return t($language, '软链接目标无权限');
+    if (item.symlinkState === 'broken') return t($language, '软链接目标不存在');
+    return item.symlinkTarget
+      ? `${t($language, '链接')} → ${item.symlinkTarget}`
       : t($language, '链接');
   }
 
@@ -3256,6 +3568,71 @@
     if (window.matchMedia('(pointer: coarse)').matches) {
       enterEntry(entry);
     }
+  }
+
+  function browserEntry(item: BrowserItem): Entry | undefined {
+    return browserEntryByName.get(item.name);
+  }
+
+  function handleBrowserSelect(event: MouseEvent, item: BrowserItem): void {
+    const entry = browserEntry(item);
+    if (entry) handleEntryClick(event, entry);
+  }
+
+  function handleBrowserToggle(item: BrowserItem): void {
+    if (browserEntry(item)) toggleSelection(item.name);
+  }
+
+  function handleBrowserOpen(item: BrowserItem): void {
+    const entry = browserEntry(item);
+    if (entry) enterEntry(entry);
+  }
+
+  function handleBrowserMenu(event: MouseEvent, item: BrowserItem): void {
+    const entry = browserEntry(item);
+    if (entry) openEntryMenu(event, entry);
+  }
+
+  function handleBrowserContextMenu(event: MouseEvent, item: BrowserItem): void {
+    const entry = browserEntry(item);
+    if (entry) openContextMenu(event, entry);
+  }
+
+  function handleBrowserDelete(item: BrowserItem): void {
+    const entry = browserEntry(item);
+    if (entry) void deleteEntry(entry);
+  }
+
+  function handleBrowserPlay(item: BrowserItem): void {
+    const entry = browserEntry(item);
+    if (entry) startAudio(entry);
+  }
+
+  function handleBrowserDragStart(event: DragEvent, item: BrowserItem): void {
+    const entry = browserEntry(item);
+    if (entry) startDrag(event, entry);
+  }
+
+  function handleBrowserDragOver(event: DragEvent, item: BrowserItem): void {
+    const entry = browserEntry(item);
+    if (entry) handleDragOver(event, entry);
+  }
+
+  function handleBrowserDragLeave(event: DragEvent, item: BrowserItem): void {
+    const entry = browserEntry(item);
+    if (entry) handleDragLeave(event, entry);
+  }
+
+  function handleBrowserDrop(event: DragEvent, item: BrowserItem): void {
+    if (item.isDir) void dropInto(event, item.rootId, item.path);
+  }
+
+  function handleBrowserThumbError(event: Event, item: BrowserItem): void {
+    hideBrokenThumb(event, `${item.rootId}:${item.path}`);
+  }
+
+  function browserIsDragSource(item: BrowserItem): boolean {
+    return dragPayload?.rootId === item.rootId && dragPayload.paths.includes(item.path);
   }
 
   function openEntryMenu(event: MouseEvent, entry: Entry): void {
@@ -3656,13 +4033,6 @@
     } catch (error) {
       handleFilesError(error);
     }
-  }
-
-  function isDragSource(entry: Entry): boolean {
-    return (
-      dragPayload?.rootId === activeRootId &&
-      dragPayload.paths.includes(joinPath(currentPath, entry.name))
-    );
   }
 
   function startDrag(event: DragEvent, entry: Entry): void {
@@ -4428,7 +4798,12 @@
     await requestDelete(entries.filter((entry) => selected.includes(entry.name)));
   }
 
-  function setSort(field: SortField): void {
+  function setSort(field: SearchSortField): void {
+    if (searchActive) {
+      setSearchSort(field);
+      return;
+    }
+    if (field === 'relevance') return;
     if (sortField === field) {
       sortOrder = sortOrder === 'asc' ? 'desc' : 'asc';
     } else {
@@ -4443,7 +4818,12 @@
 
   function setView(next: FileView): void {
     if (compactMobile) {
-      view = 'tile';
+      if (searchActive) searchView = 'tile';
+      else view = 'tile';
+      return;
+    }
+    if (searchActive) {
+      searchView = next;
       return;
     }
     view = next;
@@ -5010,8 +5390,8 @@
             <div class="segmented" role="group" aria-label={t($language, '视图')}>
               <button
                 type="button"
-                class:active={view === 'list'}
-                aria-pressed={view === 'list'}
+                class:active={activeView === 'list'}
+                aria-pressed={activeView === 'list'}
                 aria-label={t($language, '列表视图')}
                 title={t($language, '列表视图')}
                 onclick={() => setView('list')}
@@ -5020,8 +5400,8 @@
               </button>
               <button
                 type="button"
-                class:active={view === 'thumb'}
-                aria-pressed={view === 'thumb'}
+                class:active={activeView === 'thumb'}
+                aria-pressed={activeView === 'thumb'}
                 aria-label={t($language, '缩略图视图')}
                 title={t($language, '缩略图视图')}
                 onclick={() => setView('thumb')}
@@ -5030,8 +5410,8 @@
               </button>
               <button
                 type="button"
-                class:active={view === 'tile'}
-                aria-pressed={view === 'tile'}
+                class:active={activeView === 'tile'}
+                aria-pressed={activeView === 'tile'}
                 aria-label={t($language, '平铺视图')}
                 title={t($language, '平铺视图')}
                 onclick={() => setView('tile')}
@@ -5040,7 +5420,7 @@
               </button>
             </div>
           {/if}
-          {#if view !== 'list'}
+          {#if activeView !== 'list'}
             <div class="sort-control">
               <button
                 type="button"
@@ -5054,11 +5434,17 @@
                 {#if compactMobile}
                   <Icon name="sort" size={18} />
                 {:else}
-                  {sortField === 'name'
-                    ? t($language, '名称')
-                    : sortField === 'size'
-                      ? t($language, '大小')
-                      : t($language, '修改时间')}{sortOrder === 'asc' ? ' ↑' : ' ↓'}
+                  {activeSortField === 'relevance'
+                    ? t($language, '相关度')
+                    : activeSortField === 'name'
+                      ? t($language, '名称')
+                      : activeSortField === 'size'
+                        ? t($language, '大小')
+                        : t($language, '修改时间')}{activeSortField === 'relevance'
+                    ? ''
+                    : activeSortOrder === 'asc'
+                      ? ' ↑'
+                      : ' ↓'}
                 {/if}
               </button>
               {#if sortMenuOpen}
@@ -5069,17 +5455,32 @@
                   tabindex="-1"
                   onclick={(event) => event.stopPropagation()}
                 >
-                  {#each [['name', t($language, '名称')], ['size', t($language, '大小')], ['modified', t($language, '修改时间')]] as [field, label] (field)}
+                  {#each (searchActive
+                    ? [
+                        ['relevance', t($language, '相关度')],
+                        ['name', t($language, '名称')],
+                        ['size', t($language, '大小')],
+                        ['modified', t($language, '修改时间')],
+                      ]
+                    : [
+                        ['name', t($language, '名称')],
+                        ['size', t($language, '大小')],
+                        ['modified', t($language, '修改时间')],
+                      ]) as [field, label] (field)}
                     <button
                       type="button"
                       role="menuitem"
-                      class:active={sortField === field}
+                      class:active={activeSortField === field}
                       onclick={() => {
-                        setSort(field as 'name' | 'size' | 'modified');
+                        setSort(field as SearchSortField);
                         sortMenuOpen = false;
                       }}
                     >
-                      {label}{sortField === field ? (sortOrder === 'asc' ? ' ↑' : ' ↓') : ''}
+                      {label}{activeSortField === field && field !== 'relevance'
+                        ? activeSortOrder === 'asc'
+                          ? ' ↑'
+                          : ' ↓'
+                        : ''}
                     </button>
                   {/each}
                 </div>
@@ -5146,7 +5547,7 @@
           {#each localRoots as root (root.id)}
             <button
               type="button"
-              class:active={appView === 'files' && root.id === activeRootId}
+              class:active={appView === 'files' && root.id === activeRootId && !searchActive}
               class="nav-item"
               class:dragging={draggingRootId === root.id}
               class:drag-over={dragOverRootId === root.id}
@@ -5185,7 +5586,7 @@
               {@const remote = remoteMountFor(root)}
               <button
                 type="button"
-                class:active={appView === 'files' && root.id === activeRootId}
+                class:active={appView === 'files' && root.id === activeRootId && !searchActive}
                 class="nav-item"
                 class:dragging={draggingRootId === root.id}
                 class:drag-over={dragOverRootId === root.id}
@@ -5459,11 +5860,45 @@
               <div class="path search-path">
                 <Icon name="search" size={15} />
                 <span class="search-query" title={searchQuery}>“{searchQuery.trim()}”</span>
+                <select
+                  class="search-scope"
+                  aria-label={t($language, '搜索范围')}
+                  value={searchScopeValue()}
+                  onchange={(event) => handleSearchScopeChange(event.currentTarget.value)}
+                >
+                  <option value="current">
+                    {t($language, '当前目录')}{searchOriginLabel ? ` · ${searchOriginLabel}` : ''}
+                  </option>
+                  <option value="all">{t($language, '全部')}</option>
+                  <option value="local">{t($language, '仅本地')}</option>
+                  {#each roots as root (root.id)}
+                    <option value={`root:${root.id}`}
+                      >{rootLabel(root.alias)}{root.kind === 'remote'
+                        ? ` · ${t($language, '远程')}`
+                        : ''}</option
+                    >
+                  {/each}
+                </select>
                 {#each searchFilterTags() as tag, index (index)}
                   <span class="search-filter-tag">{tag}</span>
                 {/each}
                 <span class="sep">·</span>
                 <span class="search-state">{searchStatusText()}</span>
+                {#if searchScopeMode === 'current'}
+                  <button
+                    type="button"
+                    class="search-quick search-all-quick"
+                    onclick={searchEverything}>{t($language, '搜索全部')}</button
+                  >
+                {/if}
+                <button
+                  type="button"
+                  class="search-quick"
+                  class:active={searchFiltersOpen}
+                  aria-expanded={searchFiltersOpen}
+                  onclick={() => (searchFiltersOpen = !searchFiltersOpen)}
+                  >{t($language, '筛选')}</button
+                >
                 <button
                   type="button"
                   class="icon-button path-clear"
@@ -5669,39 +6104,8 @@
               <!-- kept mounted above so returning to shares does not reload -->
             {:else}
               {#if searchActive}
-                <div class="search-header">
-                  <span>{t($language, '搜索')} “{searchQuery}”</span>
-                  <div class="search-header-actions">
-                    {#if searchLoading}
-                      <span class="muted">{t($language, '搜索中…')}</span>
-                    {/if}
-                    <button
-                      type="button"
-                      class:active={searchFiltersOpen}
-                      class="ghost"
-                      onclick={() => (searchFiltersOpen = !searchFiltersOpen)}
-                      >{t($language, '筛选')}</button
-                    >
-                    <button type="button" class="ghost" onclick={exitSearch}
-                      >{t($language, '清除')}</button
-                    >
-                  </div>
-                </div>
                 {#if searchFiltersOpen}
                   <div class="search-filters">
-                    <label>
-                      <span>{t($language, '范围')}</span>
-                      <select bind:value={searchScope} onchange={applySearchFilters}>
-                        <option value="">{t($language, '全部（仅本地）')}</option>
-                        {#each roots as root (root.id)}
-                          <option value={String(root.id)}>
-                            {rootLabel(root.alias)}{root.kind === 'remote'
-                              ? ` · ${t($language, '远程')}`
-                              : ''}
-                          </option>
-                        {/each}
-                      </select>
-                    </label>
                     <label>
                       <span>{t($language, '类型')}</span>
                       <select bind:value={searchKind} onchange={applySearchFilters}>
@@ -5747,205 +6151,95 @@
                     </label>
                   </div>
                 {/if}
-                <div class="search-controls">
-                  {#each [['name', t($language, '名称')], ['size', t($language, '大小')], ['modified', t($language, '修改时间')]] as [field, label] (field)}
-                    <button
-                      type="button"
-                      class="sort-button"
-                      class:active={searchSort === field}
-                      onclick={() => setSearchSort(field as 'name' | 'size' | 'modified')}
-                    >
-                      {label}{#if searchSort === field}{searchSortOrder === 'asc'
-                          ? ' ↑'
-                          : ' ↓'}{/if}
+                {#if searchSelected.length > 0}
+                  <div class="search-selection">
+                    <span>{t($language, '已选 {count} 项', { count: searchSelected.length })}</span>
+                    <button type="button" class="ghost" onclick={toggleSearchSelectAll}>
+                      {searchSelected.length === searchSortedResults.length &&
+                      searchSortedResults.length > 0
+                        ? t($language, '清空选择')
+                        : t($language, '全选')}
                     </button>
-                  {/each}
-                  <button
-                    type="button"
-                    class="sort-button"
-                    title={searchView === 'list'
-                      ? t($language, '网格视图')
-                      : t($language, '列表视图')}
-                    aria-label={searchView === 'list'
-                      ? t($language, '网格视图')
-                      : t($language, '列表视图')}
-                    onclick={() => (searchView = searchView === 'list' ? 'grid' : 'list')}
-                  >
-                    {searchView === 'list' ? t($language, '网格视图') : t($language, '列表视图')}
-                  </button>
-                  <button type="button" class="sort-button" onclick={toggleSearchSelectAll}>
-                    {searchSelected.length === searchSortedResults.length &&
-                    searchSortedResults.length > 0
-                      ? t($language, '清空选择')
-                      : t($language, '全选')}
-                  </button>
-                  {#if searchSelected.length > 0}
-                    <span class="selection-count"
-                      >{t($language, '已选 {count} 项', { count: searchSelected.length })}</span
-                    >
                     {#if searchSelectedRoot === undefined}
                       <span class="danger-text">{t($language, '跨 root 选择不能批量操作')}</span>
                     {:else}
                       <button
                         type="button"
-                        class="sort-button danger-text"
+                        class="ghost danger-text"
                         disabled={searchSelectedReadOnly}
                         onclick={() => void deleteSearchSelected()}
                       >
                         {t($language, '删除')}
                       </button>
-                      <button type="button" class="sort-button" onclick={shareSearchSelected}>
+                      <button type="button" class="ghost" onclick={shareSearchSelected}>
                         {t($language, '分享')}
                       </button>
                     {/if}
-                    <button type="button" class="sort-button" onclick={() => (searchSelected = [])}>
+                    <button type="button" class="ghost" onclick={() => (searchSelected = [])}>
                       {t($language, '清空选择')}
                     </button>
-                  {/if}
-                </div>
+                  </div>
+                {/if}
+                {#if searchFallbackReason ||
+                  searchSourceIssues.length > 0 ||
+                  (searchScopeIndexState === 'partial' && searchScopeMode === 'current')}
+                  <div class="search-hints">
+                    {#if searchFallbackReason}
+                      <span>{searchFallbackText(searchFallbackReason)}</span>
+                    {/if}
+                    {#if searchScopeIndexState === 'partial' && searchScopeMode === 'current'}
+                      <span>{t($language, '当前目录索引不完整，结果可能不完整')}</span>
+                    {/if}
+                    {#if searchSourceIssues.length > 0}
+                      <span
+                        >{t($language, '部分远程目录未完整参与')}：{searchIssueSummary}</span
+                      >
+                    {/if}
+                  </div>
+                {/if}
                 {#if searchResults.length === 0}
-                  <div class="files-state">
-                    {searchLoading
-                      ? t($language, '搜索中…')
-                      : searchTooShort
-                        ? t($language, '请输入至少 3 个字符（中文可输入 2 个）')
-                        : searchFailed
-                          ? t($language, '搜索失败')
-                          : t($language, '没有找到匹配的文件')}
+                  <div class="files-state search-empty">
+                    <p>{searchEmptyText()}</p>
+                    {#if searchHasFilters()}
+                      <button type="button" class="retry-button" onclick={clearSearchFilters}>
+                        {t($language, '清除筛选')}
+                      </button>
+                    {/if}
                   </div>
                 {:else}
-                  {#if searchView === 'grid'}
-                    <div class="search-grid">
-                      {#each searchSortedResults as result (searchEntryKey(result))}
-                        {@const key = searchEntryKey(result)}
-                        {@const thumbId = thumbKey(result.rootId, result.path)}
-                        <div class="search-card" class:selected={searchSelected.includes(key)}>
-                          <input
-                            class="search-check"
-                            type="checkbox"
-                            aria-label={t($language, '选择 {name}', { name: result.name })}
-                            checked={searchSelected.includes(key)}
-                            onchange={() => toggleSearchSelection(result)}
-                          />
-                          <button
-                            type="button"
-                            class="search-more"
-                            aria-label={t($language, '更多操作')}
-                            title={t($language, '更多操作')}
-                            onclick={(event) => openSearchMenu(event, result)}
-                          >
-                            <Icon name="more" size={16} />
-                          </button>
-                          <button
-                            type="button"
-                            class="search-card-open"
-                            onclick={() => openSearchResult(result)}
-                          >
-                            <div class="search-thumb">
-                              <FileTypeIcon name={result.name} isDir={result.is_dir} size={44} />
-                              {#if systemFeatures.thumbnails && preferences?.show_thumbnails !== false && !result.is_dir && result.has_preview && !thumbFailures[thumbId]}
-                                <img
-                                  class="thumb-image"
-                                  src={api.thumbUrl(
-                                    result.rootId,
-                                    result.path,
-                                    320,
-                                    thumbVersions[thumbId],
-                                    !$realtimeActive,
-                                  )}
-                                  alt=""
-                                  loading="lazy"
-                                  decoding="async"
-                                  fetchpriority="low"
-                                  onerror={(event) => hideBrokenThumb(event, thumbId)}
-                                />
-                              {/if}
-                            </div>
-                            <span class="file-name" title={result.name}>{result.name}</span>
-                            <span class="search-path">{result.path}</span>
-                            <span
-                              class="search-size"
-                              title={result.dir_size_stale ? t($language, '可能过期') : undefined}
-                            >
-                              {#if result.is_dir}
-                                {result.dir_size != null ? formatSize(result.dir_size) : '—'}
-                                {#if result.entry_count != null}
-                                  <span class="search-count">{result.entry_count}</span>
-                                {/if}
-                              {:else}
-                                {formatSize(result.size)}
-                              {/if}
-                            </span>
-                          </button>
-                        </div>
-                      {/each}
-                    </div>
-                  {:else}
-                    <div class="search-results">
-                      {#each searchSortedResults as result (searchEntryKey(result))}
-                        {@const key = searchEntryKey(result)}
-                        {@const thumbId = thumbKey(result.rootId, result.path)}
-                        <div class="search-row" class:selected={searchSelected.includes(key)}>
-                          <input
-                            type="checkbox"
-                            aria-label={t($language, '选择 {name}', { name: result.name })}
-                            checked={searchSelected.includes(key)}
-                            onchange={() => toggleSearchSelection(result)}
-                          />
-                          <button
-                            type="button"
-                            class="search-more"
-                            aria-label={t($language, '更多操作')}
-                            title={t($language, '更多操作')}
-                            onclick={(event) => openSearchMenu(event, result)}
-                          >
-                            <Icon name="more" size={16} />
-                          </button>
-                          <button
-                            type="button"
-                            class="search-result"
-                            onclick={() => openSearchResult(result)}
-                          >
-                            <span class="search-thumb small">
-                              <FileTypeIcon name={result.name} isDir={result.is_dir} size={18} />
-                              {#if systemFeatures.thumbnails && preferences?.show_thumbnails !== false && !result.is_dir && result.has_preview && !thumbFailures[thumbId]}
-                                <img
-                                  class="thumb-image"
-                                  src={api.thumbUrl(
-                                    result.rootId,
-                                    result.path,
-                                    96,
-                                    thumbVersions[thumbId],
-                                    !$realtimeActive,
-                                  )}
-                                  alt=""
-                                  loading="lazy"
-                                  decoding="async"
-                                  fetchpriority="low"
-                                  onerror={(event) => hideBrokenThumb(event, thumbId)}
-                                />
-                              {/if}
-                            </span>
-                            <span class="file-name" title={result.name}>{result.name}</span>
-                            <span class="search-path">{result.path}</span>
-                            <span
-                              class="search-size"
-                              title={result.dir_size_stale ? t($language, '可能过期') : undefined}
-                            >
-                              {#if result.is_dir}
-                                {result.dir_size != null ? formatSize(result.dir_size) : '—'}
-                                {#if result.entry_count != null}
-                                  <span class="search-count">{result.entry_count}</span>
-                                {/if}
-                              {:else}
-                                {formatSize(result.size)}
-                              {/if}
-                            </span>
-                          </button>
-                        </div>
-                      {/each}
-                    </div>
-                  {/if}
+                  <FileBrowser
+                    items={searchBrowserItems}
+                    total={searchBrowserItems.length}
+                    virtualStart={0}
+                    virtualEnd={searchBrowserItems.length}
+                    view={searchView}
+                    sortField={searchSort}
+                    sortOrder={searchSortOrder}
+                    selectedKeys={searchSelected}
+                    actions="search"
+                    showPath={true}
+                    dragEnabled={false}
+                    readOnly={false}
+                    thumbnailsEnabled={systemFeatures.thumbnails}
+                    showThumbnails={preferences?.show_thumbnails !== false}
+                    realtime={$realtimeActive}
+                    thumbVersions={thumbVersions}
+                    thumbFailures={thumbFailures}
+                    thumbUrl={api.thumbUrl}
+                    sizeLabel={searchSizeLabel}
+                    sizeStale={searchSizeStale}
+                    sizeTitle={searchSizeTitle}
+                    relativeDate={formatRelativeDate}
+                    absoluteDate={absoluteDate}
+                    readOnlyTitle={entryReadOnlyTitle}
+                    onSort={setSearchSort}
+                    onSelect={handleSearchBrowserSelect}
+                    onToggle={handleSearchBrowserToggle}
+                    onOpen={handleSearchBrowserOpen}
+                    onMenu={handleSearchBrowserMenu}
+                    onContextMenu={handleSearchBrowserMenu}
+                    onThumbError={handleSearchBrowserThumbError}
+                  />
                   {#if searchNextCursor}
                     <div class="search-more">
                       <button
@@ -6019,521 +6313,58 @@
                       <span>{t($language, '上传文件')}</span>
                     </button>
                   </section>
-                {:else if view === 'list'}
-                  <div class="browser" class:refreshing={filesRefreshing}>
-                    <table class="file-table" bind:this={fileTable} data-fh-component="file-table">
-                      <thead>
-                        <tr>
-                          <th class="check"></th>
-                          <th
-                            class:active={sortField === 'name'}
-                            aria-sort={sortField === 'name'
-                              ? sortOrder === 'asc'
-                                ? 'ascending'
-                                : 'descending'
-                              : 'none'}
-                          >
-                            <button
-                              type="button"
-                              class="sort-button"
-                              onclick={() => setSort('name')}
-                            >
-                              {t($language, '名称')}{sortField === 'name'
-                                ? sortOrder === 'asc'
-                                  ? ' ↑'
-                                  : ' ↓'
-                                : ''}
-                            </button>
-                          </th>
-                          <th
-                            class="size"
-                            aria-sort={sortField === 'size'
-                              ? sortOrder === 'asc'
-                                ? 'ascending'
-                                : 'descending'
-                              : 'none'}
-                          >
-                            <button
-                              type="button"
-                              class="sort-button"
-                              onclick={() => setSort('size')}
-                            >
-                              {t($language, '大小')}{sortField === 'size'
-                                ? sortOrder === 'asc'
-                                  ? ' ↑'
-                                  : ' ↓'
-                                : ''}
-                            </button>
-                          </th>
-                          <th
-                            class="modified"
-                            aria-sort={sortField === 'modified'
-                              ? sortOrder === 'asc'
-                                ? 'ascending'
-                                : 'descending'
-                              : 'none'}
-                          >
-                            <button
-                              type="button"
-                              class="sort-button"
-                              onclick={() => setSort('modified')}
-                            >
-                              {t($language, '修改时间')}{sortField === 'modified'
-                                ? sortOrder === 'asc'
-                                  ? ' ↑'
-                                  : ' ↓'
-                                : ''}
-                            </button>
-                          </th>
-                          <th class="actions"></th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {#if entries.length > VIRTUAL_THRESHOLD && virtualStart > 0}
-                          <tr class="virtual-spacer" aria-hidden="true">
-                            <td colspan="5" style:height={`${virtualStart * VIRTUAL_ROW_HEIGHT}px`}
-                            ></td>
-                          </tr>
-                        {/if}
-                        {#each visibleEntries as entry (entry.name)}
-                          {@const nameParts = splitFileName(entry.name, { isDir: entry.is_dir })}
-                          <tr
-                            data-entry-name={entry.name}
-                            data-fh-component="file-row"
-                            class:selected={isSelected(entry.name)}
-                            class:hidden-entry={isHiddenEntry(entry)}
-                            class:drag-source={isDragSource(entry)}
-                            class:drop-target={entry.is_dir && dragOverKey === entryDragKey(entry)}
-                            class:drop-invalid={entry.is_dir &&
-                              dragOverKey === entryDragKey(entry) &&
-                              !dragOverValid}
-                            class:marquee-selected={marqueePreview.includes(entry.name)}
-                            tabindex="0"
-                            aria-selected={isSelected(entry.name)}
-                            draggable="true"
-                            onkeydown={(event) => {
-                              if (event.key === 'Enter') {
-                                event.preventDefault();
-                                enterEntry(entry);
-                              } else if (event.key === ' ') {
-                                event.preventDefault();
-                                toggleSelection(entry.name);
-                              }
-                            }}
-                            onclick={(event) => handleEntryClick(event, entry)}
-                            ondblclick={() => enterEntry(entry)}
-                            oncontextmenu={(event) => openContextMenu(event, entry)}
-                            ondragstart={(event) => startDrag(event, entry)}
-                            ondragend={clearDrag}
-                            ondragover={(event) => handleDragOver(event, entry)}
-                            ondragleave={(event) => handleDragLeave(event, entry)}
-                            ondrop={(event) => {
-                              if (entry.is_dir) {
-                                void dropInto(
-                                  event,
-                                  activeRootId ?? 0,
-                                  joinPath(currentPath, entry.name),
-                                );
-                              }
-                            }}
-                          >
-                            <td class="check" onclick={(event) => event.stopPropagation()}>
-                              <input
-                                type="checkbox"
-                                aria-label={t($language, '选择 {name}', { name: entry.name })}
-                                checked={isSelected(entry.name)}
-                                onchange={() => toggleSelection(entry.name)}
-                              />
-                            </td>
-                            <td class="name">
-                              <span class="file-icon">
-                                <FileTypeIcon name={entry.name} isDir={entry.is_dir} size={22} />
-                              </span>
-                              <span class="file-name">
-                                {#if entry.is_symlink && activeRoot?.kind !== 'remote'}
-                                  <span
-                                    class="symlink-mark"
-                                    class:bad={entry.symlink_state !== 'ok'}
-                                    title={symlinkTitle(entry)}
-                                  >
-                                    <Icon
-                                      name={entry.symlink_state === 'ok' ? 'link' : 'unlink'}
-                                      size={14}
-                                    />
-                                  </span>
-                                {:else if !entry.is_dir && !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
-                                  <span
-                                    class="symlink-mark"
-                                    title={`${t($language, '硬链接')} · ${entry.hardlink_count} ${t($language, '个链接')}`}
-                                  >
-                                    <Icon name="link" size={14} />
-                                  </span>
-                                {/if}
-                                {#if entry.readable === false}
-                                  <span class="perm-badge">{t($language, '无权限')}</span>
-                                {:else if entry.writable === false}
-                                  <span
-                                    class="perm-badge perm-badge--icon"
-                                    role="img"
-                                    aria-label={entryReadOnlyTitle()}
-                                    title={entryReadOnlyTitle()}
-                                  >
-                                    <Icon name="lock" size={11} />
-                                  </span>
-                                {/if}
-                                {#if entry.shared}<span
-                                    class="shared-mark"
-                                    title={t($language, '已共享给远程实例')}
-                                    ><Icon name="share" size={14} /></span
-                                  >{/if}
-                                <span class="name-stem">{nameParts.stem}</span><span
-                                  class="name-ext">{nameParts.ext}</span
-                                >
-                              </span>
-                            </td>
-                            <td
-                              class="size"
-                              class:size-stale={entrySizeStale(entry)}
-                              title={entrySizeTitle(entry)}>{entrySize(entry)}</td
-                            >
-                            <td class="modified" title={absoluteDate(entry.modified)}
-                              >{formatRelativeDate(entry.modified)}</td
-                            >
-                            <td class="actions">
-                              {#if !entry.is_dir && isAudioName(entry.name)}
-                                <button
-                                  type="button"
-                                  class="row-action action-play"
-                                  aria-label={t($language, '播放')}
-                                  title={t($language, '播放')}
-                                  onclick={(event) => {
-                                    event.stopPropagation();
-                                    startAudio(entry);
-                                  }}
-                                >
-                                  <Icon name="play" size={16} />
-                                </button>
-                              {/if}
-                              <button
-                                type="button"
-                                class="row-action action-more"
-                                aria-label={t($language, '更多操作')}
-                                title={t($language, '更多操作')}
-                                onclick={(event) => openEntryMenu(event, entry)}
-                              >
-                                <Icon name="more" size={16} />
-                              </button>
-                              <button
-                                type="button"
-                                class="row-action action-delete"
-                                aria-label={t($language, '删除 {name}', { name: entry.name })}
-                                title={t($language, '删除')}
-                                disabled={!activeRoot ||
-                                  currentReadOnly ||
-                                  entry.can_delete === false}
-                                onclick={(event) => {
-                                  event.stopPropagation();
-                                  void deleteEntry(entry);
-                                }}
-                              >
-                                <Icon name="trash" size={16} />
-                              </button>
-                            </td>
-                          </tr>
-                        {/each}
-                        {#if entries.length > VIRTUAL_THRESHOLD && virtualEnd < entries.length}
-                          <tr class="virtual-spacer" aria-hidden="true">
-                            <td
-                              colspan="5"
-                              style:height={`${(entries.length - virtualEnd) * VIRTUAL_ROW_HEIGHT}px`}
-                            ></td>
-                          </tr>
-                        {/if}
-                      </tbody>
-                    </table>
-                  </div>
-                {:else if view === 'thumb'}
-                  <div class="browser">
-                    <div
-                      class="file-grid"
-                      bind:this={gridElement}
-                      style={`--virtual-pad-top:${virtualPadTop}px;--virtual-pad-bottom:${virtualPadBottom}px`}
-                    >
-                      {#each visibleEntries as entry (entry.name)}
-                        {@const nameParts = splitFileName(entry.name, { isDir: entry.is_dir })}
-                        {@const thumbPath = joinPath(currentPath, entry.name)}
-                        {@const thumbId = thumbKey(activeRootId ?? 0, thumbPath)}
-                        <div
-                          class="file-card"
-                          data-entry-name={entry.name}
-                          data-fh-component="file-row"
-                          class:selected={isSelected(entry.name)}
-                          class:hidden-entry={isHiddenEntry(entry)}
-                          class:drag-source={isDragSource(entry)}
-                          class:drop-target={entry.is_dir && dragOverKey === entryDragKey(entry)}
-                          class:drop-invalid={entry.is_dir &&
-                            dragOverKey === entryDragKey(entry) &&
-                            !dragOverValid}
-                          class:marquee-selected={marqueePreview.includes(entry.name)}
-                          role="button"
-                          tabindex="0"
-                          draggable="true"
-                          onclick={(event) => handleEntryClick(event, entry)}
-                          ondblclick={() => enterEntry(entry)}
-                          oncontextmenu={(event) => openContextMenu(event, entry)}
-                          ondragstart={(event) => startDrag(event, entry)}
-                          ondragend={clearDrag}
-                          ondragover={(event) => handleDragOver(event, entry)}
-                          ondragleave={(event) => handleDragLeave(event, entry)}
-                          ondrop={(event) => {
-                            if (entry.is_dir) {
-                              void dropInto(
-                                event,
-                                activeRootId ?? 0,
-                                joinPath(currentPath, entry.name),
-                              );
-                            }
-                          }}
-                          onkeydown={(event) => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                              event.preventDefault();
-                              enterEntry(entry);
-                            }
-                          }}
-                        >
-                          <input
-                            class="card-check"
-                            type="checkbox"
-                            aria-label={t($language, '选择 {name}', { name: entry.name })}
-                            checked={isSelected(entry.name)}
-                            onclick={(event) => event.stopPropagation()}
-                            onchange={() => toggleSelection(entry.name)}
-                          />
-                          <button
-                            type="button"
-                            class="card-menu"
-                            aria-label={t($language, '更多操作')}
-                            title={t($language, '更多操作')}
-                            onclick={(event) => openEntryMenu(event, entry)}
-                          >
-                            <Icon name="more" size={16} />
-                          </button>
-                          <div class="card-icon">
-                            <FileTypeIcon name={entry.name} isDir={entry.is_dir} size={40} />
-                            {#if systemFeatures.thumbnails && preferences?.show_thumbnails !== false && !entry.is_dir && entry.has_preview && activeRootId !== null && !thumbFailures[thumbId]}
-                              <img
-                                class="thumb-image"
-                                src={api.thumbUrl(
-                                  activeRootId,
-                                  thumbPath,
-                                  320,
-                                  thumbVersions[thumbId],
-                                  !$realtimeActive,
-                                )}
-                                alt=""
-                                loading="lazy"
-                                decoding="async"
-                                fetchpriority="low"
-                                onerror={(event) => hideBrokenThumb(event, thumbId)}
-                              />
-                            {/if}
-                          </div>
-                          <span class="card-name">
-                            {#if entry.is_symlink && activeRoot?.kind !== 'remote'}
-                              <span
-                                class="symlink-mark"
-                                class:bad={entry.symlink_state !== 'ok'}
-                                title={symlinkTitle(entry)}
-                              >
-                                <Icon
-                                  name={entry.symlink_state === 'ok' ? 'link' : 'unlink'}
-                                  size={14}
-                                />
-                              </span>
-                            {:else if !entry.is_dir && !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
-                              <span
-                                class="symlink-mark"
-                                title={`${t($language, '硬链接')} · ${entry.hardlink_count} ${t($language, '个链接')}`}
-                              >
-                                <Icon name="link" size={14} />
-                              </span>
-                            {/if}
-                            {#if entry.readable === false}
-                              <span class="perm-badge">{t($language, '无权限')}</span>
-                            {:else if entry.writable === false}
-                              <span
-                                class="perm-badge perm-badge--icon"
-                                role="img"
-                                aria-label={entryReadOnlyTitle()}
-                                title={entryReadOnlyTitle()}
-                              >
-                                <Icon name="lock" size={11} />
-                              </span>
-                            {/if}
-                            {#if entry.shared}<span
-                                class="shared-mark"
-                                title={t($language, '已共享给远程实例')}
-                                ><Icon name="share" size={14} /></span
-                              >{/if}
-                            <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
-                              >{nameParts.ext}</span
-                            >
-                          </span>
-                          <span class="card-meta">
-                            <span title={absoluteDate(entry.modified)}
-                              ><span
-                                class:size-stale={entrySizeStale(entry)}
-                                title={entrySizeTitle(entry)}>{entrySize(entry)}</span
-                              >
-                              · {formatRelativeDate(entry.modified)}</span
-                            >
-                          </span>
-                        </div>
-                      {/each}
-                    </div>
-                  </div>
                 {:else}
-                  <div class="browser">
-                    <div
-                      class="tile-grid"
-                      bind:this={gridElement}
-                      style={`--virtual-pad-top:${virtualPadTop}px;--virtual-pad-bottom:${virtualPadBottom}px`}
-                    >
-                      {#each visibleEntries as entry (entry.name)}
-                        {@const nameParts = splitFileName(entry.name, { isDir: entry.is_dir })}
-                        {@const thumbPath = joinPath(currentPath, entry.name)}
-                        {@const thumbId = thumbKey(activeRootId ?? 0, thumbPath)}
-                        <div
-                          class="file-tile"
-                          data-entry-name={entry.name}
-                          data-fh-component="file-row"
-                          class:selected={isSelected(entry.name)}
-                          class:hidden-entry={isHiddenEntry(entry)}
-                          class:drag-source={isDragSource(entry)}
-                          class:drop-target={entry.is_dir && dragOverKey === entryDragKey(entry)}
-                          class:drop-invalid={entry.is_dir &&
-                            dragOverKey === entryDragKey(entry) &&
-                            !dragOverValid}
-                          class:marquee-selected={marqueePreview.includes(entry.name)}
-                          role="button"
-                          tabindex="0"
-                          draggable="true"
-                          onclick={(event) => handleEntryClick(event, entry)}
-                          ondblclick={() => enterEntry(entry)}
-                          oncontextmenu={(event) => openContextMenu(event, entry)}
-                          ondragstart={(event) => startDrag(event, entry)}
-                          ondragend={clearDrag}
-                          ondragover={(event) => handleDragOver(event, entry)}
-                          ondragleave={(event) => handleDragLeave(event, entry)}
-                          ondrop={(event) => {
-                            if (entry.is_dir) {
-                              void dropInto(
-                                event,
-                                activeRootId ?? 0,
-                                joinPath(currentPath, entry.name),
-                              );
-                            }
-                          }}
-                          onkeydown={(event) => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                              event.preventDefault();
-                              enterEntry(entry);
-                            }
-                          }}
-                        >
-                          <input
-                            class="card-check"
-                            type="checkbox"
-                            aria-label={t($language, '选择 {name}', { name: entry.name })}
-                            checked={isSelected(entry.name)}
-                            onclick={(event) => event.stopPropagation()}
-                            onchange={() => toggleSelection(entry.name)}
-                          />
-                          <button
-                            type="button"
-                            class="card-menu"
-                            aria-label={t($language, '更多操作')}
-                            title={t($language, '更多操作')}
-                            onclick={(event) => openEntryMenu(event, entry)}
-                          >
-                            <Icon name="more" size={16} />
-                          </button>
-                          <div class="tile-icon">
-                            <FileTypeIcon name={entry.name} isDir={entry.is_dir} size={34} />
-                            {#if systemFeatures.thumbnails && preferences?.show_thumbnails !== false && !entry.is_dir && entry.has_preview && activeRootId !== null && !thumbFailures[thumbId]}
-                              <img
-                                class="thumb-image"
-                                src={api.thumbUrl(
-                                  activeRootId,
-                                  thumbPath,
-                                  320,
-                                  thumbVersions[thumbId],
-                                  !$realtimeActive,
-                                )}
-                                alt=""
-                                loading="lazy"
-                                decoding="async"
-                                fetchpriority="low"
-                                onerror={(event) => hideBrokenThumb(event, thumbId)}
-                              />
-                            {/if}
-                          </div>
-                          <span class="tile-info">
-                            <span class="tile-name">
-                              {#if entry.is_symlink && activeRoot?.kind !== 'remote'}
-                                <span
-                                  class="symlink-mark"
-                                  class:bad={entry.symlink_state !== 'ok'}
-                                  title={symlinkTitle(entry)}
-                                >
-                                  <Icon
-                                    name={entry.symlink_state === 'ok' ? 'link' : 'unlink'}
-                                    size={14}
-                                  />
-                                </span>
-                              {:else if !entry.is_dir && !entry.is_symlink && (entry.hardlink_count ?? 1) > 1}
-                                <span
-                                  class="symlink-mark"
-                                  title={`${t($language, '硬链接')} · ${entry.hardlink_count} ${t($language, '个链接')}`}
-                                >
-                                  <Icon name="link" size={14} />
-                                </span>
-                              {/if}
-                              {#if entry.readable === false}
-                                <span class="perm-badge">{t($language, '无权限')}</span>
-                              {:else if entry.writable === false}
-                                <span
-                                  class="perm-badge perm-badge--icon"
-                                  role="img"
-                                  aria-label={entryReadOnlyTitle()}
-                                  title={entryReadOnlyTitle()}
-                                >
-                                  <Icon name="lock" size={11} />
-                                </span>
-                              {/if}
-                              {#if entry.shared}<span
-                                  class="shared-mark"
-                                  title={t($language, '已共享给远程实例')}
-                                  ><Icon name="share" size={14} /></span
-                                >{/if}
-                              <span class="name-stem">{nameParts.stem}</span><span class="name-ext"
-                                >{nameParts.ext}</span
-                              >
-                            </span>
-                            <span class="tile-meta">
-                              <span title={absoluteDate(entry.modified)}
-                                ><span
-                                  class:size-stale={entrySizeStale(entry)}
-                                  title={entrySizeTitle(entry)}>{entrySize(entry)}</span
-                                >
-                                · {formatRelativeDate(entry.modified)}</span
-                              >
-                            </span>
-                          </span>
-                        </div>
-                      {/each}
-                    </div>
-                  </div>
+                  <FileBrowser
+                    items={browserItems}
+                    total={entries.length}
+                    {view}
+                    sortField={sortField}
+                    sortOrder={sortOrder}
+                    selectedKeys={selected}
+                    marqueeKeys={marqueePreview}
+                    dropTargetKey={dragOverKey}
+                    dropValid={dragOverValid}
+                    readOnly={currentReadOnly}
+                    refreshing={filesRefreshing}
+                    dragEnabled={true}
+                    actions="browser"
+                    showPath={false}
+                    remoteRoot={activeRoot?.kind === 'remote'}
+                    thumbnailsEnabled={systemFeatures.thumbnails}
+                    showThumbnails={preferences?.show_thumbnails !== false}
+                    realtime={$realtimeActive}
+                    thumbVersions={thumbVersions}
+                    thumbFailures={thumbFailures}
+                    virtualStart={virtualStart}
+                    virtualEnd={virtualEnd}
+                    virtualPadTop={virtualPadTop}
+                    virtualPadBottom={virtualPadBottom}
+                    thumbUrl={api.thumbUrl}
+                    sizeLabel={entrySize}
+                    sizeStale={entrySizeStale}
+                    sizeTitle={entrySizeTitle}
+                    relativeDate={formatRelativeDate}
+                    absoluteDate={absoluteDate}
+                    symlinkTitle={itemSymlinkTitle}
+                    readOnlyTitle={entryReadOnlyTitle}
+                    bind:table={fileTable}
+                    bind:grid={gridElement}
+                    onSort={setSort}
+                    onSelect={handleBrowserSelect}
+                    onToggle={handleBrowserToggle}
+                    onOpen={handleBrowserOpen}
+                    onMenu={handleBrowserMenu}
+                    onContextMenu={handleBrowserContextMenu}
+                    onDelete={handleBrowserDelete}
+                    onPlay={handleBrowserPlay}
+                    onDragStart={handleBrowserDragStart}
+                    onDragEnd={clearDrag}
+                    onDragOver={handleBrowserDragOver}
+                    onDragLeave={handleBrowserDragLeave}
+                    onDrop={handleBrowserDrop}
+                    onThumbError={handleBrowserThumbError}
+                    isDragSource={browserIsDragSource}
+                  />
                 {/if}
                 {#if nextCursor || filesLoadingMore}
                   <div class="load-more">
@@ -7511,17 +7342,9 @@
     color: var(--text-2);
   }
 
-  .nav-shared :global(svg),
-  .shared-mark :global(svg) {
+  .nav-shared :global(svg) {
     transform: scale(0.86);
     transform-origin: center;
-  }
-
-  .shared-mark {
-    display: inline-flex;
-    margin-right: 2px;
-    color: var(--text-2);
-    vertical-align: middle;
   }
 
   .nav-avatar {
@@ -7728,26 +7551,6 @@
     border-bottom: 1px solid var(--border);
   }
 
-  .sort-button {
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    text-align: left;
-  }
-
-  .sort-button:hover {
-    color: var(--text);
-  }
-
-  .file-table th.active {
-    color: var(--text);
-  }
-
-  .file-table th.active .sort-button {
-    font-weight: 700;
-  }
 
   .sort-control {
     position: relative;
@@ -8070,261 +7873,6 @@
     font-size: var(--fs-13);
   }
 
-  .browser {
-    width: 100%;
-  }
-  .browser.refreshing {
-    pointer-events: none;
-    opacity: 0.55;
-    transition: opacity var(--motion-fast) var(--ease);
-  }
-
-  .file-table {
-    width: 100%;
-    border-collapse: collapse;
-    table-layout: fixed;
-    font-size: var(--fs-14);
-    font-weight: 500;
-  }
-
-  .file-table th {
-    height: 36px;
-    padding: 0 12px;
-    color: var(--text-2);
-    font-size: var(--fs-12);
-    font-weight: 500;
-    text-align: left;
-  }
-
-  .file-table td {
-    height: var(--row-height);
-    padding: 0 12px;
-    border-top: 1px solid var(--border);
-    color: var(--text);
-  }
-
-  .file-table tbody tr {
-    cursor: default;
-  }
-
-  .file-table tbody tr:hover {
-    background: var(--hover);
-  }
-
-  .file-table tbody tr.virtual-spacer:hover {
-    background: transparent;
-  }
-
-  .file-table tbody tr.virtual-spacer td {
-    padding: 0;
-    border: 0;
-  }
-
-  .file-table tbody tr.selected {
-    background: var(--accent-soft);
-  }
-
-  .file-table tbody tr.hidden-entry,
-  .file-card.hidden-entry,
-  .file-tile.hidden-entry {
-    opacity: 0.55;
-  }
-
-  .file-table tbody tr.hidden-entry:hover,
-  .file-card.hidden-entry:hover,
-  .file-tile.hidden-entry:hover {
-    opacity: 0.82;
-  }
-
-  .file-table tbody tr.hidden-entry.selected,
-  .file-card.hidden-entry.selected,
-  .file-tile.hidden-entry.selected {
-    opacity: 0.72;
-  }
-
-  .file-table tbody tr.drag-source,
-  .file-card.drag-source,
-  .file-tile.drag-source {
-    opacity: 0.45;
-  }
-
-  .file-table tbody tr.drop-target,
-  .file-card.drop-target,
-  .file-tile.drop-target {
-    background: var(--accent-soft);
-    outline: 2px solid var(--accent);
-    outline-offset: -2px;
-  }
-
-  .file-table tbody tr.drop-invalid,
-  .file-card.drop-invalid,
-  .file-tile.drop-invalid {
-    outline: 2px dashed var(--danger);
-    outline-offset: -2px;
-    cursor: not-allowed;
-  }
-
-  .file-table tbody tr.marquee-selected,
-  .file-card.marquee-selected,
-  .file-tile.marquee-selected {
-    background: var(--hover);
-  }
-
-  .file-table .check {
-    width: 36px;
-    padding-right: 0;
-  }
-
-  .file-table .check input,
-  .file-card input {
-    accent-color: var(--accent);
-  }
-
-  .file-table .name {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-
-  .file-icon {
-    display: inline-flex;
-    flex: 0 0 auto;
-    color: var(--text-2);
-  }
-
-  .file-name {
-    display: flex;
-    min-width: 0;
-    overflow: hidden;
-    font-size: var(--fs-14);
-    font-weight: 600;
-    white-space: nowrap;
-  }
-
-  .name-stem {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .symlink-mark {
-    display: inline-flex;
-    flex: 0 0 auto;
-    align-items: center;
-    margin-right: 4px;
-    color: var(--text-2);
-  }
-
-  .symlink-mark.bad {
-    color: var(--danger);
-  }
-
-  .perm-badge {
-    flex: 0 0 auto;
-    margin-right: 4px;
-    padding: 0 4px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    color: var(--text-2);
-    font-size: var(--fs-11);
-    line-height: 1.4;
-    white-space: nowrap;
-  }
-
-  .perm-badge--icon {
-    display: inline-flex;
-    width: 18px;
-    height: 16px;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
-    line-height: 1;
-  }
-
-  .name-ext {
-    flex: 0 0 auto;
-    max-width: 45%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .file-icon :global(svg) {
-    stroke-width: 2;
-  }
-
-  .file-table .size {
-    width: 96px;
-    color: var(--text-2);
-    font-variant-numeric: tabular-nums;
-    font-weight: 500;
-    text-align: right;
-  }
-
-  .size-stale {
-    opacity: 0.55;
-    transition: opacity var(--motion-base) var(--ease);
-  }
-
-  .file-table .modified {
-    width: 160px;
-    color: var(--text-2);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .file-table .actions {
-    width: 88px;
-    text-align: right;
-    white-space: nowrap;
-  }
-
-  .row-action {
-    display: inline-grid;
-    width: 28px;
-    height: 28px;
-    place-items: center;
-    border: 0;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--text-2);
-    opacity: 0;
-  }
-
-  .file-table tbody tr:hover .row-action,
-  .row-action:focus-visible {
-    opacity: 1;
-  }
-
-  .row-action:hover:not(:disabled) {
-    background: var(--hover);
-    color: var(--danger);
-  }
-
-  .row-action:disabled {
-    opacity: 0;
-  }
-
-  .search-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 12px;
-    color: var(--text-2);
-    font-size: var(--fs-14);
-  }
-
-  .search-header-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .search-header .ghost.active {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-
   .search-filters {
     display: flex;
     flex-wrap: wrap;
@@ -8360,21 +7908,6 @@
     width: auto;
   }
 
-  .search-header .ghost {
-    height: 30px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text-2);
-  }
-
-  .search-results {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
   .search-more {
     display: flex;
     justify-content: center;
@@ -8390,76 +7923,6 @@
     color: var(--text-2);
   }
 
-  .search-result {
-    display: grid;
-    grid-template-columns: 24px minmax(0, 1.2fr) minmax(0, 1fr) 72px;
-    align-items: center;
-    gap: 10px;
-    min-height: 42px;
-    padding: 0 10px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text);
-    text-align: left;
-  }
-
-  .search-result:hover {
-    background: var(--hover);
-  }
-
-  .search-result > :first-child {
-    color: var(--text-2);
-  }
-
-  .search-path {
-    overflow: hidden;
-    color: var(--text-2);
-    font-family: var(--font-mono);
-    font-size: var(--fs-12);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .search-size {
-    color: var(--text-2);
-    font-size: var(--fs-12);
-    text-align: right;
-  }
-
-  .search-count {
-    margin-left: 4px;
-    opacity: 0.7;
-  }
-
-  .search-controls {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    padding: 8px 10px;
-  }
-
-  .sort-button {
-    height: 28px;
-    padding: 0 9px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    color: var(--text-2);
-    font-size: var(--fs-12);
-  }
-
-  .sort-button.active,
-  .sort-button:hover:not(:disabled) {
-    border-color: var(--accent);
-    color: var(--text);
-  }
-
-  .sort-button:disabled {
-    opacity: 0.5;
-  }
-
   .menu-backdrop {
     position: fixed;
     inset: 0;
@@ -8472,113 +7935,61 @@
     z-index: 56;
   }
 
-  .search-more {
-    display: grid;
-    width: 30px;
-    height: 30px;
-    flex: 0 0 auto;
-    place-items: center;
-    border: 0;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--text-2);
-  }
-
-  .search-card .search-more {
-    position: absolute;
-    top: 4px;
-    right: 4px;
-    z-index: 2;
-  }
-
-  .search-row {
+  .search-selection {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 2px;
-    padding: 0 6px;
+    gap: 8px;
+    padding: 4px 2px 8px;
+    color: var(--text-2);
+    font-size: var(--fs-12);
   }
 
-  .search-row.selected,
-  .search-card.selected {
-    background: var(--surface-2);
+  .search-selection .ghost {
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-  }
-
-  .search-row .search-result {
-    flex: 1;
-  }
-
-  .search-thumb {
-    position: relative;
-    display: grid;
-    width: 100%;
-    aspect-ratio: 1;
-    place-items: center;
-    overflow: hidden;
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
+    background: var(--surface);
     color: var(--text-2);
   }
 
-  .search-thumb.small {
-    display: grid;
-    width: 24px;
-    height: 24px;
-    aspect-ratio: auto;
-    background: transparent;
-  }
-
-  .search-thumb .thumb-image {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-
-  .search-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-    gap: 10px;
-    padding: 10px;
-  }
-
-  .search-card {
-    position: relative;
+  .search-hints {
     display: flex;
     flex-direction: column;
-    min-width: 0;
-    padding: 8px;
+    gap: 2px;
+    padding: 2px 2px 8px;
+    color: var(--text-2);
+    font-size: var(--fs-12);
+  }
+
+  .search-scope {
+    max-width: 220px;
+    height: 26px;
+    flex: 0 1 auto;
+    padding: 0 8px;
     border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
-  }
-
-  .search-card-open {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-    border: 0;
-    background: transparent;
+    border-radius: 999px;
+    background: var(--surface-2);
     color: var(--text);
-    text-align: left;
+    font-size: var(--fs-12);
   }
 
-  .search-card-open .file-name {
-    margin-top: 4px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .search-quick {
+    height: 26px;
+    flex: 0 0 auto;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text-2);
+    font-size: var(--fs-12);
     white-space: nowrap;
   }
 
-  .search-check {
-    position: absolute;
-    z-index: 1;
-    top: 6px;
-    left: 6px;
-    width: 16px;
-    height: 16px;
+  .search-quick.active {
+    border-color: var(--accent);
+    color: var(--accent-text);
   }
 
   .files-state {
@@ -8608,203 +8019,6 @@
     color: var(--text);
   }
 
-  .tile-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 10px;
-    padding-top: var(--virtual-pad-top, 0);
-    padding-bottom: var(--virtual-pad-bottom, 0);
-  }
-
-  .file-tile {
-    position: relative;
-    display: flex;
-    min-width: 0;
-    align-items: center;
-    gap: 12px;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
-    cursor: default;
-  }
-
-  .file-tile:hover {
-    background: var(--hover);
-    box-shadow: var(--shadow-1);
-  }
-
-  .file-tile.selected {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-  }
-
-  .file-tile .card-check {
-    top: 6px;
-    left: 6px;
-  }
-
-  .tile-icon {
-    position: relative;
-    display: grid;
-    width: 64px;
-    height: 64px;
-    flex: 0 0 64px;
-    overflow: hidden;
-    place-items: center;
-    border-radius: var(--radius);
-    background: var(--surface-2);
-    color: var(--text-2);
-  }
-
-  .tile-info {
-    display: flex;
-    min-width: 0;
-    flex: 1;
-    flex-direction: column;
-    gap: 3px;
-    overflow: hidden;
-  }
-
-  .tile-name {
-    display: flex;
-    width: 100%;
-    min-width: 0;
-    overflow: hidden;
-    color: var(--text);
-    font-size: var(--fs-14);
-    font-weight: 600;
-    line-height: 1.35;
-    text-align: left;
-    white-space: nowrap;
-  }
-
-  .tile-meta {
-    overflow: hidden;
-    color: var(--text-2);
-    font-size: var(--fs-12);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .file-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
-    gap: 16px;
-    padding-top: var(--virtual-pad-top, 0);
-    padding-bottom: var(--virtual-pad-bottom, 0);
-  }
-
-  .file-card {
-    position: relative;
-    display: flex;
-    min-width: 0;
-    flex-direction: column;
-    gap: 4px;
-    padding: 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--surface);
-    cursor: default;
-  }
-
-  .file-card:hover {
-    background: var(--hover);
-    box-shadow: var(--shadow-1);
-  }
-
-  .file-card:hover .card-icon,
-  .file-tile:hover .tile-icon,
-  .file-card.marquee-selected .card-icon,
-  .file-tile.marquee-selected .tile-icon {
-    background: var(--surface);
-  }
-
-  .file-card.selected {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 1px var(--accent);
-  }
-
-  .card-check {
-    position: absolute;
-    top: 10px;
-    left: 10px;
-    z-index: 1;
-    opacity: 0;
-  }
-
-  .file-card:hover .card-check,
-  .file-card.selected .card-check,
-  .card-check:focus-visible {
-    opacity: 1;
-  }
-
-  .card-icon {
-    position: relative;
-    display: grid;
-    height: 96px;
-    overflow: hidden;
-    place-items: center;
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--text-2);
-  }
-
-  .thumb-image {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-
-  .card-name {
-    display: flex;
-    min-width: 0;
-    overflow: hidden;
-    color: var(--text);
-    font-size: var(--fs-14);
-    font-weight: 600;
-    line-height: 1.4;
-    white-space: nowrap;
-  }
-
-  .card-meta {
-    color: var(--text-2);
-    font-size: var(--fs-12);
-  }
-
-  .upload-input {
-    display: none;
-  }
-
-  .card-menu {
-    position: absolute;
-    top: 8px;
-    right: 8px;
-    z-index: 2;
-    display: grid;
-    width: 32px;
-    height: 32px;
-    place-items: center;
-    border: 0;
-    border-radius: 50%;
-    background: color-mix(in srgb, var(--surface) 82%, transparent);
-    color: var(--text-2);
-  }
-
-  @media (hover: hover) {
-    .file-card .card-menu,
-    .file-tile .card-menu {
-      opacity: 0;
-    }
-
-    .file-card:hover .card-menu,
-    .file-tile:hover .card-menu,
-    .card-menu:focus-visible {
-      opacity: 1;
-    }
-  }
 
   :global(textarea),
   :global(.markdown-preview) {
@@ -8823,27 +8037,6 @@
       touch-action: manipulation;
     }
 
-    .row-action {
-      width: 40px;
-      height: 40px;
-    }
-
-    .file-table .actions {
-      width: 40px;
-    }
-
-    .file-table .action-play,
-    .file-table .action-delete {
-      display: none;
-    }
-
-    .file-table .action-more {
-      opacity: 1;
-    }
-
-    .file-table .check {
-      width: 44px;
-    }
   }
 
   @media (max-width: 640px) {
@@ -9356,23 +8549,6 @@
   }
 
   @media (max-width: 720px) {
-    .file-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
-    }
-
-    .card-icon {
-      height: 84px;
-    }
-
-    .tile-grid {
-      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-    }
-
-    .file-table .size,
-    .file-table .modified {
-      display: none;
-    }
 
     .editor-overlay {
       padding: 0;
@@ -9457,6 +8633,46 @@
 
     .content {
       padding: 16px;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .search-path > :global(svg),
+    .search-path .sep,
+    .search-filter-tag,
+    .search-state {
+      display: none;
+    }
+
+    .search-query {
+      flex: 0 1 auto;
+      max-width: 120px;
+    }
+
+    .search-scope {
+      max-width: 132px;
+    }
+
+    .search-quick {
+      padding: 0 7px;
+    }
+
+    .search-all-quick {
+      display: none;
+    }
+  }
+
+  @media (max-width: 380px) {
+    .search-query {
+      max-width: 70px;
+    }
+
+    .search-scope {
+      max-width: 84px;
+    }
+
+    .search-quick {
+      padding: 0 5px;
     }
   }
 

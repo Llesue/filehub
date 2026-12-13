@@ -450,6 +450,27 @@ export interface FileProperties {
   } | null;
 }
 
+export interface SearchSource {
+  root_id: number;
+  kind: 'local' | 'remote';
+  alias?: string;
+  status: 'ok' | 'not_indexed' | 'offline' | 'timeout' | 'rate_limited' | 'unsupported' | 'error';
+  index_state?: string;
+  error_code?: string | null;
+  degraded_query?: boolean;
+  indexed?: boolean;
+}
+
+export interface SearchResponse {
+  entries: SearchEntry[];
+  next_cursor: string | null;
+  scope?: 'current' | 'all';
+  scope_index_state?: string | null;
+  fallback?: boolean;
+  fallback_reason?: string | null;
+  sources?: SearchSource[];
+}
+
 export interface SearchEntry {
   name: string;
   path: string;
@@ -459,6 +480,7 @@ export interface SearchEntry {
   created?: number;
   mime_type?: string;
   has_preview?: boolean;
+  rank?: number;
   dir_size?: number | null;
   dir_size_source?: string | null;
   dir_size_stale?: boolean;
@@ -2001,7 +2023,13 @@ export const api = {
       modifiedBefore?: number;
       isDir?: boolean;
     } = {},
-  ): Promise<{ entries: SearchEntry[]; next_cursor: string | null }> {
+    options: {
+      scopeRoot?: number;
+      scopePath?: string;
+      fallback?: 'all' | 'none';
+      includeRemote?: boolean;
+    } = {},
+  ): Promise<SearchResponse> {
     const parameters = new URLSearchParams({ q: query, limit: String(limit) });
     if (cursor) parameters.set('cursor', cursor);
     if (filters.kind) parameters.set('kind', filters.kind);
@@ -2013,10 +2041,13 @@ export const api = {
     if (filters.modifiedBefore !== undefined) {
       parameters.set('modified_before', String(filters.modifiedBefore));
     }
-    return request<{ entries: SearchEntry[]; next_cursor: string | null }>(
-      `/search/all?${parameters.toString()}`,
-      { signal },
-    );
+    if (options.scopeRoot !== undefined) {
+      parameters.set('scope_root', String(options.scopeRoot));
+      parameters.set('scope_path', options.scopePath ?? '');
+    }
+    if (options.fallback) parameters.set('fallback', options.fallback);
+    if (options.includeRemote === false) parameters.set('include_remote', '0');
+    return request<SearchResponse>(`/search/all?${parameters.toString()}`, { signal });
   },
 
   search(
@@ -2033,13 +2064,15 @@ export const api = {
       isDir?: boolean;
     } = {},
     cursor?: string,
-  ): Promise<{ entries: SearchEntry[]; next_cursor?: string | null }> {
+    path?: string,
+  ): Promise<SearchResponse> {
     const parameters = new URLSearchParams({
       root: String(root),
       q: query,
       limit: String(limit),
     });
     if (cursor) parameters.set('cursor', cursor);
+    if (path) parameters.set('path', path);
     if (filters.kind) parameters.set('kind', filters.kind);
     if (filters.minSize !== undefined) parameters.set('min_size', String(filters.minSize));
     if (filters.maxSize !== undefined) parameters.set('max_size', String(filters.maxSize));
@@ -2050,7 +2083,7 @@ export const api = {
       parameters.set('modified_before', String(filters.modifiedBefore));
     }
     if (filters.isDir !== undefined) parameters.set('is_dir', String(filters.isDir));
-    return request<{ entries: SearchEntry[] }>(`/search?${parameters.toString()}`, { signal });
+    return request<SearchResponse>(`/search?${parameters.toString()}`, { signal });
   },
 
   createUpload(

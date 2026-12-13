@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FileHub API
-  version: 0.3.3
+  version: 0.4.0
   description: FileHub 自托管文件管理器 API。所有业务接口前缀 /api/v1。
 servers:
   - url: /
@@ -948,10 +948,12 @@ paths:
   /api/v1/search:
     get:
       tags: [index]
-      summary: 文件名搜索
+      summary: 单根文件名搜索
       parameters:
         - { name: q, in: query, required: true, schema: { type: string } }
         - { name: root, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: path, in: query, schema: { type: string }, description: 相对该根的子目录；只搜该目录及其子目录 }
+        - { name: cursor, in: query, schema: { type: string }, description: 上一页返回的 next_cursor }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
         - { name: min_size, in: query, schema: { type: integer, format: int64, minimum: 0 } }
         - { name: max_size, in: query, schema: { type: integer, format: int64, minimum: 0 } }
@@ -965,12 +967,16 @@ paths:
   /api/v1/search/all:
     get:
       tags: [index]
-      summary: 跨所有最外层 root 的统一文件名搜索（游标分页）
-      description: 跳过被父 root 覆盖的子 root，单次 FTS 查询；按 index_entries.id 游标分页。少于 3 个字符返回 400；2 个中文字符走 bigram 索引。
+      summary: 统一文件名搜索（本地 + 远程，游标分页）
+      description: 默认先搜 scope_root/scope_path 指定目录；0 结果时自动扩大到全部。多关键词按 AND 匹配。少于 3 个字符或 2 个中文字符返回 400。
       parameters:
-        - { name: q, in: query, required: true, schema: { type: string, minLength: 2 }, description: 至少 3 字符；2 个中文字符允许 }
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 2 }, description: 每个词至少 3 字符或 2 个中文字；最多 8 个词 }
+        - { name: scope_root, in: query, schema: { type: integer, format: int64 }, description: 当前目录所在 root }
+        - { name: scope_path, in: query, schema: { type: string }, description: 相对 scope_root 的子路径；空串表示根目录 }
+        - { name: fallback, in: query, schema: { type: string, enum: [all, none], default: all }, description: 当前目录 0 结果时是否自动搜索全部 }
+        - { name: include_remote, in: query, schema: { type: integer, enum: [0, 1], default: 1 }, description: 0 表示只搜本地 }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
-        - { name: cursor, in: query, schema: { type: string }, description: 上一页返回的 next_cursor }
+        - { name: cursor, in: query, schema: { type: string }, description: 上一页返回的 next_cursor；cursor 内的范围优先于 scope 参数 }
         - { name: min_size, in: query, schema: { type: integer, format: int64, minimum: 0 } }
         - { name: max_size, in: query, schema: { type: integer, format: int64, minimum: 0 } }
         - { name: modified_after, in: query, schema: { type: integer, format: int64 } }
@@ -997,7 +1003,28 @@ paths:
                         modified: { type: integer, format: int64 }
                         mime_type: { type: string }
                         has_preview: { type: boolean }
+                        rank: { type: integer, minimum: 0, maximum: 3 }
+                        dir_size: { type: integer, format: int64, nullable: true }
+                        dir_size_stale: { type: boolean }
+                        entry_count: { type: integer, format: int64, nullable: true }
                   next_cursor: { type: string, nullable: true }
+                  scope: { type: string, enum: [current, all] }
+                  scope_index_state: { type: string, nullable: true }
+                  fallback: { type: boolean }
+                  fallback_reason: { type: string, nullable: true }
+                  sources:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        root_id: { type: integer, format: int64 }
+                        kind: { type: string, enum: [local, remote] }
+                        alias: { type: string }
+                        status: { type: string, enum: [ok, not_indexed, offline, timeout, rate_limited, unsupported, error] }
+                        index_state: { type: string, nullable: true }
+                        error_code: { type: string, nullable: true }
+                        degraded_query: { type: boolean }
+                        indexed: { type: boolean }
         '400': { $ref: '#/components/responses/Error' }
   /api/v1/cmd:
     post:

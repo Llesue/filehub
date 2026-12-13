@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::db::Root;
 use crate::error::AppError;
+use crate::federation::client::PeerSearch;
 use crate::federation::mounts::{client_for_root, client_for_write};
 use crate::state::AppState;
 
@@ -1090,60 +1091,111 @@ pub async fn search(
     state: &Arc<AppState>,
     user_id: i64,
     root: &Root,
-    query: &str,
-    limit: usize,
+    params: PeerSearch<'_>,
     base: &str,
-    cursor: Option<&str>,
 ) -> Result<Json<Value>, AppError> {
     let (client, mount) = client_for_root(state, user_id, root.id).await?;
+    let base = base.trim_matches(['/', '\\']);
+    let requested_path = params.path.map(normalize_search_path);
+    let had_path = requested_path.is_some();
+    let upstream_path = match (&requested_path, base.is_empty()) {
+        (Some(path), true) => path.clone(),
+        (Some(path), false) if path.is_empty() => base.to_owned(),
+        (Some(path), false) => format!("{base}/{path}"),
+        (None, _) => String::new(),
+    };
+    let mut upstream = params;
+    if had_path {
+        upstream.path = Some(upstream_path.as_str());
+    }
     let value = client
         .search(
             mount.grant_id,
-            query,
-            limit,
+            upstream,
             state.settings().settings.federation.search_timeout_seconds,
-            cursor,
         )
         .await
         .map_err(|error| error.into_app())?;
-    let base = base.trim_matches(['/', '\\']);
+
+    let applied = value
+        .get("applied_path")
+        .and_then(Value::as_str)
+        .map(normalize_search_path);
+    let scope_unsupported = had_path && applied.as_deref() != Some(upstream_path.as_str());
+    let indexed = value
+        .get("indexed")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let index_state = value
+        .get("index_state")
+        .and_then(Value::as_str)
+        .unwrap_or(if indexed { "ready" } else { "missing" })
+        .to_owned();
+    let degraded_query = value
+        .get("degraded_query")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let mut entries = Vec::new();
-    for item in value
-        .get("results")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let raw = item.get("path").and_then(Value::as_str).unwrap_or("");
-        let path = if base.is_empty() {
-            raw.to_owned()
-        } else {
-            let Some(rest) = raw.strip_prefix(base) else {
-                continue;
+    if !scope_unsupported {
+        for item in value
+            .get("results")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let raw = item.get("path").and_then(Value::as_str).unwrap_or("");
+            let path = if base.is_empty() {
+                raw.to_owned()
+            } else {
+                let Some(rest) = raw.strip_prefix(base) else {
+                    continue;
+                };
+                let Some(rest) = rest.strip_prefix('/') else {
+                    continue;
+                };
+                rest.to_owned()
             };
-            let Some(rest) = rest.strip_prefix('/') else {
+            if path.is_empty() {
                 continue;
-            };
-            rest.to_owned()
-        };
-        if path.is_empty() {
-            continue;
+            }
+            entries.push(json!({
+                "name": item.get("name").cloned().unwrap_or(Value::Null),
+                "path": path,
+                "is_dir": item.get("is_dir").cloned().unwrap_or(json!(false)),
+                "size": item.get("size").cloned().unwrap_or(json!(0)),
+                "modified": item.get("modified").cloned().unwrap_or(json!(0)),
+                "created": item.get("created").cloned().unwrap_or(Value::Null),
+                "mime_type": item.get("mime_type").cloned().unwrap_or(Value::Null),
+                "has_preview": item.get("has_preview").cloned().unwrap_or(json!(false)),
+                "rank": item.get("rank").cloned().unwrap_or(Value::Null),
+                "rootId": root.id,
+                "root_id": root.id,
+            }));
         }
-        entries.push(json!({
-            "name": item.get("name").cloned().unwrap_or(Value::Null),
-            "path": path,
-            "is_dir": item.get("is_dir").cloned().unwrap_or(json!(false)),
-            "size": item.get("size").cloned().unwrap_or(json!(0)),
-            "modified": item.get("modified").cloned().unwrap_or(json!(0)),
-            "rootId": root.id,
-            "root_id": root.id,
-        }));
     }
+
     Ok(Json(json!({
         "entries": entries,
-        "indexed": value.get("indexed").cloned().unwrap_or(json!(true)),
-        "next_cursor": value.get("next_cursor").cloned().unwrap_or(Value::Null),
+        "indexed": indexed,
+        "index_state": index_state,
+        "applied_path": requested_path,
+        "scope_unsupported": scope_unsupported,
+        "degraded_query": degraded_query,
+        "next_cursor": if scope_unsupported {
+            Value::Null
+        } else {
+            value.get("next_cursor").cloned().unwrap_or(Value::Null)
+        },
     })))
+}
+
+fn normalize_search_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 struct RemoteZipEntry {

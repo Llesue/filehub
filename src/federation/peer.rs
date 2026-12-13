@@ -16,10 +16,12 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use crate::auth;
 use crate::db::{Root, unix_now};
 use crate::error::AppError;
+use crate::federation::client::PeerSearch;
 use crate::federation::data::DataLink;
 use crate::federation::db::{FederationGrant, FederationToken};
 use crate::fsops;
 use crate::pathresolver;
+use crate::search::{parse_search_spec, root_path_bounds};
 use crate::state::AppState;
 
 pub const REPOSITORY: &str = "https://github.com/Llesue/filehub";
@@ -34,6 +36,8 @@ pub const CAPABILITIES: &[&str] = &[
     "thumb-warm",
     "dir-size",
     "search",
+    "search-path",
+    "search-terms",
     "mkdir",
     "touch",
     "rename",
@@ -2019,6 +2023,7 @@ pub struct SearchQuery {
     modified_after: Option<i64>,
     modified_before: Option<i64>,
     is_dir: Option<bool>,
+    path: Option<String>,
 }
 
 pub async fn search(
@@ -2042,44 +2047,49 @@ pub async fn search(
         "search",
     );
     let text = query.q.trim();
-    if text.chars().count() < 2 {
-        return Err(AppError::bad_request("search query is too short"));
-    }
+    let spec = parse_search_spec(text)?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let requested_path = query.path.clone().unwrap_or_default();
+
     if let Some(remote) = remote_grant(&state, grant, false).await? {
         let Json(value) = crate::federation::proxy::search(
             &state,
             grant.user_id,
             &remote.root,
-            text,
-            limit,
+            PeerSearch {
+                query: text,
+                limit,
+                cursor: query.cursor.as_deref(),
+                path: query.path.as_deref(),
+                kind: query.kind.as_deref(),
+                min_size: query.min_size,
+                max_size: query.max_size,
+                modified_after: query.modified_after,
+                modified_before: query.modified_before,
+                is_dir: query.is_dir,
+            },
             &remote.base,
-            query.cursor.as_deref(),
         )
         .await?;
-        let results = value.get("entries").cloned().unwrap_or_else(|| json!([]));
         return Ok(Json(json!({
             "indexed": value.get("indexed").cloned().unwrap_or(json!(true)),
-            "results": results,
-            "next_cursor": Value::Null,
+            "index_state": value.get("index_state").cloned().unwrap_or(json!("ready")),
+            "applied_path": value.get("applied_path").cloned().unwrap_or(Value::Null),
+            "scope_unsupported": value.get("scope_unsupported").cloned().unwrap_or(json!(false)),
+            "degraded_query": value.get("degraded_query").cloned().unwrap_or(json!(false)),
+            "results": value.get("entries").cloned().unwrap_or_else(|| json!([])),
+            "next_cursor": value.get("next_cursor").cloned().unwrap_or(Value::Null),
         })));
     }
-    let offset = query
-        .cursor
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?
-        .unwrap_or(0);
-    let preferences = state
-        .db
-        .get_user_preferences(grant.user_id)
-        .await
-        .map_err(AppError::internal)?;
-    let (mime_prefix, is_dir) = match query.kind.as_deref() {
-        Some("image") => (Some("image/".to_owned()), None),
-        Some("video") => (Some("video/".to_owned()), None),
-        Some("audio") => (Some("audio/".to_owned()), None),
-        Some("text") => (Some("text/".to_owned()), None),
+
+    let resolved = resolve_grant(&state, grant, &requested_path, false).await?;
+    let absolute = resolved.absolute.to_string_lossy().to_string();
+    let applied_path = resolved.relative.clone();
+    let (mime_prefix, mut is_dir) = match query.kind.as_deref() {
+        Some("image") => (Some("image/%".to_owned()), None),
+        Some("video") => (Some("video/%".to_owned()), None),
+        Some("audio") => (Some("audio/%".to_owned()), None),
+        Some("text") => (Some("text/%".to_owned()), None),
         Some("pdf") => (Some("application/pdf".to_owned()), None),
         Some("dir") => (None, Some(true)),
         Some("file") => (None, Some(false)),
@@ -2088,28 +2098,83 @@ pub async fn search(
         }
         _ => (None, None),
     };
-    let is_dir = query.is_dir.or(is_dir);
-    let entries = state
-        .db
-        .search_entries(
-            text,
-            &grant.real_path,
-            preferences.show_hidden,
-            offset.saturating_add(limit) as i64,
-            crate::db::IndexSearchFilters {
-                min_size: query.min_size,
-                max_size: query.max_size,
-                modified_after: query.modified_after,
-                modified_before: query.modified_before,
-                is_dir,
-                mime_prefix,
+    is_dir = query.is_dir.or(is_dir);
+    let filters = crate::db::IndexSearchFilters {
+        min_size: query.min_size,
+        max_size: query.max_size,
+        modified_after: query.modified_after,
+        modified_before: query.modified_before,
+        is_dir,
+        mime_prefix,
+    };
+
+    let (index_state, indexed) = if state
+        .jobs
+        .active_job_for_path(crate::jobs::JobKind::Index, &absolute)
+        .is_some()
+    {
+        ("indexing", false)
+    } else {
+        match state
+            .db
+            .index_status(&absolute)
+            .await
+            .map_err(AppError::internal)?
+        {
+            Some((status, _, _, _, partial)) => match status.as_str() {
+                "ready" if partial => ("partial", true),
+                "ready" => ("ready", true),
+                "stale" if partial => ("partial", true),
+                "stale" => ("stale", true),
+                "indexing" => ("indexing", false),
+                "error" => ("error", false),
+                _ => ("missing", false),
             },
+            None => ("missing", false),
+        }
+    };
+
+    if !indexed {
+        return Ok(Json(json!({
+            "indexed": false,
+            "index_state": index_state,
+            "applied_path": applied_path,
+            "degraded_query": false,
+            "results": [],
+            "next_cursor": Value::Null,
+        })));
+    }
+
+    let offset = query
+        .cursor
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(decode_cursor)
+        .transpose()?
+        .unwrap_or(0);
+    let preferences = state
+        .db
+        .get_user_preferences(grant.user_id)
+        .await
+        .map_err(AppError::internal)?;
+    let (entries, _) = state
+        .db
+        .search_entries_all(
+            spec,
+            root_path_bounds(&absolute),
+            preferences.show_hidden,
+            (offset.saturating_add(limit).saturating_add(1)).min(500) as i64,
+            None,
+            filters,
         )
         .await
         .map_err(AppError::internal)?;
+    let total = entries.len();
     let base = grant.real_path.trim_end_matches(['/', '\\']);
-    let collected: Vec<Value> = entries
+    let results: Vec<Value> = entries
         .into_iter()
+        .skip(offset)
+        .take(limit)
         .filter_map(|entry| {
             let relative = entry.real_path.strip_prefix(base)?;
             let path = relative.trim_start_matches(['/', '\\']).replace('\\', "/");
@@ -2120,25 +2185,20 @@ pub async fn search(
                     "is_dir": entry.is_dir,
                     "size": entry.size,
                     "modified": entry.mtime,
+                    "mime_type": entry.mime_type,
+                    "has_preview": entry.has_preview,
+                    "rank": entry.rank,
                 })
             })
         })
         .collect();
-    let total = collected.len();
-    let results: Vec<Value> = collected.into_iter().skip(offset).take(limit).collect();
-    let next_cursor = if offset + results.len() < total {
-        Some(encode_cursor(offset + results.len()))
-    } else {
-        None
-    };
-    let indexed = state
-        .db
-        .index_status(&grant.real_path)
-        .await
-        .map_err(AppError::internal)?
-        .is_some_and(|(status, _, _, _, _)| status == "ready");
+    let next_cursor =
+        (offset + results.len() < total).then(|| encode_cursor(offset + results.len()));
     Ok(Json(json!({
-        "indexed": indexed,
+        "indexed": true,
+        "index_state": index_state,
+        "applied_path": applied_path,
+        "degraded_query": false,
         "results": results,
         "next_cursor": next_cursor,
     })))
