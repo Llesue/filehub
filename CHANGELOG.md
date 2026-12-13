@@ -26,6 +26,7 @@
 - Single-root local search now supports cursor pagination.
 - Remote search now forwards type, size, modified-time and directory filters.
 - Empty search states no longer show a duplicate title, filter bar and sort controls.
+- Portrait videos keep their native controls above the thumbnail filmstrip; video mode reserves bottom space so the dock never covers the progress bar.
 - Older peers degrade gracefully: scoped search falls back to all, and multi-keyword queries are marked as phrase-matched.
 
 ### Performance

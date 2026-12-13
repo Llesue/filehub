@@ -1454,6 +1454,7 @@
   class:mobile
   class:media-nav={isMediaDocument}
   class:details-open={detailsOpen}
+  class:video-open={isVideo(current?.name ?? '')}
   class:chrome-hidden={chromeHidden}
   class:inverted
   data-load-phase={loadTracker.phase}
@@ -2013,6 +2014,10 @@
     padding: 0;
   }
 
+  .lightbox.video-open .lightbox-stage {
+    padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+  }
+
   .lightbox.mobile .preview-frame {
     width: 100vw;
     max-width: none;
@@ -2141,6 +2146,12 @@
 
     .lightbox.details-open .panorama-shell {
       bottom: 45vh;
+    }
+  }
+
+  @media (max-width: 760px) {
+    .lightbox.video-open.details-open .lightbox-stage {
+      padding-bottom: 46vh;
     }
   }
 
