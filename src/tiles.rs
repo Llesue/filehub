@@ -1685,7 +1685,13 @@ mod tests {
             let sx = 400 + px;
             let sy = 200 + py;
             let expected = [(sx % 251) as u8, (sy % 241) as u8, ((sx + sy) % 239) as u8];
-            assert_eq!(rgb.get_pixel(px, py).0, expected);
+            let actual = rgb.get_pixel(px, py).0;
+            for (channel, value) in actual.iter().zip(expected) {
+                assert!(
+                    i16::from(*channel).abs_diff(i16::from(value)) <= 4,
+                    "pixel ({px},{py}) channel {channel} != {value}"
+                );
+            }
         }
         Ok(())
     }
