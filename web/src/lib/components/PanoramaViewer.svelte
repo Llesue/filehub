@@ -1,17 +1,12 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { language } from '../i18n';
+  import { createWebGpuPanoramaEngine, type PanoramaEngine } from '../gpu/panorama';
 
   type Status = 'loading' | 'ready' | 'fallback';
   type FailureKind = 'unsupported' | 'context' | 'texture' | 'invalid';
 
-  type Engine = {
-    maxTextureSize: number;
-    setTexture: (source: HTMLImageElement | HTMLCanvasElement) => void;
-    clearTexture: () => void;
-    render: (yaw: number, pitch: number, fovDegrees: number) => void;
-    dispose: () => void;
-  };
+  type Engine = PanoramaEngine;
 
   const DEFAULT_FOV = 75;
   const MIN_FOV = 30;
@@ -65,16 +60,23 @@ void main() {
     autoSpin?: boolean;
   } = $props();
 
-  let canvas = $state<HTMLCanvasElement | null>(null);
+  let host = $state<HTMLDivElement | null>(null);
+  let canvas: HTMLCanvasElement | null = null;
   let status = $state<Status>('loading');
   let failureKind = $state<FailureKind | null>(null);
   let fov = $state(DEFAULT_FOV);
   let dragging = $state(false);
+  let canvasEpoch = $state(0);
+  let engineReady = $state(0);
 
   let engine: Engine | null = null;
   let observer: ResizeObserver | null = null;
   let detachInput: (() => void) | null = null;
+  let detachEngineLost: (() => void) | null = null;
   let boundCanvas: HTMLCanvasElement | null = null;
+  let engineInitToken = 0;
+  let forceWebGL2 = false;
+  let gpuRetryUsed = false;
   let keyboardBound = false;
   let contextLost = false;
   let disposed = false;
@@ -96,8 +98,8 @@ void main() {
           hint: 'Drag to look around · Scroll to zoom · Double-click to toggle · P / Esc to exit',
           panorama: '360° panorama preview',
           failure: {
-            unsupported: 'WebGL2 is unavailable; showing the flat image.',
-            context: 'The WebGL context was lost; showing the flat image.',
+            unsupported: 'WebGPU and WebGL2 are unavailable; showing the flat image.',
+            context: 'The graphics context was lost; showing the flat image.',
             texture: 'The panorama texture failed to load; showing the flat image.',
             invalid: 'The panorama image is unavailable; showing the flat image.',
           },
@@ -109,8 +111,8 @@ void main() {
           hint: '拖动转向 · 滚轮缩放 · 双击切换视角 · P / Esc 退出',
           panorama: '360° 全景预览',
           failure: {
-            unsupported: '当前浏览器不支持 WebGL2，已切换为平面预览。',
-            context: 'WebGL 上下文已丢失，已切换为平面预览。',
+            unsupported: '当前浏览器不支持 WebGPU / WebGL2，已切换为平面预览。',
+            context: '图形上下文已丢失，已切换为平面预览。',
             texture: '全景纹理加载失败，已切换为平面预览。',
             invalid: '全景图片不可用，已切换为平面预览。',
           },
@@ -120,44 +122,52 @@ void main() {
   const failureText = $derived(failureKind ? copy.failure[failureKind] : '');
 
   $effect(() => {
-    const target = canvas;
-    const url = src;
-    if (!target || disposed) return;
-
+    const container = host;
+    const epoch = canvasEpoch;
+    void epoch;
+    if (!container || disposed) return;
+    const target = document.createElement('canvas');
+    target.className = 'stage';
+    target.setAttribute('aria-label', alt || copy.panorama);
+    container.replaceChildren(target);
+    canvas = target;
     if (!keyboardBound) {
       window.addEventListener('keydown', handleKeyDown);
       keyboardBound = true;
     }
+    const token = ++engineInitToken;
+    let cancelled = false;
+    void setupEngine(target, token, () => cancelled);
+    return () => {
+      cancelled = true;
+      releaseEngine(target);
+      if (canvas === target) canvas = null;
+      target.remove();
+    };
+  });
 
-    if (!engine) {
-      engine = createEngine(target);
-      if (!engine) {
+  $effect(() => {
+    const label = alt || copy.panorama;
+    if (canvas) canvas.setAttribute('aria-label', label);
+  });
+
+  $effect(() => {
+    const target = canvas;
+    const url = src;
+    const ready = engineReady;
+    const epoch = canvasEpoch;
+    void ready;
+    void epoch;
+    if (!target || disposed) return;
+    const active = engine;
+    if (!active || boundCanvas !== target || contextLost) {
+      if (contextLost) {
         status = 'fallback';
-        failureKind = 'unsupported';
+        failureKind = 'context';
         onLoad?.();
-        return;
       }
-      boundCanvas = target;
-      target.addEventListener('webglcontextlost', handleContextLost);
-      observer = new ResizeObserver(() => {
-        resizeCanvas();
-        requestDraw();
-      });
-      observer.observe(target);
-      detachInput = bindInput(target);
-      resizeCanvas();
-    }
-
-    if (contextLost) {
-      status = 'fallback';
-      failureKind = 'context';
-      onLoad?.();
       return;
     }
-
-    const active = engine;
-    if (!active) return;
-
     loadToken += 1;
     const token = loadToken;
     yaw = 0;
@@ -171,6 +181,7 @@ void main() {
     if (!url) {
       status = 'fallback';
       failureKind = 'invalid';
+      stopAutoSpin();
       onLoad?.();
       return;
     }
@@ -180,19 +191,120 @@ void main() {
 
   onDestroy(() => {
     disposed = true;
+    engineInitToken += 1;
     loadToken += 1;
     stopAutoSpin();
     cancelDraw();
+    releaseEngine(canvas);
+    window.removeEventListener('keydown', handleKeyDown);
+  });
+
+  async function setupEngine(
+    target: HTMLCanvasElement,
+    token: number,
+    isCancelled: () => boolean,
+  ): Promise<void> {
+    contextLost = false;
+    status = 'loading';
+    failureKind = null;
+    let next: Engine | null = null;
+    if (!forceWebGL2) {
+      try {
+        next = await createWebGpuPanoramaEngine(target);
+      } catch (error) {
+        console.warn('WebGPU panorama engine failed', error);
+        next = null;
+      }
+      if (isCancelled() || disposed || token !== engineInitToken || canvas !== target) {
+        next?.dispose();
+        return;
+      }
+    }
+    if (!next) {
+      next = createWebGL2Engine(target);
+      if (!next && !isCancelled()) {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        if (isCancelled() || disposed || token !== engineInitToken || canvas !== target) {
+          return;
+        }
+        next = createWebGL2Engine(target);
+      }
+    }
+    if (!next) {
+      status = 'fallback';
+      failureKind = 'unsupported';
+      onLoad?.();
+      return;
+    }
+    attachEngine(next, target, token);
+    engineReady += 1;
+  }
+
+  function attachEngine(next: Engine, target: HTMLCanvasElement, token: number): void {
+    engine = next;
+    boundCanvas = target;
+    if (next.backend === 'webgpu') {
+      detachEngineLost = next.onLost?.(() => {
+        if (disposed || token !== engineInitToken || boundCanvas !== target) return;
+        void recoverWebGpu(target, token);
+      }) ?? null;
+    } else {
+      target.addEventListener('webglcontextlost', handleContextLost);
+    }
+    observer?.disconnect();
+    observer = new ResizeObserver(() => {
+      resizeCanvas();
+      requestDraw();
+    });
+    observer.observe(target);
+    detachInput?.();
+    detachInput = bindInput(target);
+    resizeCanvas();
+  }
+
+  function releaseEngine(target: HTMLCanvasElement | null = null): void {
+    detachEngineLost?.();
+    detachEngineLost = null;
+    if (target) target.removeEventListener('webglcontextlost', handleContextLost);
+    if (boundCanvas) boundCanvas.removeEventListener('webglcontextlost', handleContextLost);
+    boundCanvas = null;
     observer?.disconnect();
     observer = null;
     detachInput?.();
     detachInput = null;
-    window.removeEventListener('keydown', handleKeyDown);
-    boundCanvas?.removeEventListener('webglcontextlost', handleContextLost);
-    boundCanvas = null;
+    cancelDraw();
     engine?.dispose();
     engine = null;
-  });
+  }
+
+  async function recoverWebGpu(target: HTMLCanvasElement, token: number): Promise<void> {
+    releaseEngine(target);
+    if (disposed || token !== engineInitToken || canvas !== target) return;
+    if (!gpuRetryUsed) {
+      gpuRetryUsed = true;
+      status = 'loading';
+      failureKind = null;
+      let next: Engine | null = null;
+      try {
+        next = await createWebGpuPanoramaEngine(target);
+      } catch (error) {
+        console.warn('WebGPU panorama recovery failed', error);
+      }
+      if (disposed || token !== engineInitToken || canvas !== target) {
+        next?.dispose();
+        return;
+      }
+      if (next) {
+        attachEngine(next, target, token);
+        engineReady += 1;
+        return;
+      }
+    }
+    // WebGPU cannot reuse a canvas that already has a WebGPU context after
+    // the fallback decision, so create a fresh canvas for WebGL2.
+    forceWebGL2 = true;
+    canvasEpoch += 1;
+  }
 
   function clamp(value: number, min: number, max: number): number {
     return Math.min(max, Math.max(min, value));
@@ -467,7 +579,7 @@ void main() {
     return shader;
   }
 
-  function createEngine(target: HTMLCanvasElement): Engine | null {
+  function createWebGL2Engine(target: HTMLCanvasElement): Engine | null {
     const gl = target.getContext('webgl2', {
       alpha: false,
       antialias: false,
@@ -604,6 +716,7 @@ void main() {
     };
 
     return {
+      backend: 'webgl2',
       maxTextureSize,
       setTexture,
       clearTexture: releaseTexture,
@@ -619,7 +732,7 @@ void main() {
   class:fallback={status === 'fallback'}
   data-fh-component="panorama-viewer"
 >
-  <canvas bind:this={canvas} class="stage" aria-label={alt || copy.panorama}></canvas>
+  <div class="stage-host" bind:this={host}></div>
 
   {#if status === 'fallback'}
     <img
@@ -654,7 +767,12 @@ void main() {
     -webkit-user-select: none;
   }
 
-  .stage {
+  .stage-host {
+    width: 100%;
+    height: 100%;
+  }
+
+  .stage-host :global(.stage) {
     display: block;
     width: 100%;
     height: 100%;
@@ -662,11 +780,11 @@ void main() {
     touch-action: none;
   }
 
-  .panorama-viewer.grabbing .stage {
+  .panorama-viewer.grabbing .stage-host :global(.stage) {
     cursor: grabbing;
   }
 
-  .panorama-viewer.fallback .stage {
+  .panorama-viewer.fallback .stage-host :global(.stage) {
     visibility: hidden;
   }
 

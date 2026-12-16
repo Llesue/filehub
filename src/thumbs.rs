@@ -96,6 +96,139 @@ pub async fn tile_status(
     Ok(axum::Json(value))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TileManifestQuery {
+    root: i64,
+    path: String,
+    page: Option<u32>,
+    tiles: Option<u8>,
+}
+
+/// Manifest for the WebGPU/WebGL virtual-texture compositor. Local roots only;
+/// remote roots and disabled sites fall back to `/thumb/crop` on the client.
+pub async fn tile_manifest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<TileManifestQuery>,
+) -> Result<axum::Json<serde_json::Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    let root = state
+        .db
+        .find_root(query.root, current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    if root.is_remote() {
+        return Ok(axum::Json(json!({
+            "state": "disabled",
+            "reason": "remote roots use the peer cache",
+        })));
+    }
+    let settings = state.settings();
+    if !settings.settings.thumbnails.enabled {
+        return Err(AppError::NotFound);
+    }
+    let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
+    let metadata = tokio::fs::metadata(&resolved.absolute)
+        .await
+        .map_err(fsops::io_error)?;
+    if !metadata.is_file() {
+        return Err(AppError::NotFound);
+    }
+    let page = query.page.unwrap_or(0);
+    let allow_tiles = query.tiles != Some(0);
+    let status = crate::tiles::status(&state, &resolved.absolute, page, allow_tiles);
+    if status.state == "ready"
+        && let Some((manifest, _dir, key)) =
+            crate::tiles::ready_tiles(&state, &resolved.absolute, page)
+    {
+        let tile = manifest.tile.max(1);
+        let cols = manifest.width.div_ceil(tile);
+        let rows = manifest.height.div_ceil(tile);
+        return Ok(axum::Json(json!({
+            "state": "ready",
+            "width": manifest.width,
+            "height": manifest.height,
+            "tile_size": tile,
+            "cols": cols,
+            "rows": rows,
+            "format": if manifest.alpha { "png" } else { "jpeg" },
+            "orientation": 1,
+            "alpha": manifest.alpha,
+            "page": manifest.page,
+            "key": key,
+        })));
+    }
+    Ok(axum::Json(json!({
+        "state": status.state,
+        "reason": status.reason,
+        "width": 0,
+        "height": 0,
+        "tile_size": settings.settings.thumbnails.tile_size,
+        "cols": 0,
+        "rows": 0,
+        "format": "",
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TileQuery {
+    root: i64,
+    path: String,
+    x: u32,
+    y: u32,
+    page: Option<u32>,
+    #[allow(dead_code)]
+    v: Option<String>,
+}
+
+/// A single cached tile image (`x` column, `y` row in the manifest's grid).
+pub async fn tile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<TileQuery>,
+) -> Result<Response, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    let root = state
+        .db
+        .find_root(query.root, current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    if root.is_remote() {
+        return Err(AppError::bad_request(
+            "tiles are not available for remote roots",
+        ));
+    }
+    let settings = state.settings();
+    if !settings.settings.thumbnails.enabled {
+        return Err(AppError::NotFound);
+    }
+    let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
+    let metadata = tokio::fs::metadata(&resolved.absolute)
+        .await
+        .map_err(fsops::io_error)?;
+    if !metadata.is_file() {
+        return Err(AppError::NotFound);
+    }
+    let page = query.page.unwrap_or(0);
+    let Some((manifest, dir, key)) = crate::tiles::ready_tiles(&state, &resolved.absolute, page)
+    else {
+        return Err(AppError::NotFound);
+    };
+    let tile = manifest.tile.max(1);
+    let cols = manifest.width.div_ceil(tile);
+    let rows = manifest.height.div_ceil(tile);
+    if query.x >= cols || query.y >= rows {
+        return Err(AppError::bad_request("tile coordinates out of range"));
+    }
+    let extension = if manifest.alpha { "png" } else { "jpg" };
+    let path = dir.join(format!("{}_{}.{extension}", query.x, query.y));
+    let bytes = tokio::fs::read(&path).await.map_err(fsops::io_error)?;
+    let etag = format!("{key}-{page}-{}-{}-{extension}", query.x, query.y);
+    image_response(bytes, &etag)
+}
+
 pub async fn crop(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -157,13 +290,16 @@ pub async fn crop(
     } else {
         None
     };
+    let mut guessed_format: Option<image::ImageFormat> = None;
     let (raw_width, raw_height) = if let Some(bytes) = preview.as_deref() {
         crate::raw::jpeg_dims(bytes).ok_or_else(|| AppError::bad_request("invalid RAW preview"))?
     } else {
-        image::ImageReader::open(&source)
+        let reader = image::ImageReader::open(&source)
             .map_err(|_| AppError::NotFound)?
             .with_guessed_format()
-            .map_err(|_| AppError::NotFound)?
+            .map_err(|_| AppError::NotFound)?;
+        guessed_format = reader.format();
+        reader
             .into_dimensions()
             .map_err(|_| AppError::bad_request("unsupported image format"))?
     };
@@ -195,21 +331,74 @@ pub async fn crop(
     if let Ok(bytes) = tokio::fs::read(&cache_path).await {
         return image_response(bytes, &key);
     }
+    // Serialize every crop decode/composite before touching tile caches or the
+    // original image. Previously tile crops ran before this permit, so a burst
+    // of zoom requests could allocate hundreds of MB each in parallel.
+    let _permit = state
+        .thumb_preview_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal(anyhow::anyhow!("crop worker closed")))?;
     let header = inspect_image(&source);
     let max_pixels = settings.settings.thumbnails.max_pixels;
-    let direct_possible = match extension.as_str() {
-        "png" | "apng" | "bmp" | "ico" => header
+    let lossless = matches!(
+        guessed_format,
+        Some(image::ImageFormat::Png | image::ImageFormat::Bmp | image::ImageFormat::Ico)
+    ) || matches!(extension.as_str(), "png" | "apng" | "bmp" | "ico");
+    let extension_matches_format = match guessed_format {
+        Some(image::ImageFormat::Jpeg) => matches!(extension.as_str(), "jpg" | "jpeg"),
+        Some(image::ImageFormat::Png) => matches!(extension.as_str(), "png" | "apng"),
+        Some(image::ImageFormat::Tiff) => matches!(extension.as_str(), "tif" | "tiff"),
+        Some(image::ImageFormat::Bmp) => extension == "bmp",
+        Some(image::ImageFormat::Ico) => extension == "ico",
+        _ => true,
+    };
+    let direct_possible = match guessed_format {
+        Some(image::ImageFormat::Png | image::ImageFormat::Bmp | image::ImageFormat::Ico) => header
             .is_some_and(|header| u64::from(header.width) * u64::from(header.height) <= max_pixels),
         _ => true,
     };
-    let tile_due = header.is_some_and(|header| {
-        crate::tiles::should_cache(
-            &source,
-            header,
-            &settings.settings.thumbnails,
-            &settings.settings.cache_dir,
+    let tile_due = extension_matches_format
+        && header.is_some_and(|header| {
+            crate::tiles::should_cache(
+                &source,
+                header,
+                &settings.settings.thumbnails,
+                &settings.settings.cache_dir,
+            )
+        });
+    if tile_due
+        && preview_crop_sufficient(
+            settings.settings.thumbnails.preview_edge,
+            width,
+            height,
+            w,
+            h,
+            out_w,
+            out_h,
         )
-    });
+        && let Some(image) = crop_from_preview(
+            &cache_dir,
+            settings.settings.thumbnails.preview_edge,
+            &source,
+            PreviewCrop {
+                page,
+                width,
+                height,
+                rect: crate::tiles::CropRect { x, y, w, h },
+                out_w,
+                out_h,
+            },
+        )
+        .await?
+    {
+        let encoded = encode_crop_output(&image, 90, lossless)?;
+        if let Some(parent) = cache_path.parent() {
+            let _ = crate::platform::create_private_dir_all(parent);
+        }
+        let _ = crate::platform::write_private_file(&cache_path, &encoded);
+        return image_response(encoded, &key);
+    }
     if tile_due {
         let orientation = crate::properties::orientation(&source);
         let tile_size = settings.settings.thumbnails.tile_size;
@@ -231,7 +420,7 @@ pub async fn crop(
         match tile_result {
             Ok(Ok(Some(image))) => {
                 tracing::debug!(path = %source.display(), "tile cache crop");
-                let encoded = encode_crop_output(&image, 90, crop_lossless(&extension))?;
+                let encoded = encode_crop_output(&image, 90, lossless)?;
                 if let Some(parent) = cache_path.parent() {
                     let _ = crate::platform::create_private_dir_all(parent);
                 }
@@ -269,7 +458,7 @@ pub async fn crop(
             )
             .await?
             {
-                let encoded = encode_crop_output(&image, 90, crop_lossless(&extension))?;
+                let encoded = encode_crop_output(&image, 90, lossless)?;
                 let mut response = image_response(encoded, &key)?;
                 response
                     .headers_mut()
@@ -284,11 +473,11 @@ pub async fn crop(
     let job_source = source.clone();
     let job_preview = preview;
     let jpeg_max_pixels = settings.settings.thumbnails.jpeg_max_pixels;
-    let jpeg_large = matches!(extension.as_str(), "jpg" | "jpeg")
+    let jpeg_large = guessed_format == Some(image::ImageFormat::Jpeg)
         && !raw_like
         && header
             .is_some_and(|header| u64::from(header.width) * u64::from(header.height) > max_pixels);
-    let tiff_large = matches!(extension.as_str(), "tif" | "tiff")
+    let tiff_large = guessed_format == Some(image::ImageFormat::Tiff)
         && header
             .is_some_and(|header| u64::from(header.width) * u64::from(header.height) > max_pixels)
         && crate::tiff_stream::probe(&source).is_some();
@@ -300,11 +489,6 @@ pub async fn crop(
         .max(1);
     let decode_width = needed_width as u32;
     let cancel = tokio_util::sync::CancellationToken::new();
-    let _permit = state
-        .thumb_preview_semaphore
-        .acquire()
-        .await
-        .map_err(|_| AppError::internal(anyhow::anyhow!("crop worker closed")))?;
     let _large_permit =
         if jpeg_large || tiff_large {
             Some(
@@ -320,7 +504,7 @@ pub async fn crop(
             #[cfg(windows)]
             {
                 match crate::wic::crop_dynamic(&job_source, x, y, w, h, out_w, out_h, page) {
-                    Ok(image) => return encode_crop_output(&image, 90, crop_lossless(&extension)),
+                    Ok(image) => return encode_crop_output(&image, 90, lossless),
                     Err(error) => {
                         tracing::warn!(path = %job_source.display(), %error, "WIC JPEG crop failed");
                         return Err(ThumbError::failed("decode", error));
@@ -331,25 +515,25 @@ pub async fn crop(
             {
                 let rgb = crate::jpeg_large::crop_rgb(&job_source, x, y, w, h, out_w, out_h)
                     .map_err(|error| ThumbError::failed("decode", error))?;
-                return encode_crop_output(&image::DynamicImage::ImageRgb8(rgb), 90, crop_lossless(&extension));
+                return encode_crop_output(&image::DynamicImage::ImageRgb8(rgb), 90, lossless);
             }
         }
         if tiff_large {
             #[cfg(windows)]
             if let Ok(image) = crate::wic::crop_dynamic(&job_source, x, y, w, h, out_w, out_h, page)
             {
-                return encode_crop_output(&image, 90, crop_lossless(&extension));
+                return encode_crop_output(&image, 90, lossless);
             }
             let image =
                 crate::tiff_stream::crop_dynamic(&job_source, x, y, w, h, out_w, out_h, page, None)
                     .map_err(|error| ThumbError::failed("decode", error))?;
-            return encode_crop_output(&image, 90, crop_lossless(&extension));
+            return encode_crop_output(&image, 90, lossless);
         }
         let image = if let Some(bytes) = job_preview.as_deref() {
             decode_jpeg_bytes(bytes, decode_width, Fit::Width, jpeg_max_pixels)?
-        } else if extension == "jpg" || extension == "jpeg" {
+        } else if guessed_format == Some(image::ImageFormat::Jpeg) {
             decode_jpeg(&job_source, decode_width, Fit::Width, jpeg_max_pixels)?
-        } else if matches!(extension.as_str(), "tif" | "tiff") {
+        } else if guessed_format == Some(image::ImageFormat::Tiff) {
             let icc = crate::raw::tiff_icc(&job_source);
             decode_tiff_page(&job_source, page, max_pixels, icc.as_deref())?
         } else {
@@ -379,7 +563,7 @@ pub async fn crop(
         } else {
             crop
         };
-        encode_crop_output(&resized, 90, crop_lossless(&extension))
+        encode_crop_output(&resized, 90, lossless)
     })
     .await
     .map_err(|error| AppError::internal(anyhow::anyhow!("crop task failed: {error}")))?;
@@ -1184,10 +1368,6 @@ fn encode_image_output(image: &image::DynamicImage, quality: u8) -> Result<Vec<u
     Ok(encoded)
 }
 
-fn crop_lossless(extension: &str) -> bool {
-    matches!(extension, "png" | "apng" | "bmp" | "ico")
-}
-
 fn encode_crop_output(
     image: &image::DynamicImage,
     quality: u8,
@@ -1430,6 +1610,27 @@ struct PreviewCrop {
     rect: crate::tiles::CropRect,
     out_w: u32,
     out_h: u32,
+}
+
+/// True when the cached 2048px preview has at least the requested output
+/// resolution for this crop region, so compositing hundreds of tiles is
+/// unnecessary (typical for low-zoom views of 100+ MP images).
+fn preview_crop_sufficient(
+    preview_edge: u32,
+    width: u32,
+    height: u32,
+    w: u32,
+    h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> bool {
+    let long = width.max(height).max(1);
+    let preview_long = u64::from(preview_edge.min(long));
+    let span_x = u64::from(width).max(1);
+    let span_y = u64::from(height).max(1);
+    let scaled_w = ((u64::from(w) * preview_long).div_ceil(span_x)).max(1);
+    let scaled_h = ((u64::from(h) * preview_long).div_ceil(span_y)).max(1);
+    scaled_w >= u64::from(out_w.max(1)) && scaled_h >= u64::from(out_h.max(1))
 }
 
 async fn crop_from_preview(
@@ -1920,6 +2121,23 @@ mod image_header_tests {
         let header = inspect_image(&path).expect("header");
         assert_eq!((header.width, header.height), (8, 6));
         assert!(!header.jpeg);
+    }
+
+    #[test]
+    fn preview_crop_sufficiency_uses_output_resolution() {
+        use super::preview_crop_sufficient;
+        // Whole 295 MP image at scale 0.05: preview 2048 is plenty.
+        assert!(preview_crop_sufficient(
+            2048, 14173, 20812, 14173, 20812, 709, 1041
+        ));
+        // 2x zoom region needs more pixels than the preview provides.
+        assert!(!preview_crop_sufficient(
+            2048, 14173, 20812, 7000, 10000, 1050, 1500
+        ));
+        // Small crop region is covered by the preview again.
+        assert!(preview_crop_sufficient(
+            2048, 14173, 20812, 2000, 3000, 500, 750
+        ));
     }
 
     #[test]

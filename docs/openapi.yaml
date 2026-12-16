@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FileHub API
-  version: 0.4.0
+  version: 0.4.1
   description: FileHub 自托管文件管理器 API。所有业务接口前缀 /api/v1。
 servers:
   - url: /
@@ -1735,6 +1735,55 @@ paths:
         - { name: tiles, in: query, schema: { type: integer, enum: [0, 1], default: 1 } }
       responses:
         '200': { description: OK }
+  /api/v1/thumb/tile-manifest:
+    get:
+      tags: [files]
+      summary: 获取大图 1:1 tile 清单
+      description: 供 WebGPU/WebGL 虚拟纹理合成器读取。仅支持本地根；`state` 为 ready / building / deferred / failed / disabled / off / unsupported / missing，`ready` 时返回 `width`、`height`、`tile_size`、`cols`、`rows`、`format` 等字段。`tiles=0` 不触发生成。
+      parameters:
+        - { name: root, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: path, in: query, required: true, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: tiles, in: query, schema: { type: integer, enum: [0, 1], default: 1 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  state: { type: string }
+                  width: { type: integer }
+                  height: { type: integer }
+                  tile_size: { type: integer }
+                  cols: { type: integer }
+                  rows: { type: integer }
+                  format: { type: string, enum: [jpeg, png, ''] }
+                  orientation: { type: integer }
+                  alpha: { type: boolean }
+                  page: { type: integer }
+                  key: { type: string }
+                  reason: { type: string, nullable: true }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/thumb/tile:
+    get:
+      tags: [files]
+      summary: 读取单个 1:1 tile 图片
+      description: 返回缓存中的 tile 图片（PNG 或 JPEG），带私有缓存头和 ETag。仅支持本地根；缓存未就绪或坐标越界时返回 404/400。
+      parameters:
+        - { name: root, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: path, in: query, required: true, schema: { type: string } }
+        - { name: x, in: query, required: true, schema: { type: integer, minimum: 0 } }
+        - { name: y, in: query, required: true, schema: { type: integer, minimum: 0 } }
+        - { name: page, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: v, in: query, schema: { type: string }, description: 客户端缓存版本参数，可忽略 }
+      responses:
+        '200': { description: image/jpeg 或 image/png }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /api/v1/thumb/status:
     get:
       tags: [files]

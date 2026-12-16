@@ -93,6 +93,29 @@
   }
 
   const exif = $derived(data?.image?.exif ?? null);
+
+  const histogramAnimated = $derived(
+    data?.image?.animated === true || /\.gif$/i.test(entry.name),
+  );
+  const histogramMime = $derived(
+    imageHintsToMime(data?.image?.format ?? '', entry.name),
+  );
+
+  function imageHintsToMime(format: string, name: string): string {
+    const normalized = format.toLowerCase();
+    if (normalized === 'gif') return 'image/gif';
+    if (normalized === 'webp') return 'image/webp';
+    if (normalized === 'png') return 'image/png';
+    if (normalized === 'jpeg' || normalized === 'jpg') return 'image/jpeg';
+    if (normalized === 'avif') return 'image/avif';
+    const extension = name.toLowerCase().split('.').pop() ?? '';
+    if (extension === 'gif') return 'image/gif';
+    if (extension === 'webp') return 'image/webp';
+    if (extension === 'png' || extension === 'apng') return 'image/png';
+    if (extension === 'jpg' || extension === 'jpeg') return 'image/jpeg';
+    if (extension === 'avif') return 'image/avif';
+    return '';
+  }
 </script>
 
 {#if open}
@@ -114,7 +137,13 @@
       <p class="state error">{error}</p>
     {:else if data}
       <h3>{t($language, '直方图')}</h3>
-      <LightboxHistogram src={previewSrc} {video} />
+      <LightboxHistogram
+        src={previewSrc}
+        {video}
+        originalSrc={api.downloadUrl(root, path)}
+        animated={histogramAnimated}
+        mimeType={histogramMime}
+      />
 
       <div class="badges">
         {#if data.image?.raw_preview}

@@ -1727,6 +1727,53 @@ export const api = {
     return request(`/thumb/tile-status?${query.toString()}`);
   },
 
+  tileManifest(
+    root: number,
+    path: string,
+    page = 0,
+    allowTiles = true,
+  ): Promise<{
+    state: string;
+    width?: number;
+    height?: number;
+    tile_size?: number;
+    cols?: number;
+    rows?: number;
+    format?: string;
+    orientation?: number;
+    alpha?: boolean;
+    page?: number;
+    key?: string;
+    reason?: string | null;
+  }> {
+    const query = new URLSearchParams({
+      root: String(root),
+      path,
+      page: String(page),
+    });
+    if (!allowTiles) query.set('tiles', '0');
+    return request(`/thumb/tile-manifest?${query.toString()}`);
+  },
+
+  tileUrl(
+    root: number,
+    path: string,
+    x: number,
+    y: number,
+    page = 0,
+    version?: number,
+  ): string {
+    const query = new URLSearchParams({
+      root: String(root),
+      path,
+      x: String(x),
+      y: String(y),
+      page: String(page),
+    });
+    if (version !== undefined) query.set('v', String(version));
+    return `${BASE}/thumb/tile?${query.toString()}`;
+  },
+
   cropUrl(
     root: number,
     path: string,

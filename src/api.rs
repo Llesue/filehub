@@ -195,6 +195,8 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/thumb", get(crate::thumbs::thumb))
         .route("/thumb/crop", get(crate::thumbs::crop))
         .route("/thumb/tile-status", get(crate::thumbs::tile_status))
+        .route("/thumb/tile-manifest", get(crate::thumbs::tile_manifest))
+        .route("/thumb/tile", get(crate::thumbs::tile))
         .route("/fs/image-info", get(crate::thumbs::image_info))
         .route("/fs/image-rotate", post(image_rotate))
         .route("/thumb/status", get(crate::thumbs::status))

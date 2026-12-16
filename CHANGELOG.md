@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.4.1 - 2026-12-17
+
+### Added
+
+- Markdown preview resolves relative links and opens local files and folders inside FileHub; external links open in a new window and preview images open in the lightbox.
+- Markdown task checkboxes are clickable in preview and write `[ ]` / `[x]` changes back to the source file.
+- Markdown preview renders `> [!NOTE]` style callouts and extended syntax: `==highlight==`, `^sup^`, `~sub~` and `++insert++`.
+- Markdown code blocks show line numbers and a copy button.
+- Markdown editor docks into the main content area with a heading outline: clicking an outline item jumps in preview or editor, the current heading is highlighted, and narrow screens use a collapsible outline drawer.
+- Lightbox RGB histogram uses WebGPU compute for images, live video frames and animated GIF/WebP/APNG playback, with the CPU Canvas path retained as fallback.
+- 360° panorama viewer renders through WebGPU with the existing WebGL2 renderer and flat-image fallback chain preserved.
+- Large-image lightbox composites cached 1:1 tiles locally with WebGPU while zooming and panning, falling back to `/thumb/crop` when tiles or WebGPU are unavailable.
+- Upload queue shows locally generated thumbnails, blurred placeholders and histograms, falling back to file-type icons.
+- Added `/api/v1/thumb/tile-manifest` and `/api/v1/thumb/tile` for local-root virtual textures.
+
+### Changed
+
+- Docking and edit/preview switching preserve content, cursor and scroll positions; each open starts as a modal and closing a docked editor returns to the file list.
+- Unsaved-change and conflict confirmations use action-specific labels.
+- WebGPU can be disabled for troubleshooting with `?gpu=0` or `localStorage['filehub.webgpu'] = '0'`; device loss recovers once and then falls back.
+
+### Performance
+
+- Video histograms follow compositor frames with a three-buffer readback ring instead of 250 ms CPU canvas sampling.
+- Tile panning and zooming avoid per-gesture server crop requests once the tile cache is ready.
+
+### Fixed
+
+- Large-image crops composite cached tiles directly into the bounded output buffer instead of a full tile-aligned canvas, and crop requests are serialized to prevent OOM kills while zooming very large images.
+- Crop decoding now follows the detected image format instead of the file extension, fixing `.jpeg` files whose contents are actually PNG.
+
+### Security
+
+- Tile manifest and tile image endpoints enforce the same root/user and path checks as thumbnails, only serve local roots, and reject out-of-range tile coordinates.
+
 ## v0.4.0 - 2026-12-13
 
 ### Added

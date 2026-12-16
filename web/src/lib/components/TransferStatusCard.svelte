@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import FileTypeIcon from './FileTypeIcon.svelte';
   import { language, t } from '../i18n';
   import { uploadManager, type UploadItem } from '../uploads.svelte';
   import { progress, type TransferPhase, type TransportKind } from '../progress';
@@ -270,6 +271,19 @@
         <ul class="transfer-list">
           {#each items as item (item.id)}
             <li class={`transfer-row ${item.status}`} title={item.error || item.name}>
+              {#if item.preview}
+                <span class="transfer-thumb" aria-hidden="true">
+                  <span
+                    class="transfer-thumb-bg"
+                    style={`background-image:url("${item.preview.placeholder}")`}
+                  ></span>
+                  <img src={item.preview.thumbnail} alt="" loading="lazy" decoding="async" />
+                </span>
+              {:else}
+                <span class="transfer-thumb fallback" aria-hidden="true">
+                  <FileTypeIcon name={item.name} size={18} />
+                </span>
+              {/if}
               <span class="transfer-name">{item.name}</span>
               <span class="transfer-row-track" aria-hidden="true">
                 <span class="transfer-row-fill" style={`width:${itemPercentage(item)}%`}></span>
@@ -471,13 +485,46 @@
     display: grid;
     min-height: 44px;
     align-items: center;
-    grid-template-columns: minmax(0, 1fr) minmax(64px, 1.1fr) 8em 72px;
+    grid-template-columns: 38px minmax(0, 1fr) minmax(64px, 1.1fr) 8em 72px;
     gap: 8px;
     border-top: 1px solid var(--border);
   }
 
   .file-row {
     grid-template-columns: minmax(0, 1fr) minmax(64px, 1.1fr) 9em;
+  }
+
+  .transfer-thumb {
+    position: relative;
+    display: block;
+    width: 36px;
+    height: 36px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+  }
+
+  .transfer-thumb.fallback {
+    display: grid;
+    place-items: center;
+  }
+
+  .transfer-thumb-bg {
+    position: absolute;
+    inset: -8px;
+    background-position: center;
+    background-size: cover;
+    filter: blur(6px);
+    opacity: 0.8;
+  }
+
+  .transfer-thumb img {
+    position: relative;
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
   }
 
   .file-list {
@@ -543,7 +590,12 @@
     }
 
     .transfer-row {
-      grid-template-columns: minmax(0, 1fr) 72px 64px;
+      grid-template-columns: 34px minmax(0, 1fr) 72px 64px;
+    }
+
+    .transfer-thumb {
+      width: 32px;
+      height: 32px;
     }
 
     .transfer-row-track {

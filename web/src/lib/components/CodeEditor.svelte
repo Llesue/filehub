@@ -7,11 +7,15 @@
     filename = '',
     readonly = false,
     onchange,
+    gotoLine = null,
+    onCursorLineChange,
   }: {
     value: string;
     filename?: string;
     readonly?: boolean;
     onchange: (next: string) => void;
+    gotoLine?: { line: number; token: number } | null;
+    onCursorLineChange?: (line: number) => void;
   } = $props();
 
   let host: HTMLDivElement | null = $state(null);
@@ -22,6 +26,8 @@
   let makeReadOnlyExtensions:
     | ((locked: boolean) => import('@codemirror/state').Extension)
     | null = null;
+  let scrollIntoViewEffect: typeof import('@codemirror/view').EditorView.scrollIntoView | null =
+    null;
   let destroyed = false;
 
   async function loadLanguage(name: string): Promise<import('@codemirror/state').Extension | null> {
@@ -98,6 +104,7 @@
           indentOnInput,
           indentUnit,
         } = languageModule;
+        scrollIntoViewEffect = viewModule.EditorView.scrollIntoView;
         readOnlyCompartment = new Compartment();
         makeReadOnlyExtensions = (locked) => [
           EditorView.editable.of(!locked),
@@ -149,6 +156,10 @@
           EditorView.lineWrapping,
           EditorView.updateListener.of((update) => {
             if (update.docChanged) onchange(update.state.doc.toString());
+            if (update.docChanged || update.selectionSet) {
+              const head = update.state.selection.main.head;
+              onCursorLineChange?.(update.state.doc.lineAt(head).number - 1);
+            }
           }),
           EditorView.theme({
             '&': { height: '100%', backgroundColor: 'var(--surface)', color: 'var(--text)' },
@@ -181,6 +192,7 @@
           parent: host,
         });
         ready = true;
+        onCursorLineChange?.(0);
         requestAnimationFrame(() => view?.focus());
       } catch (error) {
         failed = true;
@@ -208,6 +220,21 @@
     view.dispatch({
       effects: readOnlyCompartment.reconfigure(makeReadOnlyExtensions(locked)),
     });
+  });
+
+  $effect(() => {
+    const target = gotoLine;
+    if (!target || !view) return;
+    const lineNumber = Math.max(1, Math.min(view.state.doc.lines, target.line + 1));
+    const line = view.state.doc.line(lineNumber);
+    view.dispatch({
+      selection: { anchor: line.from },
+      effects: scrollIntoViewEffect
+        ? scrollIntoViewEffect(line.from, { y: 'start', yMargin: 16 })
+        : [],
+      scrollIntoView: !scrollIntoViewEffect,
+    });
+    view.focus();
   });
 
   onDestroy(() => {

@@ -1,7 +1,6 @@
 <script lang="ts">
   /* global __APP_VERSION__ */
   import DOMPurify from 'dompurify';
-  import { marked } from 'marked';
   import { onMount, tick } from 'svelte';
   import { flip } from 'svelte/animate';
   import { cubicOut } from 'svelte/easing';
@@ -21,7 +20,14 @@
   import PropertiesDialog from './lib/components/PropertiesDialog.svelte';
   import RemoteMountDialog from './lib/components/RemoteMountDialog.svelte';
   import { remoteLatency } from './lib/remoteLatency.svelte';
-  import { resolveMarkdownImage } from './lib/markdown';
+  import {
+    extractMarkdownOutline,
+    type MarkdownHeading,
+    renderMarkdown,
+    resolveMarkdownTarget,
+    slugifyHeading,
+    toggleMarkdownTaskItem,
+  } from './lib/markdown';
   import ShareDialog from './lib/components/ShareDialog.svelte';
   import TransferDialog from './lib/components/TransferDialog.svelte';
   import AuthScreen from './lib/components/AuthScreen.svelte';
@@ -223,6 +229,7 @@
   let searchModified = $state('');
   let searchToken = 0;
   let editorOpen = $state(false);
+  let editorRootId = $state<number | null>(null);
   let editorName = $state('');
   let editorPath = $state('');
   let editorContent = $state('');
@@ -244,6 +251,14 @@
   let editorPreviewStale = $state(false);
   let previewTimer: ReturnType<typeof setTimeout> | null = null;
   let previewElement = $state<HTMLDivElement | null>(null);
+  let editorDocked = $state(false);
+  let editorOutlineOpen = $state(true);
+  let editorActiveHeadingId = $state<string | null>(null);
+  let editorCursorLine = $state(0);
+  let editorGotoLine = $state<{ line: number; token: number } | null>(null);
+  let editorGotoToken = 0;
+  let editorCodeMounted = $state(false);
+  let editorPreviewScrollTop = 0;
   let thumbVersions = $state<Record<string, number>>({});
   let thumbFailures = $state<Record<string, boolean>>({});
   let remoteEditors = $state<Record<string, Record<string, number>>>({});
@@ -328,7 +343,12 @@
   } | null>(null);
   let archiveTargets = $state<Entry[]>([]);
   let dirStatsOpen = $state(false);
-  let preview = $state<{ items: Entry[]; index: number } | null>(null);
+  let preview = $state<{
+    items: Entry[];
+    index: number;
+    rootId?: number;
+    basePath?: string;
+  } | null>(null);
   let properties = $state<{
     data: Awaited<ReturnType<typeof api.properties>> | null;
     loading: boolean;
@@ -340,6 +360,8 @@
     title: string;
     message: string;
     items?: { name: string; isDir: boolean }[];
+    confirmLabel?: string;
+    danger?: boolean;
     requireText: string | null;
     action: (value: string) => void;
   } | null>(null);
@@ -350,51 +372,385 @@
       editorPresenceKey !== '' &&
       Object.keys(remoteEditors[editorPresenceKey] ?? {}).length > 0,
   );
+  const CALLOUT_LABELS: Record<string, string> = {
+    note: '提示',
+    tip: '技巧',
+    important: '重要',
+    warning: '警告',
+    caution: '注意',
+    danger: '危险',
+  };
+
   function markdownPreviewHtml(source: string): string {
-    const html = String(marked.parse(source));
-    if (activeRootId === null || !isMarkdown(editorName)) return html;
-    const document = new DOMParser().parseFromString(html, 'text/html');
-    for (const image of document.querySelectorAll('img')) {
+    const html = renderMarkdown(source);
+    if (editorRootId === null || !isMarkdown(editorName)) return html;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+
+    const outline = extractMarkdownOutline(source);
+    const used = new Set(outline.map((heading) => heading.id));
+    let outlineIndex = 0;
+    for (const heading of Array.from(doc.querySelectorAll('h1,h2,h3,h4,h5,h6'))) {
+      const text = heading.textContent?.trim() ?? '';
+      const expected = outline[outlineIndex];
+      if (expected && expected.text === text) {
+        heading.id = expected.id;
+        outlineIndex += 1;
+      } else {
+        heading.id = slugifyHeading(text, used);
+      }
+    }
+
+    for (const callout of Array.from(doc.querySelectorAll('.callout'))) {
+      const type = callout.getAttribute('data-callout') ?? 'note';
+      const title = callout.querySelector('.callout-title');
+      if (title && !(title.textContent ?? '').trim()) {
+        title.textContent = t($language, CALLOUT_LABELS[type] ?? '提示');
+      }
+    }
+
+    for (const image of Array.from(doc.querySelectorAll('img'))) {
       const src = image.getAttribute('src');
       if (!src) continue;
-      const resolved = resolveMarkdownImage(src, activeRootId, editorPath);
-      if (resolved) image.setAttribute('src', resolved);
+      const target = resolveMarkdownTarget(src, editorRootId, editorPath);
+      if (!target) continue;
+      image.setAttribute('src', target.url);
+      image.setAttribute('data-fh-image-root', String(target.rootId));
+      image.setAttribute('data-fh-image-path', target.path);
     }
-    return document.body.innerHTML;
+
+    for (const link of Array.from(doc.querySelectorAll('a'))) {
+      const href = link.getAttribute('href');
+      if (!href || href.startsWith('#')) continue;
+      if (/^(https?:)?\/\//i.test(href) || /^[a-z][a-z0-9+.-]*:/i.test(href)) {
+        if (/^(https?:)?\/\//i.test(href)) {
+          link.setAttribute('target', '_blank');
+          link.setAttribute('rel', 'noopener noreferrer');
+        }
+        continue;
+      }
+      const target = resolveMarkdownTarget(href, editorRootId, editorPath);
+      if (!target) continue;
+      link.setAttribute('href', target.url);
+      link.setAttribute('data-fh-link-root', String(target.rootId));
+      link.setAttribute('data-fh-link-path', target.path);
+      if (target.directoryHint) link.setAttribute('data-fh-link-dir', '1');
+      if (target.hash) link.setAttribute('data-fh-link-hash', target.hash);
+    }
+
+    const editable = !editorReadOnly && !editorPreviewStale;
+    for (const checkbox of Array.from(doc.querySelectorAll('input[type="checkbox"]'))) {
+      if (!editable) continue;
+      checkbox.removeAttribute('disabled');
+      checkbox.setAttribute('title', t($language, '切换任务状态'));
+    }
+
+    return doc.body.innerHTML;
   }
 
   let previewHtml = $derived(
-    editorPreview ? DOMPurify.sanitize(markdownPreviewHtml(editorPreviewSource)) : '',
+    editorPreview
+      ? DOMPurify.sanitize(markdownPreviewHtml(editorPreviewSource), {
+          ADD_ATTR: ['target'],
+        })
+      : '',
   );
+
+  let editorOutline = $derived(
+    isMarkdown(editorName) ? extractMarkdownOutline(editorContent) : [],
+  );
+
+  $effect(() => {
+    if (!editorOpen || editorPreview || !isMarkdown(editorName)) return;
+    const outline = editorOutline;
+    const line = editorCursorLine;
+    let active = outline[0]?.id ?? null;
+    for (const heading of outline) {
+      if (heading.line <= line) active = heading.id;
+      else break;
+    }
+    if (editorActiveHeadingId !== active) editorActiveHeadingId = active;
+  });
+
+  function enhanceMarkdownCodeBlocks(element: HTMLElement): void {
+    for (const pre of Array.from(element.querySelectorAll('pre'))) {
+      if (pre.classList.contains('code-block')) continue;
+      const code = pre.querySelector('code');
+      if (!code) continue;
+      pre.classList.add('code-block');
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'code-copy';
+      copy.textContent = t($language, '复制');
+      copy.setAttribute('aria-label', t($language, '复制代码'));
+      pre.appendChild(copy);
+      const lines = (code.textContent ?? '').replace(/\n$/, '').split('\n').length;
+      if (lines > 0) {
+        const gutter = document.createElement('span');
+        gutter.className = 'code-line-numbers';
+        gutter.setAttribute('aria-hidden', 'true');
+        for (let line = 1; line <= lines; line += 1) {
+          const item = document.createElement('span');
+          item.textContent = String(line);
+          gutter.appendChild(item);
+        }
+        pre.appendChild(gutter);
+      }
+    }
+  }
+
+  async function copyMarkdownCode(button: HTMLButtonElement): Promise<void> {
+    const text = button.closest('pre')?.querySelector('code')?.textContent ?? '';
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(text);
+      button.textContent = t($language, '已复制');
+    } catch {
+      button.textContent = t($language, '复制失败');
+    }
+    window.setTimeout(() => {
+      if (button.isConnected) button.textContent = t($language, '复制');
+    }, 1500);
+  }
+
+  function handleMarkdownTaskClick(event: MouseEvent, checkbox: HTMLInputElement): void {
+    if (editorReadOnly || editorPreviewStale || editorSaving) {
+      event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    const element = previewElement;
+    if (!element) return;
+    const checkboxes = Array.from(element.querySelectorAll('input[type="checkbox"]'));
+    const index = checkboxes.indexOf(checkbox);
+    if (index < 0) return;
+    const next = toggleMarkdownTaskItem(editorContent, index);
+    if (next === null) return;
+    editorContent = next;
+    if (!editorPreviewStale) editorPreviewSource = next;
+    void saveEditor({ closeAfter: false });
+  }
+
+  function openMarkdownImage(image: HTMLImageElement): void {
+    if (editorRootId === null) return;
+    const path = image.dataset.fhImagePath ?? '';
+    const rootId = Number(image.dataset.fhImageRoot ?? editorRootId);
+    if (!path || rootId !== editorRootId) return;
+    const name = path.split('/').pop() ?? '';
+    if (!name) return;
+    const basePath = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+    const entry: Entry = {
+      name,
+      is_dir: false,
+      is_symlink: false,
+      size: 0,
+      modified: 0,
+      created_at: 0,
+      mime_type: '',
+      has_preview: true,
+    };
+    preview = { items: [entry], index: 0, rootId, basePath };
+  }
+
+  function leaveEditorThen(action: () => void, titleKey = '关闭编辑器'): void {
+    if (editorSaving) return;
+    if (editorDirty && !editorReadOnly) {
+      confirmState = {
+        title: t($language, titleKey),
+        message: t($language, '有未保存修改，确定离开？'),
+        confirmLabel: t($language, '离开'),
+        danger: false,
+        requireText: null,
+        action: () => {
+          confirmState = null;
+          closeEditor(true);
+          action();
+        },
+      };
+      return;
+    }
+    closeEditor(true);
+    action();
+  }
+
+  async function openMarkdownTarget(
+    rootId: number,
+    path: string,
+    directoryHint: boolean,
+  ): Promise<void> {
+    if (activeRootId === null && editorRootId === null) return;
+    let isDirectory = directoryHint;
+    if (!isDirectory) {
+      try {
+        const info = await api.properties(rootId, path);
+        isDirectory = info.is_dir;
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          handleFilesError(error);
+          return;
+        }
+        if (error instanceof ApiError && (error.status === 404 || error.status === 400)) {
+          showToast(t($language, '文件可能已被移动或删除'));
+          return;
+        }
+        handleFilesError(error);
+        return;
+      }
+    }
+    leaveEditorThen(() => {
+      if (isDirectory) {
+        activeRootId = rootId;
+        currentPath = path;
+        pushAppHistory();
+        void loadList(rootId, path);
+        return;
+      }
+      const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+      const name = path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path;
+      activeRootId = rootId;
+      currentPath = parent;
+      pushAppHistory();
+      void (async () => {
+        const loaded = await loadList(rootId, parent, name);
+        if (!loaded) {
+          showToast(t($language, '文件可能已被移动或删除'));
+          return;
+        }
+        const entry = entries.find((item) => item.name === name);
+        if (entry) {
+          await openEntry(entry);
+        } else {
+          showToast(t($language, '文件可能已被移动或删除'));
+        }
+      })();
+    }, '打开链接');
+  }
+
+  function handleMarkdownPreviewClick(event: MouseEvent): void {
+    const element = event.target instanceof Element ? event.target : null;
+    if (!element) return;
+    const copyButton = element.closest<HTMLButtonElement>('.code-copy');
+    if (copyButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      void copyMarkdownCode(copyButton);
+      return;
+    }
+    const checkbox = element.closest<HTMLInputElement>('input[type="checkbox"]');
+    if (checkbox) {
+      handleMarkdownTaskClick(event, checkbox);
+      return;
+    }
+    const image = element.closest<HTMLImageElement>('img[data-fh-image-root]');
+    if (image) {
+      event.preventDefault();
+      openMarkdownImage(image);
+      return;
+    }
+    const link = element.closest<HTMLAnchorElement>('a[data-fh-link-root]');
+    if (!link) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const rootId = Number(link.dataset.fhLinkRoot);
+    const path = link.dataset.fhLinkPath ?? '';
+    if (!Number.isFinite(rootId) || !path) return;
+    void openMarkdownTarget(rootId, path, link.dataset.fhLinkDir === '1');
+  }
+
+  function updatePreviewActiveHeading(): void {
+    const element = previewElement;
+    if (!element) return;
+    editorPreviewScrollTop = element.scrollTop;
+    const headings = Array.from(
+      element.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6'),
+    );
+    if (headings.length === 0) {
+      editorActiveHeadingId = null;
+      return;
+    }
+    const scrollable = element.scrollHeight > element.clientHeight + 4;
+    if (scrollable && element.scrollHeight - element.clientHeight - element.scrollTop <= 4) {
+      editorActiveHeadingId = headings[headings.length - 1]?.id ?? null;
+      return;
+    }
+    const threshold = element.getBoundingClientRect().top + 24;
+    let active = headings[0]?.id ?? null;
+    for (const heading of headings) {
+      if (heading.getBoundingClientRect().top <= threshold) active = heading.id || null;
+      else break;
+    }
+    editorActiveHeadingId = active;
+  }
+
+  function handleEditorCursorLine(line: number): void {
+    editorCursorLine = line;
+    if (editorOutline.length === 0) {
+      editorActiveHeadingId = null;
+      return;
+    }
+    let active = editorOutline[0]?.id ?? null;
+    for (const heading of editorOutline) {
+      if (heading.line <= line) active = heading.id;
+      else break;
+    }
+    editorActiveHeadingId = active;
+  }
+
+  function jumpToEditorHeading(heading: MarkdownHeading): void {
+    editorActiveHeadingId = heading.id;
+    if (editorPreview) {
+      const target = previewElement?.querySelector<HTMLElement>(`#${CSS.escape(heading.id)}`);
+      target?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      return;
+    }
+    editorGotoLine = { line: heading.line, token: ++editorGotoToken };
+  }
+
+  function toggleEditorDocked(): void {
+    if (!isMarkdown(editorName)) return;
+    editorDocked = !editorDocked;
+    if (editorDocked) {
+      editorOutlineOpen = typeof window === 'undefined' ? true : window.innerWidth > 900;
+    }
+  }
 
   $effect(() => {
     const html = previewHtml;
     const element = previewElement;
     if (!editorPreview || !html || !element) return;
     let cancelled = false;
-    void Promise.all([
-      import('prismjs'),
-      import('prismjs/components/prism-javascript'),
-      import('prismjs/components/prism-typescript'),
-      import('prismjs/components/prism-json'),
-      import('prismjs/components/prism-python'),
-      import('prismjs/components/prism-rust'),
-      import('prismjs/components/prism-bash'),
-      import('prismjs/components/prism-markup'),
-      import('prismjs/components/prism-css'),
-      import('prismjs/components/prism-markdown'),
-      import('prismjs/components/prism-yaml'),
-      import('prismjs/components/prism-sql'),
-    ])
-      .then(([module]) => {
+    const enhance = (): void => {
+      if (cancelled) return;
+      if (element.scrollTop !== editorPreviewScrollTop) {
+        element.scrollTop = editorPreviewScrollTop;
+      }
+      enhanceMarkdownCodeBlocks(element);
+      requestAnimationFrame(updatePreviewActiveHeading);
+    };
+    void import('prismjs')
+      .then(async ({ default: Prism }) => {
         if (cancelled) return;
-        const Prism = module.default;
+        await Promise.all([
+          import('prismjs/components/prism-javascript'),
+          import('prismjs/components/prism-typescript'),
+          import('prismjs/components/prism-json'),
+          import('prismjs/components/prism-python'),
+          import('prismjs/components/prism-rust'),
+          import('prismjs/components/prism-bash'),
+          import('prismjs/components/prism-markup'),
+          import('prismjs/components/prism-css'),
+          import('prismjs/components/prism-markdown'),
+          import('prismjs/components/prism-yaml'),
+          import('prismjs/components/prism-sql'),
+        ]);
+        if (cancelled) return;
         for (const code of element.querySelectorAll('pre code')) {
           Prism.highlightElement(code);
         }
+        enhance();
       })
       .catch((error) => {
         console.warn('Prism failed to load', error);
+        enhance();
       });
     return () => {
       cancelled = true;
@@ -471,8 +827,14 @@
 
   function toggleEditorPreview(): void {
     if (editorReadOnly) return;
+    if (editorPreview) {
+      editorPreviewScrollTop = previewElement?.scrollTop ?? editorPreviewScrollTop;
+    }
     editorPreview = !editorPreview;
-    if (!editorPreview) return;
+    if (!editorPreview) {
+      editorCodeMounted = true;
+      return;
+    }
     if (editorContent.length > LIVE_PREVIEW_LIMIT) {
       editorPreviewSource = '';
       editorPreviewStale = true;
@@ -1508,17 +1870,31 @@
 
   function setAppView(next: AppView): void {
     if (appView === next) return;
-    appView = next;
-    pushAppHistory();
+    const apply = () => {
+      appView = next;
+      pushAppHistory();
+    };
+    if (editorOpen) {
+      leaveEditorThen(apply);
+      return;
+    }
+    apply();
   }
 
   function switchRoot(rootId: number): void {
-    if (searchActive) exitSearch();
-    appView = 'files';
-    activeRootId = rootId;
-    currentPath = '';
-    pushAppHistory();
-    void loadList(rootId, '');
+    const apply = () => {
+      if (searchActive) exitSearch();
+      appView = 'files';
+      activeRootId = rootId;
+      currentPath = '';
+      pushAppHistory();
+      void loadList(rootId, '');
+    };
+    if (editorOpen) {
+      leaveEditorThen(apply);
+      return;
+    }
+    apply();
   }
 
   function closeTopOverlay(skipPreview = false): boolean {
@@ -2834,6 +3210,8 @@
         title: t($language, '永久删除'),
         message: t($language, '以下文件将被永久删除：'),
         items: items.map((item) => ({ name: item.name, isDir: item.is_dir })),
+        confirmLabel: t($language, '删除'),
+        danger: true,
         requireText: needsCode ? preview.confirm_code : null,
         action: (value) => {
           void (async () => {
@@ -3209,36 +3587,43 @@
     const root = entry.rootId ?? activeRootId;
     if (root === null) return;
 
-    searchActive = false;
-    searchLoading = false;
-    searchLoadingMore = false;
-    searchNextCursor = null;
-    searchQuery = '';
-    searchResults = [];
+    const apply = () => {
+      searchActive = false;
+      searchLoading = false;
+      searchLoadingMore = false;
+      searchNextCursor = null;
+      searchQuery = '';
+      searchResults = [];
 
-    activeRootId = root;
-    if (entry.is_dir) {
-      void loadList(root, entry.path);
-    } else {
-      const parent = entry.path.includes('/')
-        ? entry.path.slice(0, entry.path.lastIndexOf('/'))
-        : '';
-      void (async () => {
-        const located = await loadList(root, parent, entry.name);
-        if (!located) {
-          showToast(t($language, '文件可能已被移动或删除，已刷新目录'));
-          void api.index(root, parent, false, csrf).catch((error) => {
-            console.warn('failed to refresh directory index', error);
-          });
-          await loadList(root, parent);
-          return;
-        }
-        selected = [entry.name];
-        selectionAnchor = entry.name;
-        await tick();
-        await scrollEntryIntoView(entry.name);
-      })();
+      activeRootId = root;
+      if (entry.is_dir) {
+        void loadList(root, entry.path);
+      } else {
+        const parent = entry.path.includes('/')
+          ? entry.path.slice(0, entry.path.lastIndexOf('/'))
+          : '';
+        void (async () => {
+          const located = await loadList(root, parent, entry.name);
+          if (!located) {
+            showToast(t($language, '文件可能已被移动或删除，已刷新目录'));
+            void api.index(root, parent, false, csrf).catch((error) => {
+              console.warn('failed to refresh directory index', error);
+            });
+            await loadList(root, parent);
+            return;
+          }
+          selected = [entry.name];
+          selectionAnchor = entry.name;
+          await tick();
+          await scrollEntryIntoView(entry.name);
+        })();
+      }
+    };
+    if (editorOpen) {
+      leaveEditorThen(apply);
+      return;
     }
+    apply();
   }
 
   async function scrollEntryIntoView(name: string): Promise<void> {
@@ -3814,10 +4199,20 @@
     void openEntry(entry);
   }
 
+  function previewBasePath(): string {
+    return preview?.basePath ?? currentPath;
+  }
+
+  function previewRootId(): number | null {
+    return preview?.rootId ?? activeRootId;
+  }
+
   function closePreview(): void {
-    const entry = preview ? preview.items[preview.index] : undefined;
-    if (entry && activeRootId !== null) {
-      cancelThumbScope(activeRootId, joinPath(currentPath, entry.name), 'file');
+    const current = preview;
+    const entry = current ? current.items[current.index] : undefined;
+    const root = current ? (current.rootId ?? activeRootId) : activeRootId;
+    if (entry && root !== null) {
+      cancelThumbScope(root, joinPath(current?.basePath ?? currentPath, entry.name), 'file');
     }
     preview = null;
   }
@@ -3831,8 +4226,9 @@
     }
     if (next >= preview.items.length) return;
     const previous = preview.items[preview.index];
-    if (previous && activeRootId !== null) {
-      cancelThumbScope(activeRootId, joinPath(currentPath, previous.name), 'file');
+    const root = preview.rootId ?? activeRootId;
+    if (previous && root !== null) {
+      cancelThumbScope(root, joinPath(preview.basePath ?? currentPath, previous.name), 'file');
     }
     preview = { ...preview, index: next };
   }
@@ -4620,6 +5016,8 @@
     confirmState = {
       title: t($language, '文件已存在'),
       message: t($language, '当前目录已有同名文件。上传会覆盖它们，继续吗？'),
+      confirmLabel: t($language, '覆盖'),
+      danger: true,
       requireText: null,
       action: () => {
         confirmState = null;
@@ -4754,6 +5152,8 @@
         title: t($language, '永久删除'),
         message: t($language, '以下文件将被永久删除：'),
         items: items.map((entry) => ({ name: entry.name, isDir: entry.is_dir })),
+        confirmLabel: t($language, '删除'),
+        danger: true,
         requireText: needsCode ? result.confirm_code : null,
         action: (value) => {
           void (async () => {
@@ -4961,6 +5361,8 @@
       confirmState = {
         title: t($language, '关闭编辑器'),
         message: t($language, '有未保存修改，确定关闭？'),
+        confirmLabel: t($language, '关闭'),
+        danger: false,
         requireText: null,
         action: () => {
           confirmState = null;
@@ -4976,14 +5378,23 @@
     }
     editorPreviewSource = '';
     editorPreviewStale = false;
+    editorCodeMounted = false;
+    editorPreviewScrollTop = 0;
     editorOpen = false;
+    editorRootId = null;
+    editorDocked = false;
+    editorOutlineOpen = true;
+    editorActiveHeadingId = null;
+    editorCursorLine = 0;
+    editorGotoLine = null;
   }
 
   async function openEditor(entry: Entry): Promise<void> {
     if (activeRootId === null) return;
+    const rootId = activeRootId;
     const path = joinPath(currentPath, entry.name);
     try {
-      const probe = await api.probeFile(activeRootId, path);
+      const probe = await api.probeFile(rootId, path);
       if (!probe.is_text) {
         const tooLarge = probe.reason === 'too_large';
         showNoticeAction(
@@ -4997,7 +5408,8 @@
         );
         return;
       }
-      const file = await api.getFile(activeRootId, path);
+      const file = await api.getFile(rootId, path);
+      editorRootId = rootId;
       editorName = entry.name;
       editorPath = path;
       editorContent = file.content;
@@ -5022,8 +5434,15 @@
         editorReadOnly = true;
         editorReadOnlyReason = 'lossy';
       }
+      editorDocked = false;
+      editorOutlineOpen = true;
+      editorActiveHeadingId = null;
+      editorCursorLine = 0;
+      editorGotoLine = null;
+      editorCodeMounted = !editorPreview;
+      editorPreviewScrollTop = 0;
       editorOpen = true;
-      if (!editorReadOnly) beginEditPresence(activeRootId, path);
+      if (!editorReadOnly) beginEditPresence(rootId, path);
     } catch (error) {
       if (error instanceof ApiError && (error.status === 400 || error.status === 415)) {
         showUnsupported(entry);
@@ -5063,16 +5482,17 @@
   }
 
   async function reloadEditorEncoding(encoding: string): Promise<void> {
-    if (activeRootId === null || !editorOpen) return;
+    const rootId = editorRootId;
+    if (rootId === null || !editorOpen) return;
     try {
       const file = await api.getFile(
-        activeRootId,
+        rootId,
         editorPath,
         encoding === 'auto' ? undefined : encoding,
       );
       applyEditorFile(file);
       if (editorReadOnly) endEditPresence();
-      else beginEditPresence(activeRootId, editorPath);
+      else beginEditPresence(rootId, editorPath);
     } catch (error) {
       showNotice(error instanceof Error ? error.message : t($language, '读取文件失败'));
     }
@@ -5084,6 +5504,8 @@
       confirmState = {
         title: t($language, '切换编码'),
         message: t($language, '有未保存修改，切换编码会丢弃，确定？'),
+        confirmLabel: t($language, '切换'),
+        danger: true,
         requireText: null,
         action: () => {
           confirmState = null;
@@ -5111,14 +5533,15 @@
     closeAfter?: boolean;
     prompted?: boolean;
   } = {}): Promise<void> {
-    if (activeRootId === null || !editorOpen || editorReadOnly || currentReadOnly) return;
+    const rootId = editorRootId;
+    if (rootId === null || !editorOpen || editorReadOnly) return;
     if (editorSaving) return;
     const snapshot = editorContent;
     editorSaving = true;
     editorError = '';
     try {
       const saved = await api.saveFile(
-        activeRootId,
+        rootId,
         editorPath,
         contentForSave(snapshot),
         editorEtag,
@@ -5139,12 +5562,14 @@
         }
       }
       clearDirSizeCache();
-      await loadList(activeRootId, currentPath);
+      if (activeRootId === rootId) await loadList(rootId, currentPath);
     } catch (error) {
       if (error instanceof ApiError && error.status === 412 && !auto && !prompted) {
         confirmState = {
           title: t($language, '文件已被修改'),
           message: t($language, '文件已被其他操作修改。要用当前内容覆盖吗？'),
+          confirmLabel: t($language, '覆盖'),
+          danger: true,
           requireText: null,
           action: () => {
             confirmState = null;
@@ -5170,6 +5595,8 @@
           confirmState = {
             title: t($language, '无法用当前编码保存'),
             message: t($language, '当前编码无法表示部分字符，改为 UTF-8 保存？'),
+            confirmLabel: t($language, '继续'),
+            danger: false,
             requireText: null,
             action: () => {
               confirmState = null;
@@ -5376,7 +5803,13 @@
             bind:query={searchQuery}
             bind:input={searchInput}
             disabled={!remoteCan('search')}
-            onsubmit={submitSearch}
+            onsubmit={() => {
+              if (editorOpen) {
+                leaveEditorThen(() => submitSearch());
+                return;
+              }
+              submitSearch();
+            }}
             oninput={handleSearchInput}
           />
         {/if}
@@ -6742,8 +7175,8 @@
       title={confirmState.title}
       message={confirmState.message}
       items={confirmState.items}
-      confirmLabel={t($language, '删除')}
-      danger
+      confirmLabel={confirmState.confirmLabel ?? t($language, '确认')}
+      danger={confirmState.danger ?? false}
       requireText={confirmState.requireText}
       onConfirm={(value) => {
         const action = confirmState?.action;
@@ -6769,37 +7202,40 @@
     }}
   />
 
-  {#if preview && activeRootId !== null}
+  {#if preview && previewRootId() !== null}
+    {@const previewRoot = previewRootId() ?? 0}
+    {@const markdownPreview = preview.basePath !== undefined}
     {#await import('./lib/components/PreviewModal.svelte') then module}
       {@const PreviewModal = module.default}
       <PreviewModal
-        root={activeRootId}
-        {currentPath}
+        root={previewRoot}
+        currentPath={previewBasePath()}
         items={preview.items}
         index={preview.index}
         {csrf}
         onClose={closePreview}
         onIndexChange={(index) => {
           const previous = preview ? preview.items[preview.index] : undefined;
-          if (previous && activeRootId !== null) {
-            cancelThumbScope(activeRootId, joinPath(currentPath, previous.name), 'file');
+          const root = previewRootId();
+          if (previous && root !== null) {
+            cancelThumbScope(root, joinPath(previewBasePath(), previous.name), 'file');
           }
           preview = preview ? { ...preview, index } : null;
         }}
         previewEdge={systemFeatures.preview_edge ?? 2048}
-        onEditSource={currentReadOnly
+        onEditSource={markdownPreview || currentReadOnly
           ? undefined
           : (entry) => {
               closePreview();
               void openEditor(entry);
             }}
-        onShare={sharePreviewEntry}
-        onDelete={deletePreviewEntry}
+        onShare={markdownPreview ? undefined : sharePreviewEntry}
+        onDelete={markdownPreview ? undefined : deletePreviewEntry}
         onMouseSideButton={suppressMouseHistoryNavigation}
-        canShare={activeRoot?.kind !== 'remote' || remoteShareAllowed}
-        canDelete={!currentReadOnly && remoteCan('delete')}
-        canRotate={!currentReadOnly && activeRoot?.kind !== 'remote'}
-        canCrop={activeRoot?.kind !== 'remote'}
+        canShare={!markdownPreview && (activeRoot?.kind !== 'remote' || remoteShareAllowed)}
+        canDelete={!markdownPreview && !currentReadOnly && remoteCan('delete')}
+        canRotate={!markdownPreview && !currentReadOnly && activeRoot?.kind !== 'remote'}
+        canCrop={!markdownPreview && activeRoot?.kind !== 'remote'}
         autoPanorama={systemFeatures.auto_panorama ?? true}
       />
     {/await}
@@ -6938,20 +7374,25 @@
   {#if editorOpen}
     <div
       class="editor-overlay"
+      class:docked={editorDocked}
       role="presentation"
       onpointerdown={(event) => (editorOverlayPressed = event.target === event.currentTarget)}
       onclick={(event) => {
-        if (editorOverlayPressed && event.target === event.currentTarget) closeEditor();
+        if (!editorDocked && editorOverlayPressed && event.target === event.currentTarget) {
+          closeEditor();
+        }
         editorOverlayPressed = false;
       }}
     >
       <dialog
         open
         class="editor-panel"
+        class:docked={editorDocked}
         aria-labelledby="editor-title"
         onclick={(event) => event.stopPropagation()}
       >
         <header class="editor-header">
+          <div class="editor-header-inner">
           <strong id="editor-title">{editorName}</strong>
           {#if editorReadOnly}
             <span
@@ -6982,6 +7423,28 @@
                 {editorPreview ? t($language, '编辑') : t($language, '预览')}
               </button>
             {/if}
+            {#if isMarkdown(editorName)}
+              <button
+                type="button"
+                class="ghost"
+                title={editorDocked ? t($language, '还原为弹窗') : t($language, '停靠到主区域')}
+                aria-pressed={editorDocked}
+                onclick={() => toggleEditorDocked()}
+              >
+                {editorDocked ? t($language, '还原') : t($language, '停靠')}
+              </button>
+              {#if editorDocked}
+                <button
+                  type="button"
+                  class="ghost outline-toggle"
+                  aria-expanded={editorOutlineOpen}
+                  title={editorOutlineOpen ? t($language, '隐藏大纲') : t($language, '显示大纲')}
+                  onclick={() => (editorOutlineOpen = !editorOutlineOpen)}
+                >
+                  {t($language, '大纲')}
+                </button>
+              {/if}
+            {/if}
             <button
               type="button"
               class="icon-button"
@@ -6991,40 +7454,85 @@
               <Icon name="close" size={18} />
             </button>
           </div>
+          </div>
         </header>
 
-        {#if editorPreview}
-          {#if editorPreviewStale}
-            <div class="preview-stale" role="status">
-              <span>{t($language, '文档较大，已暂停实时预览')}</span>
-              <button type="button" class="ghost" onclick={refreshEditorPreview}>
-                {t($language, '刷新预览')}
-              </button>
+        <div class="editor-layout">
+          <div class="editor-main">
+            {#if editorPreview}
+              {#if editorPreviewStale}
+                <div class="preview-stale" role="status">
+                  <span>{t($language, '文档较大，已暂停实时预览')}</span>
+                  <button type="button" class="ghost" onclick={refreshEditorPreview}>
+                    {t($language, '刷新预览')}
+                  </button>
+                </div>
+              {/if}
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                class="markdown-preview"
+                bind:this={previewElement}
+                onclick={handleMarkdownPreviewClick}
+                onscroll={updatePreviewActiveHeading}
+              >
+                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                {@html previewHtml}
+              </div>
+            {/if}
+            <div class="editor-body" class:view-hidden={editorPreview}>
+              {#if editorCodeMounted}
+                {#await import('./lib/components/CodeEditor.svelte') then module}
+                  {@const CodeEditor = module.default}
+                  <CodeEditor
+                    value={editorContent}
+                    filename={editorName}
+                    readonly={editorReadOnly}
+                    gotoLine={editorGotoLine}
+                    onCursorLineChange={handleEditorCursorLine}
+                    onchange={(next) => (editorContent = next)}
+                  />
+                {/await}
+              {/if}
             </div>
-          {/if}
-          <div class="markdown-preview" bind:this={previewElement}>
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html previewHtml}
-          </div>
-        {:else}
-          <div class="editor-body">
-            {#await import('./lib/components/CodeEditor.svelte') then module}
-              {@const CodeEditor = module.default}
-              <CodeEditor
-                value={editorContent}
-                filename={editorName}
-                readonly={editorReadOnly}
-                onchange={(next) => (editorContent = next)}
-              />
-            {/await}
-          </div>
-        {/if}
 
-        {#if editorError}
-          <p class="editor-error" role="alert">{editorError}</p>
-        {/if}
+            {#if editorError}
+              <p class="editor-error" role="alert">{editorError}</p>
+            {/if}
+          </div>
+
+          {#if editorDocked && isMarkdown(editorName) && editorOutlineOpen}
+            <button
+              type="button"
+              class="editor-outline-scrim"
+              aria-label={t($language, '关闭大纲')}
+              onclick={() => (editorOutlineOpen = false)}
+            ></button>
+            <aside class="editor-outline" aria-label={t($language, '大纲')}>
+              {#if editorOutline.length === 0}
+                <p class="editor-outline-empty">{t($language, '暂无标题')}</p>
+              {:else}
+                <nav class="editor-outline-list" aria-label={t($language, '大纲')}>
+                  {#each editorOutline as heading (heading.id)}
+                    <button
+                      type="button"
+                      class="editor-outline-item"
+                      class:active={editorActiveHeadingId === heading.id}
+                      style={`padding-left:${12 + (heading.level - 1) * 12}px`}
+                      title={heading.text}
+                      onclick={() => jumpToEditorHeading(heading)}
+                    >
+                      {heading.text}
+                    </button>
+                  {/each}
+                </nav>
+              {/if}
+            </aside>
+          {/if}
+        </div>
 
         <footer class="editor-footer">
+          <div class="editor-footer-inner">
           <span>
             {#if editorReadOnly}
               {t($language, '只读')} ·
@@ -7052,7 +7560,7 @@
               · {t($language, '原文件混合换行，保存后统一为 LF')}
             {/if}
           </span>
-          <div>
+          <div class="editor-footer-actions">
             <button type="button" class="ghost" onclick={() => closeEditor()}
               >{editorReadOnly ? t($language, '关闭') : t($language, '取消')}</button
             >
@@ -7068,6 +7576,7 @@
                 {editorSaving ? t($language, '保存中…') : t($language, '保存')}
               </button>
             {/if}
+          </div>
           </div>
         </footer>
       </dialog>
@@ -8223,6 +8732,14 @@
     background: var(--scrim);
   }
 
+  .editor-overlay.docked {
+    top: calc(var(--topbar-height) + env(safe-area-inset-top, 0px));
+    left: var(--sidebar-width);
+    display: block;
+    padding: 0;
+    background: transparent;
+  }
+
   .editor-panel {
     display: flex;
     width: min(900px, 100%);
@@ -8235,15 +8752,64 @@
     box-shadow: var(--shadow-2);
   }
 
+  .editor-panel.docked {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  .editor-panel.docked .editor-layout {
+    width: 100%;
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 0 20px;
+    gap: 24px;
+  }
+
+  .editor-panel.docked .editor-header-inner,
+  .editor-panel.docked .editor-footer-inner {
+    max-width: 1180px;
+    padding: 0 20px;
+  }
+
+  .editor-layout {
+    position: relative;
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    overflow: hidden;
+  }
+
+  .editor-main {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+  }
+
   .editor-header,
   .editor-footer {
     display: flex;
     align-items: center;
+    justify-content: center;
+    min-height: 52px;
+    padding: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .editor-header-inner,
+  .editor-footer-inner {
+    display: flex;
+    align-items: center;
     justify-content: space-between;
     gap: 10px;
-    min-height: 52px;
+    width: 100%;
+    min-width: 0;
     padding: 0 14px;
-    border-bottom: 1px solid var(--border);
   }
 
   .editor-footer {
@@ -8271,7 +8837,7 @@
   }
 
   .editor-actions,
-  .editor-footer > div {
+  .editor-footer-actions {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -8281,6 +8847,70 @@
     display: flex;
     min-height: 0;
     flex: 1;
+  }
+
+  .editor-body.view-hidden {
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .editor-outline {
+    display: flex;
+    width: 240px;
+    min-height: 0;
+    flex: 0 0 240px;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--surface);
+  }
+
+  .editor-outline-list {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+    overflow-y: auto;
+    padding: 14px 0 6px;
+  }
+
+  .editor-outline-item {
+    display: block;
+    width: 100%;
+    overflow: hidden;
+    padding: 5px 12px;
+    border: 0;
+    background: transparent;
+    color: var(--text-2);
+    font-size: var(--fs-13);
+    line-height: 1.45;
+    text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .editor-outline-item:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+
+  .editor-outline-item.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .editor-outline-empty {
+    margin: 0;
+    padding: 14px;
+    color: var(--text-3);
+    font-size: var(--fs-12);
+  }
+
+  .editor-outline-scrim,
+  .outline-toggle {
+    display: none;
   }
 
   .editor-readonly {
@@ -8334,8 +8964,130 @@
     padding: 12px;
   }
 
+  .markdown-preview :global(pre.code-block) {
+    position: relative;
+    padding: 12px 44px 12px 48px;
+    font-size: var(--fs-13);
+    line-height: 1.55;
+  }
+
+  .markdown-preview :global(pre.code-block code) {
+    font-size: inherit;
+    line-height: inherit;
+  }
+
+  .markdown-preview :global(.code-line-numbers) {
+    position: absolute;
+    top: 12px;
+    left: 0;
+    display: flex;
+    width: 36px;
+    flex-direction: column;
+    color: var(--text-3);
+    font-family: var(--font-mono);
+    font-size: inherit;
+    line-height: inherit;
+    text-align: right;
+    user-select: none;
+    pointer-events: none;
+  }
+
+  .markdown-preview :global(.code-line-numbers span) {
+    padding-right: 6px;
+    line-height: inherit;
+  }
+
+  .markdown-preview :global(.code-copy) {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 1;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text-2);
+    font-size: var(--fs-12);
+    cursor: pointer;
+  }
+
+  .markdown-preview :global(.code-copy:hover) {
+    background: var(--hover);
+    color: var(--text);
+  }
+
   .markdown-preview :global(a) {
     color: var(--accent-text);
+  }
+
+  .markdown-preview :global(li > input[type='checkbox']) {
+    accent-color: var(--accent);
+  }
+
+  .markdown-preview :global(li > input[type='checkbox']:not(:disabled)) {
+    cursor: pointer;
+  }
+
+  .markdown-preview :global(img[data-fh-image-root]) {
+    cursor: zoom-in;
+  }
+
+  .markdown-preview :global(.callout) {
+    --callout-color: var(--accent);
+    margin: 0 0 14px;
+    padding: 10px 12px;
+    border-left: 3px solid var(--callout-color);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--callout-color) 9%, var(--surface));
+  }
+
+  .markdown-preview :global(.callout-tip) {
+    --callout-color: var(--success);
+  }
+
+  .markdown-preview :global(.callout-important) {
+    --callout-color: var(--file-image);
+  }
+
+  .markdown-preview :global(.callout-warning) {
+    --callout-color: var(--warning);
+  }
+
+  .markdown-preview :global(.callout-caution) {
+    --callout-color: var(--file-video);
+  }
+
+  .markdown-preview :global(.callout-danger) {
+    --callout-color: var(--danger);
+  }
+
+  .markdown-preview :global(.callout-title) {
+    margin-bottom: 6px;
+    color: var(--callout-color);
+    font-size: var(--fs-14);
+    font-weight: 600;
+  }
+
+  .markdown-preview :global(.callout-body > :last-child) {
+    margin-bottom: 0;
+  }
+
+  .markdown-preview :global(mark) {
+    padding: 0 2px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--warning) 32%, transparent);
+    color: inherit;
+  }
+
+  .markdown-preview :global(ins) {
+    text-decoration-color: var(--success);
+  }
+
+  .markdown-preview :global(sup),
+  .markdown-preview :global(sub) {
+    font-size: 0.75em;
+    line-height: 0;
   }
 
   .markdown-preview :global(p),
@@ -8561,9 +9313,67 @@
     }
   }
 
+  @media (max-width: 1200px) and (min-width: 901px) {
+    .editor-panel.docked .editor-layout {
+      padding: 0 16px;
+      gap: 16px;
+    }
+
+    .editor-panel.docked .editor-header-inner,
+    .editor-panel.docked .editor-footer-inner {
+      padding: 0 16px;
+    }
+
+    .editor-panel.docked .editor-outline {
+      width: 200px;
+      flex-basis: 200px;
+    }
+  }
+
   @media (max-width: 900px) {
     .workspace {
       grid-template-columns: 1fr;
+    }
+
+    .editor-overlay.docked {
+      left: 0;
+    }
+
+    .editor-panel.docked .editor-layout {
+      max-width: none;
+      padding: 0;
+      gap: 0;
+    }
+
+    .editor-panel.docked .editor-header-inner,
+    .editor-panel.docked .editor-footer-inner {
+      max-width: none;
+      padding: 0 14px;
+    }
+
+    .outline-toggle {
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .editor-outline-scrim {
+      position: absolute;
+      inset: 0;
+      z-index: 4;
+      display: block;
+      border: 0;
+      background: var(--scrim);
+    }
+
+    .editor-outline {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 5;
+      width: min(280px, 84%);
+      flex: none;
+      box-shadow: var(--shadow-2);
     }
 
     .sidebar {

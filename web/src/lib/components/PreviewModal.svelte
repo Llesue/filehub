@@ -9,6 +9,8 @@
   import PanoramaViewer from './PanoramaViewer.svelte';
   import PreviewLoadMark from './PreviewLoadMark.svelte';
   import TileCacheNotice from './TileCacheNotice.svelte';
+  import { TileCompositor, type TileManifestData } from '../gpu/tiles';
+  import { webGpuAllowed } from '../gpu/device';
   import { createLoadTracker } from '../loading.svelte';
   import { language, t } from '../i18n';
   import { classifyFile } from '../fileKind';
@@ -76,6 +78,12 @@
   let tilePollDone = false;
   let tilePollTimer: ReturnType<typeof setTimeout> | null = null;
   let tilePollToken = 0;
+  let tileCanvas = $state<HTMLCanvasElement | null>(null);
+  let tilesActive = $state(false);
+  let tileRenderActive = $state(false);
+  let tileCompositor: TileCompositor | null = null;
+  let tileActivationToken = 0;
+  let tileRenderFrame = 0;
   let page = $state(0);
   let pageCount = $state(0);
   const PREVIEW_URL_REVISION = 1;
@@ -186,6 +194,7 @@
   onDestroy(() => {
     stopZoomAnimation();
     stopTilePolling();
+    disposeVirtualTiles();
     prepareToken += 1;
     clearSizeTimer();
     clearBlurTimers();
@@ -410,6 +419,7 @@
     const pageIndex = page;
     const source = previewSrc;
     const preview = previewImgEl;
+    const virtualActive = tileRenderActive;
     const sourceHeight = naturalHeight;
     const layout = layoutVersion;
     void layout;
@@ -442,10 +452,16 @@
       !hiResLoaded ||
       (currentZoom <= 1.05 && !nativeCrop) ||
       moving ||
+      virtualActive ||
       (current && /\.avif$/i.test(current.name))
     ) {
       loadTracker.cancel('crop', cropLoadToken);
-      if (currentZoom > 1.05 && moving && Math.abs(currentZoom - cropBaseZoom) < 0.001) {
+      if (
+        !virtualActive &&
+        currentZoom > 1.05 &&
+        moving &&
+        Math.abs(currentZoom - cropBaseZoom) < 0.001
+      ) {
         // Panning keeps the current sharp crop and translates it with the
         // frame; only the next request is deferred.
         return;
@@ -573,6 +589,7 @@
 
   function preparePreview(entry: Entry | undefined): void {
     stopTilePolling();
+    disposeVirtualTiles();
     tileNotice = '';
     cropVersion += 1;
     prepareToken += 1;
@@ -866,6 +883,7 @@
 
   function enterPanorama(): void {
     panoramaDismissed = false;
+    disposeVirtualTiles();
     panoramaLoadToken = loadTracker.begin('pano');
     panoramaActive = true;
   }
@@ -886,6 +904,10 @@
     try {
       await api.rotateImage(root, entryPath, direction, csrf);
       rotateVersion += 1;
+      stopTilePolling();
+      tilePollDone = false;
+      tileNotice = '';
+      disposeVirtualTiles();
       resetTransform();
       showOriginal = false;
       originalReady = false;
@@ -942,6 +964,7 @@
 
   function resetView(): void {
     loadTracker.reset();
+    disposeVirtualTiles();
     panoramaActive = false;
     cropUrl = '';
     cropRect = null;
@@ -1404,6 +1427,7 @@
           tilePollDone = true;
           tileNotice = '';
           cropVersion += 1;
+          void activateVirtualTiles();
           return;
         }
         if (state.state === 'building' || state.state === 'missing') {
@@ -1429,6 +1453,155 @@
     };
     void tick();
   }
+
+  function disposeVirtualTiles(): void {
+    tileActivationToken += 1;
+    if (tileRenderFrame) {
+      cancelAnimationFrame(tileRenderFrame);
+      tileRenderFrame = 0;
+    }
+    tileCompositor?.dispose();
+    tileCompositor = null;
+    tilesActive = false;
+    tileRenderActive = false;
+  }
+
+  function fallbackFromVirtualTiles(): void {
+    disposeVirtualTiles();
+  }
+
+  function virtualTilesEligible(): boolean {
+    return Boolean(
+      current &&
+        canCrop &&
+        isImagePreview &&
+        !isSvgPreview &&
+        !isGifPreview &&
+        !animated &&
+        !panoramaActive &&
+        !mobile &&
+        !/\.avif$/i.test(current.name),
+    );
+  }
+
+  async function activateVirtualTiles(): Promise<void> {
+    if (!webGpuAllowed()) return;
+    if (!virtualTilesEligible() || !tileCanvas || tileCompositor) return;
+    const token = ++tileActivationToken;
+    const requestRoot = root;
+    const requestPath = entryPath;
+    const requestPage = page;
+    const requestVersion = rotateVersion;
+    let manifest: Awaited<ReturnType<typeof api.tileManifest>>;
+    try {
+      manifest = await api.tileManifest(requestRoot, requestPath, requestPage, true);
+    } catch {
+      return;
+    }
+    if (token !== tileActivationToken || !virtualTilesEligible() || !tileCanvas) return;
+    if (
+      manifest.state !== 'ready' ||
+      !manifest.width ||
+      !manifest.height ||
+      !manifest.tile_size ||
+      !manifest.cols ||
+      !manifest.rows
+    ) {
+      return;
+    }
+    const compositor = await TileCompositor.create(tileCanvas, {
+      urlFor: (x, y) => api.tileUrl(requestRoot, requestPath, x, y, requestPage, requestVersion),
+      onUpdate: () => {
+        if (token === tileActivationToken) requestTileRender();
+      },
+      onLost: () => {
+        if (token === tileActivationToken) fallbackFromVirtualTiles();
+      },
+    });
+    if (!compositor) return;
+    if (token !== tileActivationToken || !virtualTilesEligible() || tileCompositor) {
+      compositor.dispose();
+      return;
+    }
+    const manifestData: TileManifestData = {
+      width: manifest.width,
+      height: manifest.height,
+      tile_size: manifest.tile_size,
+      cols: manifest.cols,
+      rows: manifest.rows,
+      format: manifest.format,
+      alpha: manifest.alpha,
+    };
+    tileCompositor = compositor;
+    compositor.setManifest(manifestData);
+    tilesActive = true;
+    requestTileRender();
+  }
+
+  function requestTileRender(): void {
+    if (!tilesActive || !tileCompositor || tileRenderFrame) return;
+    tileRenderFrame = requestAnimationFrame(() => {
+      tileRenderFrame = 0;
+      const compositor = tileCompositor;
+      const stage = stageEl;
+      const frame = frameEl;
+      if (!compositor || !stage || !frame || !tilesActive) return;
+      const stageRect = stage.getBoundingClientRect();
+      const frameRect = frame.getBoundingClientRect();
+      if (
+        stageRect.width <= 0 ||
+        stageRect.height <= 0 ||
+        frameRect.width <= 0 ||
+        frameRect.height <= 0
+      ) {
+        return;
+      }
+      let contentLeft = frameRect.left;
+      let contentTop = frameRect.top;
+      let contentWidth = frameRect.width;
+      let contentHeight = frameRect.height;
+      const preview = previewImgEl;
+      if (preview && preview.naturalWidth > 0 && preview.naturalHeight > 0) {
+        const scale = Math.min(
+          frameRect.width / preview.naturalWidth,
+          frameRect.height / preview.naturalHeight,
+        );
+        contentWidth = preview.naturalWidth * scale;
+        contentHeight = preview.naturalHeight * scale;
+        contentLeft = frameRect.left + (frameRect.width - contentWidth) / 2;
+        contentTop = frameRect.top + (frameRect.height - contentHeight) / 2;
+      }
+      const drawn = compositor.render({
+        canvasWidth: stageRect.width,
+        canvasHeight: stageRect.height,
+        rect: {
+          x: contentLeft - stageRect.left,
+          y: contentTop - stageRect.top,
+          width: contentWidth,
+          height: contentHeight,
+        },
+      });
+      if (drawn && !tileRenderActive) tileRenderActive = true;
+      if (zoomAnimating && tilesActive) requestTileRender();
+    });
+  }
+
+  $effect(() => {
+    const active = tilesActive;
+    const viewKey = `${zoom}:${offsetX}:${offsetY}:${layoutVersion}:${frameRatio}:${naturalWidth}:${naturalHeight}:${page}:${rotateVersion}`;
+    void viewKey;
+    if (!active) return;
+    requestTileRender();
+  });
+
+  $effect(() => {
+    if (
+      tilesActive &&
+      (panoramaActive || animated || isGifPreview || isSvgPreview || !isImagePreview)
+    ) {
+      disposeVirtualTiles();
+    }
+  });
 
   function isVideo(name: string): boolean {
     return classifyFile(name) === 'video';
@@ -1798,6 +1971,14 @@
       {#if !panoramaActive && cropUrl && isImagePreview && !isSvgPreview && !isGifPreview}
         <img class="preview-crop" style={cropStyle} src={cropUrl} alt="" aria-hidden="true" />
       {/if}
+      {#if !panoramaActive && isImagePreview && !isSvgPreview && !isGifPreview}
+        <canvas
+          bind:this={tileCanvas}
+          class="preview-tile-canvas"
+          class:visible={tileRenderActive}
+          aria-hidden="true"
+        ></canvas>
+      {/if}
     {/if}
   </div>
 
@@ -2132,6 +2313,25 @@
     pointer-events: none;
   }
 
+  .lightbox-stage .preview-tile-canvas {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      opacity var(--motion-fast) var(--ease),
+      visibility var(--motion-fast) var(--ease);
+  }
+
+  .lightbox-stage .preview-tile-canvas.visible {
+    opacity: 1;
+    visibility: visible;
+  }
+
   @media (max-width: 760px) {
     .lightbox.details-open .lightbox-stage {
       margin-right: 0;
@@ -2157,6 +2357,7 @@
 
   .lightbox.inverted .preview-hi,
   .lightbox.inverted .preview-crop,
+  .lightbox.inverted .preview-tile-canvas,
   .lightbox.inverted .preview-original,
   .lightbox.inverted .preview-blur,
   .lightbox.inverted :global(.panorama-viewer canvas),

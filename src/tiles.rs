@@ -581,6 +581,22 @@ fn read_manifest(dir: &Path) -> Option<Manifest> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Return the ready tile manifest, its cache directory and cache key.
+/// Callers must have checked `status(...).ready` (or accept the lookup miss).
+pub(crate) fn ready_tiles(
+    state: &Arc<crate::state::AppState>,
+    source: &Path,
+    page: u32,
+) -> Option<(Manifest, PathBuf, String)> {
+    let settings = state.settings();
+    let tile_size = settings.settings.thumbnails.tile_size;
+    let root = tiles_root(&settings.settings.cache_dir);
+    let probe = probe_source(source).ok()?;
+    let key = key_from_signature(&probe.signature, page, probe.orientation, tile_size);
+    let entry = lookup_probe(&root, &probe, page, tile_size)?;
+    Some((entry.manifest, entry.dir, key))
+}
+
 fn touch(dir: &Path) {
     const TOUCH_INTERVAL_SECS: u64 = 5 * 60;
     let now = now_secs();
@@ -642,71 +658,124 @@ pub(crate) fn crop(request: &CropRequest<'_>) -> Result<Option<DynamicImage>, St
     let ty0 = y / tile;
     let tx1 = (x + w.saturating_sub(1)) / tile;
     let ty1 = (y + h.saturating_sub(1)) / tile;
-    let columns = tx1.saturating_sub(tx0) + 1;
-    let rows = ty1.saturating_sub(ty0) + 1;
-    let canvas_w = columns
-        .checked_mul(tile)
-        .ok_or_else(|| "tile canvas width overflow".to_owned())?;
-    let canvas_h = rows
-        .checked_mul(tile)
-        .ok_or_else(|| "tile canvas height overflow".to_owned())?;
-    let crop_x = x - tx0 * tile;
-    let crop_y = y - ty0 * tile;
-    if crop_x + w > canvas_w || crop_y + h > canvas_h {
+    let out_w = out_w.max(1);
+    let out_h = out_h.max(1);
+    if u64::from(out_w) * u64::from(out_h) > 12_000_000 {
+        return Err("crop output exceeds 12 megapixels".to_owned());
+    }
+    if w == 0 || h == 0 {
         return Ok(None);
     }
     if manifest.alpha {
-        let mut canvas = RgbaImage::new(canvas_w, canvas_h);
+        let mut output = RgbaImage::new(out_w, out_h);
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let Some(TilePixels::Rgba(tile_image)) = read_tile(&entry.dir, tx, ty, true) else {
                     invalidate(&entry.dir);
                     return Ok(None);
                 };
-                let dx = (tx - tx0) * tile;
-                let dy = (ty - ty0) * tile;
-                image::imageops::replace(
-                    &mut canvas,
+                place_tile_region(
+                    &mut output,
                     tile_image.as_ref(),
-                    i64::from(dx),
-                    i64::from(dy),
+                    tile,
+                    tx,
+                    ty,
+                    x,
+                    y,
+                    w,
+                    h,
+                    out_w,
+                    out_h,
                 );
             }
         }
-        let region = image::imageops::crop_imm(&canvas, crop_x, crop_y, w, h).to_image();
-        return Ok(Some(DynamicImage::ImageRgba8(image::imageops::resize(
-            &region,
-            out_w.max(1),
-            out_h.max(1),
-            image::imageops::FilterType::Lanczos3,
-        ))));
+        return Ok(Some(DynamicImage::ImageRgba8(output)));
     }
-    let mut canvas = RgbImage::new(canvas_w, canvas_h);
+    let mut output = RgbImage::new(out_w, out_h);
     for ty in ty0..=ty1 {
         for tx in tx0..=tx1 {
             let Some(TilePixels::Rgb(tile_image)) = read_tile(&entry.dir, tx, ty, false) else {
                 invalidate(&entry.dir);
                 return Ok(None);
             };
-            let dx = (tx - tx0) * tile;
-            let dy = (ty - ty0) * tile;
-            image::imageops::replace(
-                &mut canvas,
+            place_tile_region(
+                &mut output,
                 tile_image.as_ref(),
-                i64::from(dx),
-                i64::from(dy),
+                tile,
+                tx,
+                ty,
+                x,
+                y,
+                w,
+                h,
+                out_w,
+                out_h,
             );
         }
     }
-    let region = image::imageops::crop_imm(&canvas, crop_x, crop_y, w, h).to_image();
-    Ok(Some(DynamicImage::ImageRgb8(image::imageops::resize(
-        &region,
-        out_w.max(1),
-        out_h.max(1),
-        image::imageops::FilterType::Lanczos3,
-    ))))
+    Ok(Some(DynamicImage::ImageRgb8(output)))
 }
 
+fn scaled_crop_edge(value: u32, origin: u32, span: u32, target: u32) -> u32 {
+    if span == 0 || target == 0 {
+        return 0;
+    }
+    let relative = value.saturating_sub(origin).min(span);
+    let numerator = u64::from(relative) * u64::from(target);
+    let denominator = u64::from(span);
+    ((numerator + denominator / 2) / denominator).min(u64::from(target)) as u32
+}
+
+/// Composite one tile (or its intersection with the requested rect) directly
+/// into the output-sized buffer. This avoids allocating a full tile-aligned
+/// canvas for huge visible regions, which previously could use >1 GiB.
+#[allow(clippy::too_many_arguments)]
+fn place_tile_region<P>(
+    output: &mut image::ImageBuffer<P, Vec<u8>>,
+    tile_image: &image::ImageBuffer<P, Vec<u8>>,
+    tile: u32,
+    tx: u32,
+    ty: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    out_w: u32,
+    out_h: u32,
+) where
+    P: image::Pixel<Subpixel = u8> + 'static,
+{
+    let tile_origin_x = tx * tile;
+    let tile_origin_y = ty * tile;
+    let tile_w = tile_image.width();
+    let tile_h = tile_image.height();
+    let ix0 = x.max(tile_origin_x);
+    let iy0 = y.max(tile_origin_y);
+    let ix1 = (x + w).min(tile_origin_x + tile_w);
+    let iy1 = (y + h).min(tile_origin_y + tile_h);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return;
+    }
+    let dx0 = scaled_crop_edge(ix0, x, w, out_w);
+    let dy0 = scaled_crop_edge(iy0, y, h, out_h);
+    let dx1 = scaled_crop_edge(ix1, x, w, out_w);
+    let dy1 = scaled_crop_edge(iy1, y, h, out_h);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return;
+    }
+    let sx0 = ix0 - tile_origin_x;
+    let sy0 = iy0 - tile_origin_y;
+    let sw = ix1 - ix0;
+    let sh = iy1 - iy0;
+    let region = image::imageops::crop_imm(tile_image, sx0, sy0, sw, sh).to_image();
+    let resized = image::imageops::resize(
+        &region,
+        dx1 - dx0,
+        dy1 - dy0,
+        image::imageops::FilterType::Lanczos3,
+    );
+    image::imageops::replace(output, &resized, i64::from(dx0), i64::from(dy0));
+}
 fn read_tile(dir: &Path, tx: u32, ty: u32, alpha: bool) -> Option<TilePixels> {
     let key = (dir.to_path_buf(), tx, ty, alpha);
     if let Some(pixels) = tile_mem_get(&key) {
@@ -1570,6 +1639,52 @@ mod tests {
         })?;
         let cropped = cropped.ok_or("tile crop missed")?;
         assert_eq!((cropped.width(), cropped.height()), (900, 640));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_crop_matches_pixels_across_tile_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("stream.png");
+        let mut image = RgbImage::new(1200, 700);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8]);
+        }
+        DynamicImage::ImageRgb8(image).save(&source)?;
+        let root = dir.path().join("tiles");
+        let build = BuildSettings {
+            page: 0,
+            tile_size: 512,
+            max_pixels: 50_000_000,
+            max_file_bytes: 1024 * 1024 * 1024,
+        };
+        generate(&root, &source, &build)?;
+        let orientation = crate::properties::orientation(&source);
+        let cropped = crop(&CropRequest {
+            root: &root,
+            source: &source,
+            page: 0,
+            orientation,
+            tile_size: 512,
+            rect: CropRect {
+                x: 400,
+                y: 200,
+                w: 600,
+                h: 400,
+            },
+            out_w: 600,
+            out_h: 400,
+        })?
+        .ok_or("tile crop missed")?;
+        assert_eq!((cropped.width(), cropped.height()), (600, 400));
+        let rgb = cropped.to_rgb8();
+        for &(px, py) in &[(0u32, 0u32), (111, 0), (112, 150), (599, 399)] {
+            let sx = 400 + px;
+            let sy = 200 + py;
+            let expected = [(sx % 251) as u8, (sy % 241) as u8, ((sx + sy) % 239) as u8];
+            assert_eq!(rgb.get_pixel(px, py).0, expected);
+        }
         Ok(())
     }
 

@@ -4,6 +4,11 @@ import { ApiError, api, type UploadStatus } from './api';
 import { language, t } from './i18n';
 import type { TransferPhase, TransportKind } from './progress';
 import { uploadViaWebRtc } from './webrtcDownload';
+import {
+  disposeUploadPreview,
+  preprocessUploadPreview,
+  type UploadPreview,
+} from './gpu/preprocess';
 
 export type UploadStatusKind = 'queued' | 'uploading' | 'paused' | 'error';
 
@@ -34,6 +39,7 @@ export interface UploadItem {
   priority: boolean;
   preemptedBy: string;
   createdAt: number;
+  preview?: UploadPreview;
 }
 
 interface PersistedUpload {
@@ -57,6 +63,7 @@ interface UploadCallbacks {
 const CONCURRENCY = 3;
 const CHUNK_CONCURRENCY = 3;
 const MAX_RETRIES = 3;
+const PREVIEW_CONCURRENCY = 2;
 
 function joinPath(base: string, name: string): string {
   return base ? `${base}/${name}` : name;
@@ -107,6 +114,8 @@ class UploadManager {
   private persisted = new Map<string, PersistedUpload>();
   private sequence = 0;
   private suppressPump = false;
+  private previewQueue: Array<{ id: string; file: File }> = [];
+  private previewActive = 0;
 
   get activeCount(): number {
     return this.items.filter((item) => item.status === 'uploading').length;
@@ -134,6 +143,8 @@ class UploadManager {
     for (const controller of this.controllers.values()) controller.abort();
     this.controllers.clear();
     this.mkdirCache.clear();
+    for (const item of this.items) disposeUploadPreview(item.preview);
+    this.previewQueue = [];
     this.items = [];
     this.persisted.clear();
     this.pendingCount = 0;
@@ -180,6 +191,7 @@ class UploadManager {
         },
       ];
       this.fileOf.set(fingerprint, candidate.file);
+      this.schedulePreview(this.items.at(-1)?.id ?? '', candidate.file);
     }
     this.pump();
   }
@@ -236,6 +248,7 @@ class UploadManager {
     if (item.uploadId) void api.cancelUpload(item.uploadId, this.getCsrf()).catch(() => undefined);
     this.persisted.delete(item.fingerprint);
     this.fileOf.delete(item.fingerprint);
+    disposeUploadPreview(item.preview);
     this.items = this.items.filter((candidate) => candidate.id !== id);
     this.savePersisted();
     this.pump();
@@ -271,10 +284,43 @@ class UploadManager {
         void api.cancelUpload(item.uploadId, this.getCsrf()).catch(() => undefined);
       this.persisted.delete(item.fingerprint);
       this.fileOf.delete(item.fingerprint);
+      disposeUploadPreview(item.preview);
     }
+    this.previewQueue = [];
     this.controllers.clear();
     this.items = [];
     this.savePersisted();
+  }
+
+  private schedulePreview(id: string, file: File): void {
+    if (!id) return;
+    this.previewQueue.push({ id, file });
+    this.pumpPreviews();
+  }
+
+  private pumpPreviews(): void {
+    while (this.previewActive < PREVIEW_CONCURRENCY && this.previewQueue.length > 0) {
+      const next = this.previewQueue.shift();
+      if (!next) break;
+      if (!this.items.some((item) => item.id === next.id)) continue;
+      this.previewActive += 1;
+      void preprocessUploadPreview(next.file)
+        .then((preview) => {
+          if (!preview) return;
+          const item = this.find(next.id);
+          if (!item) {
+            disposeUploadPreview(preview);
+            return;
+          }
+          disposeUploadPreview(item.preview);
+          item.preview = preview;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.previewActive = Math.max(0, this.previewActive - 1);
+          this.pumpPreviews();
+        });
+    }
   }
 
   private find(id: string): UploadItem | undefined {
@@ -532,6 +578,7 @@ class UploadManager {
     this.controllers.delete(item.id);
     this.persisted.delete(item.fingerprint);
     this.fileOf.delete(item.fingerprint);
+    disposeUploadPreview(item.preview);
     this.items = this.items.filter((candidate) => candidate.id !== item.id);
     this.savePersisted();
     this.callbacks.onUploaded?.(item.rootId, joinPath(item.basePath, item.directory), item.size);
