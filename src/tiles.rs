@@ -1649,11 +1649,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("stream.png");
-        let mut image = RgbImage::new(1200, 700);
+        let mut image = RgbaImage::new(1200, 700);
         for (x, y, pixel) in image.enumerate_pixels_mut() {
-            *pixel = image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8]);
+            *pixel = image::Rgba([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8, 255]);
         }
-        DynamicImage::ImageRgb8(image).save(&source)?;
+        DynamicImage::ImageRgba8(image).save(&source)?;
         let root = dir.path().join("tiles");
         let build = BuildSettings {
             page: 0,
@@ -1680,18 +1680,17 @@ mod tests {
         })?
         .ok_or("tile crop missed")?;
         assert_eq!((cropped.width(), cropped.height()), (600, 400));
-        let rgb = cropped.to_rgb8();
+        let rgba = cropped.to_rgba8();
         for &(px, py) in &[(0u32, 0u32), (111, 0), (112, 150), (599, 399)] {
             let sx = 400 + px;
             let sy = 200 + py;
-            let expected = [(sx % 251) as u8, (sy % 241) as u8, ((sx + sy) % 239) as u8];
-            let actual = rgb.get_pixel(px, py).0;
-            for (channel, value) in actual.iter().zip(expected) {
-                assert!(
-                    i16::from(*channel).abs_diff(i16::from(value)) <= 4,
-                    "pixel ({px},{py}) channel {channel} != {value}"
-                );
-            }
+            let expected = [
+                (sx % 251) as u8,
+                (sy % 241) as u8,
+                ((sx + sy) % 239) as u8,
+                255,
+            ];
+            assert_eq!(rgba.get_pixel(px, py).0, expected);
         }
         Ok(())
     }
