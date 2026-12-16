@@ -1626,10 +1626,8 @@ fn preview_crop_sufficient(
 ) -> bool {
     let long = width.max(height).max(1);
     let preview_long = u64::from(preview_edge.min(long));
-    let span_x = u64::from(width).max(1);
-    let span_y = u64::from(height).max(1);
-    let scaled_w = ((u64::from(w) * preview_long).div_ceil(span_x)).max(1);
-    let scaled_h = ((u64::from(h) * preview_long).div_ceil(span_y)).max(1);
+    let scaled_w = ((u64::from(w) * preview_long).div_ceil(u64::from(long))).max(1);
+    let scaled_h = ((u64::from(h) * preview_long).div_ceil(u64::from(long))).max(1);
     scaled_w >= u64::from(out_w.max(1)) && scaled_h >= u64::from(out_h.max(1))
 }
 
@@ -2134,9 +2132,9 @@ mod image_header_tests {
         assert!(!preview_crop_sufficient(
             2048, 14173, 20812, 7000, 10000, 1050, 1500
         ));
-        // Small crop region is covered by the preview again.
+        // Small crop region with modest output is covered by the preview again.
         assert!(preview_crop_sufficient(
-            2048, 14173, 20812, 2000, 3000, 500, 750
+            2048, 14173, 20812, 2000, 3000, 150, 220
         ));
     }
 

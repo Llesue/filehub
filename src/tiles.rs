@@ -767,13 +767,15 @@ fn place_tile_region<P>(
     let sy0 = iy0 - tile_origin_y;
     let sw = ix1 - ix0;
     let sh = iy1 - iy0;
-    let region = image::imageops::crop_imm(tile_image, sx0, sy0, sw, sh).to_image();
-    let resized = image::imageops::resize(
-        &region,
-        dx1 - dx0,
-        dy1 - dy0,
-        image::imageops::FilterType::Lanczos3,
-    );
+    let dw = dx1 - dx0;
+    let dh = dy1 - dy0;
+    let region = image::imageops::crop_imm(tile_image, sx0, sy0, sw, sh);
+    if sw == dw && sh == dh {
+        image::imageops::replace(output, &region, i64::from(dx0), i64::from(dy0));
+        return;
+    }
+    let cropped = region.to_image();
+    let resized = image::imageops::resize(&cropped, dw, dh, image::imageops::FilterType::Lanczos3);
     image::imageops::replace(output, &resized, i64::from(dx0), i64::from(dy0));
 }
 fn read_tile(dir: &Path, tx: u32, ty: u32, alpha: bool) -> Option<TilePixels> {
