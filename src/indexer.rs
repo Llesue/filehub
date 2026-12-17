@@ -369,8 +369,42 @@ pub async fn quick_scan(
             break;
         }
         let checked_at = unix_now();
+        let probe_paths: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+        enum QuickProbe {
+            Dir(i64),
+            Missing { parent_exists: bool },
+            NotDir,
+            Error(String),
+        }
+        let probes = tokio::task::spawn_blocking(move || {
+            probe_paths
+                .into_iter()
+                .map(|path| match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if !metadata.is_dir() => QuickProbe::NotDir,
+                    Ok(metadata) => {
+                        let mtime_ns = metadata
+                            .modified()
+                            .ok()
+                            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                            .map(|duration| duration.as_nanos() as i64)
+                            .unwrap_or_default();
+                        QuickProbe::Dir(mtime_ns)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let parent_exists = Path::new(&path)
+                            .parent()
+                            .is_some_and(|parent| parent.is_dir());
+                        QuickProbe::Missing { parent_exists }
+                    }
+                    Err(error) => QuickProbe::Error(error.to_string()),
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| AppError::internal(anyhow::anyhow!("quick scan probe failed: {error}")))?;
         let mut touched = Vec::with_capacity(rows.len());
-        for (path, _id, database_mtime, status, last_checked_at) in &rows {
+        for ((path, _id, database_mtime, status, last_checked_at), probe) in rows.iter().zip(probes)
+        {
             if cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
             }
@@ -392,13 +426,16 @@ pub async fn quick_scan(
                 }
             }
             touched.push(path.clone());
-            let metadata = match std::fs::symlink_metadata(path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match probe {
+                QuickProbe::NotDir => continue,
+                QuickProbe::Error(error) => {
+                    if stats.errors.len() < 20 {
+                        stats.errors.push(format!("{path}: {error}"));
+                    }
+                    continue;
+                }
+                QuickProbe::Missing { parent_exists } => {
                     stats.missing += 1;
-                    let parent_exists = Path::new(path)
-                        .parent()
-                        .is_some_and(|parent| parent.is_dir());
                     if parent_exists {
                         loop {
                             match state.db.delete_cached_subtree_batch(path, 2000).await {
@@ -419,25 +456,15 @@ pub async fn quick_scan(
                     }
                     continue;
                 }
-                Err(error) => {
-                    if stats.errors.len() < 20 {
-                        stats.errors.push(format!("{path}: {error}"));
+                QuickProbe::Dir(mtime_ns) => {
+                    if mtime_ns != *database_mtime || status != "ready" {
+                        stats.changed += 1;
+                        state.note_index_change(
+                            Path::new(path),
+                            crate::gate::ChangeReason::QuickScan,
+                        );
                     }
-                    continue;
                 }
-            };
-            if !metadata.is_dir() {
-                continue;
-            }
-            let mtime_ns = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_nanos() as i64)
-                .unwrap_or_default();
-            if mtime_ns != *database_mtime || status != "ready" {
-                stats.changed += 1;
-                state.note_index_change(Path::new(path), crate::gate::ChangeReason::QuickScan);
             }
             let _ = last_checked_at;
         }
@@ -732,11 +759,16 @@ pub async fn scan_dir_once(
             partial = true;
         }
     }
-    let count = state
-        .db
-        .replace_index_entries(dir_id, entries)
-        .await
-        .map_err(AppError::internal)?;
+    let count = match state.db.replace_index_entries(dir_id, entries).await {
+        Ok(count) => count,
+        Err(error) => {
+            let _ = state
+                .db
+                .finish_index_dir(dir_id, "error", 0, 0, true, Some(&error.to_string()))
+                .await;
+            return Err(AppError::internal(error));
+        }
+    };
     let _ = state
         .db
         .finish_index_dir(
@@ -855,18 +887,25 @@ pub async fn scheduled_full_scan(
                 .await;
             break;
         }
-        for path in paths {
+        for (index, path) in paths.iter().enumerate() {
             if cancel.is_cancelled() {
+                let _ = state.db.frontier_push("full", &paths[index..]).await;
                 return Err(AppError::Cancelled);
             }
-            let policy = crate::policy::resolve(state, Path::new(&path)).await?;
+            let policy = match crate::policy::resolve(state, Path::new(path)).await {
+                Ok(policy) => policy,
+                Err(error) => {
+                    let _ = state.db.frontier_push("full", &paths[index..]).await;
+                    return Err(error);
+                }
+            };
             if policy == crate::policy::IndexPolicy::Ignore
                 || policy == crate::policy::IndexPolicy::OnDemand
                 || policy == crate::policy::IndexPolicy::Background
             {
                 continue;
             }
-            let Some((user_id, root, relative)) = find_root_for_path(&roots, &path) else {
+            let Some((user_id, root, relative)) = find_root_for_path(&roots, path) else {
                 continue;
             };
             match scan_dir_once(state, user_id, root, &relative, false, cancel).await {
@@ -874,7 +913,7 @@ pub async fn scheduled_full_scan(
                     stats.directories += result.directories;
                     stats.entries += result.entries;
                     stats.partial |= result.partial;
-                    let _ = state.db.set_index_generation(&path, pass_id).await;
+                    let _ = state.db.set_index_generation(path, pass_id).await;
                     let children: Vec<String> = children
                         .into_iter()
                         .filter(|child| {
@@ -887,7 +926,13 @@ pub async fn scheduled_full_scan(
                     let _ = state.db.frontier_push("full", &children).await;
                     progress(stats.directories, total);
                 }
-                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(AppError::Cancelled) => {
+                    // The popped batch must go back on the frontier so a
+                    // cancelled pass resumes here instead of silently
+                    // completing and deleting those index generations.
+                    let _ = state.db.frontier_push("full", &paths[index..]).await;
+                    return Err(AppError::Cancelled);
+                }
                 Err(error) => {
                     stats.partial = true;
                     if stats.errors.len() < 20 {
@@ -1025,7 +1070,15 @@ fn collect_dirs_channel(
         }
 
         let journal_before = crate::winindex::journal_state(base).ok();
-        match crate::winindex::scan(base, true) {
+        match crate::winindex::scan(
+            base,
+            true,
+            ignore,
+            cancel,
+            2_000_000,
+            limits.max_depth,
+            limits.max_entries,
+        ) {
             Ok(mut scans) => {
                 scans.sort_by_key(|scan| std::cmp::Reverse(scan.path.components().count()));
                 for scan in scans {
@@ -1238,8 +1291,8 @@ fn read_directory_contents(
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos() as i64)
         .unwrap_or_default();
-    let identity_before = crate::platform::metadata_identity(&metadata);
-    let identity_after = crate::platform::metadata_identity(&after);
+    let identity_before = crate::platform::metadata_identity(path, &metadata);
+    let identity_after = crate::platform::metadata_identity(path, &after);
     let changed = after_mtime_ns != mtime_ns || identity_before != identity_after;
 
     Ok(DirectoryContents {
@@ -1275,7 +1328,7 @@ fn scan_walk(
         ));
     }
     if let Ok(metadata) = std::fs::metadata(path) {
-        let identity = crate::platform::metadata_identity(&metadata);
+        let identity = crate::platform::metadata_identity(path, &metadata);
         if !visited.insert(identity) {
             return Ok((
                 true,

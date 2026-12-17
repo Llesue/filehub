@@ -118,7 +118,7 @@ impl ChangeGate {
         let Some(pending) = inner.pending.get(&path) else {
             return true;
         };
-        if now < pending.retry_at || pending.failures >= 3 {
+        if now < pending.retry_at {
             return false;
         }
         now.duration_since(pending.last_dirty_at) >= settle || now >= pending.force_at
@@ -132,7 +132,7 @@ impl ChangeGate {
             if ready.len() >= limit.max(1) {
                 break;
             }
-            if now < pending.retry_at || pending.failures >= 3 {
+            if now < pending.retry_at {
                 continue;
             }
             let forced = now >= pending.force_at;

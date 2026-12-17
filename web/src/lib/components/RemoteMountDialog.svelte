@@ -16,6 +16,7 @@
   import ModeSwitch from './ModeSwitch.svelte';
   import PencilHint from './PencilHint.svelte';
   import CollapseToggle from './CollapseToggle.svelte';
+  import { focusTrap } from '../focusTrap';
 
   const collapseDuration =
     typeof window !== 'undefined' &&
@@ -513,6 +514,7 @@
       tabindex="-1"
       aria-modal="true"
       aria-label={t($language, '远程目录')}
+      use:focusTrap
       onclick={(event) => event.stopPropagation()}
     >
       {#if view === 'list'}
@@ -829,8 +831,12 @@
         role="dialog"
         tabindex="-1"
         aria-modal="true"
+        use:focusTrap
         onclick={(e) => e.stopPropagation()}
-        onkeydown={(e) => e.stopPropagation()}
+        onkeydown={(e) => {
+          e.stopPropagation();
+          if (e.key === 'Escape') addressGroup = null;
+        }}
       >
         <header>
           <h2>{t($language, '服务器地址')}</h2>

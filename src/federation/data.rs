@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::io::StreamReader;
 
 use crate::error::AppError;
@@ -163,30 +162,36 @@ fn transport_error(error: impl std::fmt::Display) -> AppError {
     AppError::RemoteOffline
 }
 
-async fn connect(base: &str, token: &str, grant: i64) -> Result<Box<dyn DataLink>, AppError> {
+async fn connect(
+    base: &str,
+    token: &str,
+    grant: i64,
+    allow_loopback: bool,
+    allow_plaintext_lan: bool,
+) -> Result<Box<dyn DataLink>, AppError> {
     let url = data_url(base, grant).ok_or_else(|| AppError::bad_request("unsupported peer URL"))?;
-    let mut request = url
-        .into_client_request()
-        .map_err(|_| AppError::bad_request("invalid peer data URL"))?;
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {token}")
-            .parse()
-            .map_err(|_| AppError::TokenRevoked)?,
-    );
-    let socket = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
-        .await
-        .map_err(|_| AppError::RemoteTimeout)?;
+    let authorization = format!("Bearer {token}");
+    let socket = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        crate::federation::ws::connect(
+            &url,
+            Some(&authorization),
+            allow_loopback,
+            allow_plaintext_lan,
+        ),
+    )
+    .await
+    .map_err(|_| AppError::RemoteTimeout)?;
     match socket {
         Ok((socket, _)) => Ok(Box::new(ClientWsLink { socket })),
-        Err(tokio_tungstenite::tungstenite::Error::Http(response))
-            if response.status() == 401 || response.status() == 403 =>
-        {
+        Err(crate::federation::ws::PinnedError::Handshake(
+            tokio_tungstenite::tungstenite::Error::Http(response),
+        )) if response.status() == 401 || response.status() == 403 => {
             Err(AppError::RemoteTokenInvalid)
         }
-        Err(tokio_tungstenite::tungstenite::Error::Http(response))
-            if response.status() == 404 || response.status() == 405 =>
-        {
+        Err(crate::federation::ws::PinnedError::Handshake(
+            tokio_tungstenite::tungstenite::Error::Http(response),
+        )) if response.status() == 404 || response.status() == 405 => {
             Err(AppError::RemoteUnsupported)
         }
         Err(error) => Err(transport_error(error)),
@@ -402,8 +407,10 @@ pub async fn download(
     grant: i64,
     path: &str,
     offset: u64,
+    allow_loopback: bool,
+    allow_plaintext_lan: bool,
 ) -> Result<(u64, Box<dyn AsyncRead + Unpin + Send>), AppError> {
-    let link = connect(base, token, grant).await?;
+    let link = connect(base, token, grant, allow_loopback, allow_plaintext_lan).await?;
     download_on(link, grant, path, offset).await
 }
 
@@ -418,11 +425,13 @@ pub async fn upload<R>(
     mtime: Option<i64>,
     reader: R,
     on_sent: &mut (dyn FnMut(u64) + Send),
+    allow_loopback: bool,
+    allow_plaintext_lan: bool,
 ) -> Result<u64, AppError>
 where
     R: AsyncRead + Unpin + Send,
 {
-    let link = connect(base, token, grant).await?;
+    let link = connect(base, token, grant, allow_loopback, allow_plaintext_lan).await?;
     upload_on(
         link, grant, dir, filename, total_size, mtime, reader, on_sent,
     )
@@ -516,9 +525,15 @@ impl DataSession {
         self.min_bytes_per_second = (min_kbps.max(1) as f64) * 1024.0;
     }
 
-    pub async fn connect_ws(base: &str, token: &str, grant: i64) -> Result<Self, AppError> {
+    pub async fn connect_ws(
+        base: &str,
+        token: &str,
+        grant: i64,
+        allow_loopback: bool,
+        allow_plaintext_lan: bool,
+    ) -> Result<Self, AppError> {
         Ok(Self {
-            link: connect(base, token, grant).await?,
+            link: connect(base, token, grant, allow_loopback, allow_plaintext_lan).await?,
             grant,
             prefix: String::new(),
             kind: DataKind::WebSocket,

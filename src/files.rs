@@ -705,22 +705,39 @@ async fn mark_symlink_access(
     base: &str,
     entries: &mut [fsops::Entry],
 ) {
-    for entry in entries.iter_mut() {
-        if !entry.is_symlink || entry.symlink_state.as_deref() != Some("ok") {
-            continue;
-        }
-        let path = if base.is_empty() {
-            entry.name.clone()
-        } else {
-            format!("{base}/{}", entry.name)
-        };
-        if let Err(error) = crate::authz::resolve(state, user_id, root.id, &path, false).await
+    let indexes: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.is_symlink && entry.symlink_state.as_deref() == Some("ok"))
+        .map(|(index, _)| index)
+        .collect();
+    if indexes.is_empty() {
+        return;
+    }
+    let paths: Vec<String> = indexes
+        .iter()
+        .map(|index| {
+            let entry = &entries[*index];
+            if base.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{base}/{}", entry.name)
+            }
+        })
+        .collect();
+    let Ok(results) =
+        crate::authz::resolve_many_results(state, user_id, root.id, paths, false).await
+    else {
+        return;
+    };
+    for (index, result) in indexes.into_iter().zip(results) {
+        if let Err(error) = result
             && matches!(
                 error.code(),
                 "INVALID_PATH" | "PERMISSION_DENIED" | "FORBIDDEN" | "NOT_FOUND"
             )
         {
-            entry.symlink_state = Some("denied".to_owned());
+            entries[index].symlink_state = Some("denied".to_owned());
         }
     }
 }
@@ -1311,7 +1328,11 @@ pub(crate) fn zip_response(
         let started = std::time::Instant::now();
         let sync_writer = SyncIoBridge::new(writer);
         let mut zip = ZipWriter::new_stream(sync_writer);
-        let _ = write_zip_entries(&mut zip, &entries, None);
+        if let Err(error) = write_zip_entries(&mut zip, &entries, None) {
+            tracing::warn!(files = count, %error, "zip stream failed");
+        } else if let Err(error) = zip.finish() {
+            tracing::warn!(files = count, %error, "zip stream finish failed");
+        }
         tracing::debug!(
             files = count,
             duration_ms = started.elapsed().as_millis() as u64,
@@ -1846,6 +1867,7 @@ pub async fn create_upload(
     Json(request): Json<CreateUploadRequest>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
     let root = load_root(&state, current.user.id, request.root).await?;
     let path = request.path.unwrap_or_default();
     let mtime = validate_upload_mtime(request.mtime)?;
@@ -2058,6 +2080,9 @@ pub async fn upload_chunk(
     body: Bytes,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
+    let upload_lock = state.upload_lock(&format!("file:{}", id));
+    let _upload_guard = upload_lock.lock().await;
     let mut upload = load_upload(&state, current.user.id, &id).await?;
     let index = index as i64;
     let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
@@ -2132,6 +2157,9 @@ pub async fn complete_upload(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
+    let upload_lock = state.upload_lock(&format!("file:{}", id));
+    let _upload_guard = upload_lock.lock().await;
     let upload = load_upload(&state, current.user.id, &id).await?;
     let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
     if received_chunks(&upload).len() as i64 != chunks {
@@ -2157,9 +2185,18 @@ pub async fn complete_upload(
         .await
         .map_err(AppError::internal)?
         .upload_conflict;
+    let original_target = target.absolute.clone();
     let mut target_path = target.absolute.clone();
     let mut target_relative = target_relative;
     let target_existed = target_path.exists();
+    let old_size = if target_existed {
+        tokio::fs::metadata(&target_path)
+            .await
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
     if target_existed && conflict.as_str() == "skip" {
         fsops::delete_temp(&temp);
         state
@@ -2229,6 +2266,7 @@ pub async fn complete_upload(
         }
     }
 
+    let mut overwrite_existing = false;
     if target_existed {
         match conflict.as_str() {
             "overwrite" => {
@@ -2237,9 +2275,7 @@ pub async fn complete_upload(
                     warn_upload(current.user.id, &upload.filename, "complete", &error);
                     return Err(error);
                 }
-                tokio::fs::remove_file(&target_path)
-                    .await
-                    .map_err(|err| AppError::internal(anyhow::Error::from(err)))?;
+                overwrite_existing = true;
             }
             _ => {
                 target_path = fsops::unique_target(&target_path);
@@ -2253,16 +2289,54 @@ pub async fn complete_upload(
             }
         }
     }
-
-    let finalize_target = target_path.clone();
-    let finalized = tokio::task::spawn_blocking(move || {
-        fsops::finalize_upload(&temp, &finalize_target, upload.mtime)
-    })
-    .await
-    .map_err(|err| AppError::internal(anyhow::anyhow!("finalize task failed: {err}")))?;
-    if let Err(error) = finalized {
-        warn_upload(current.user.id, &upload.filename, "finalize", &error);
-        return Err(error);
+    if overwrite_existing {
+        let finalize_target = target_path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            fsops::replace_upload(&temp, &finalize_target, upload.mtime)
+        })
+        .await
+        .map_err(|err| AppError::internal(anyhow::anyhow!("finalize task failed: {err}")))?;
+        if let Err(error) = result {
+            warn_upload(current.user.id, &upload.filename, "finalize", &error);
+            return Err(error);
+        }
+    } else {
+        let mtime = upload.mtime;
+        let mut finalized = false;
+        for _ in 0..16 {
+            let temp = temp.clone();
+            let finalize_target = target_path.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                fsops::finalize_upload(&temp, &finalize_target, mtime)
+            })
+            .await
+            .map_err(|err| AppError::internal(anyhow::anyhow!("finalize task failed: {err}")))?;
+            match result {
+                Ok(()) => {
+                    finalized = true;
+                    break;
+                }
+                Err(AppError::Conflict(_)) => {
+                    target_path = fsops::unique_target(&target_path);
+                    if let Some(name) = target_path.file_name().and_then(|name| name.to_str()) {
+                        target_relative = if upload.dir_path.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{}/{}", upload.dir_path, name)
+                        };
+                    }
+                }
+                Err(error) => {
+                    warn_upload(current.user.id, &upload.filename, "finalize", &error);
+                    return Err(error);
+                }
+            }
+        }
+        if !finalized {
+            let error = AppError::conflict("could not allocate an upload name");
+            warn_upload(current.user.id, &upload.filename, "finalize", &error);
+            return Err(error);
+        }
     }
     if let Some(sha256) = verified_hash.as_deref()
         && let Ok(metadata) = tokio::fs::metadata(&target_path).await
@@ -2287,7 +2361,8 @@ pub async fn complete_upload(
             tracing::warn!(%error, path = %target_path.display(), "failed to cache upload hash");
         }
     }
-    if !target_existed {
+    let created_new = !target_existed || target_path != original_target;
+    if created_new {
         state.adjust_entries(current.user.id, 1);
     }
 
@@ -2300,7 +2375,12 @@ pub async fn complete_upload(
     let usage =
         if crate::platform::path_within(&target_path, std::path::Path::new(&current.user.home_dir))
         {
-            UsageInvalidation::Delta(upload.total_size)
+            let delta = if overwrite_existing {
+                upload.total_size - old_size as i64
+            } else {
+                upload.total_size
+            };
+            UsageInvalidation::Delta(delta)
         } else {
             UsageInvalidation::None
         };
@@ -2349,6 +2429,7 @@ pub async fn delete_preview(
     Json(request): Json<DeleteRequest>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
     if request.paths.is_empty() || request.paths.len() > 1000 {
         return Err(AppError::bad_request("select between 1 and 1000 paths"));
     }
@@ -2505,6 +2586,7 @@ pub async fn delete_confirm(
     Json(request): Json<DeleteConfirmRequest>,
 ) -> Result<StatusCode, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
     let preview = {
         let tokens = state.delete_tokens.lock();
         tokens.get(&request.token).cloned()
@@ -2530,30 +2612,6 @@ pub async fn delete_confirm(
     let mut remove_ns = 0_u128;
     let mut cache_ns = 0_u128;
     let root = load_root(&state, current.user.id, preview.root_id).await?;
-    if !root.is_remote() {
-        let grants = state
-            .db
-            .federation_list_grants(current.user.id)
-            .await
-            .map_err(AppError::internal)?;
-        for item in &preview.items {
-            let resolved =
-                authz::resolve(&state, current.user.id, root.id, &item.relative, false).await?;
-            if resolved.absolute.is_dir()
-                && grants.iter().any(|grant| {
-                    !grant.revoked
-                        && crate::platform::path_within(
-                            std::path::Path::new(&grant.real_path),
-                            &resolved.absolute,
-                        )
-                })
-            {
-                return Err(AppError::Conflict(
-                    "the directory contains a remote share; remove the share first".to_owned(),
-                ));
-            }
-        }
-    }
     let mut cache_targets = Vec::with_capacity(preview.items.len());
     let paths: Vec<String> = preview
         .items
@@ -2585,6 +2643,26 @@ pub async fn delete_confirm(
     }
     let phase = Instant::now();
     let resolved_paths = authz::resolve_many(&state, current.user.id, root.id, paths, true).await?;
+    let grants = state
+        .db
+        .federation_list_grants(current.user.id)
+        .await
+        .map_err(AppError::internal)?;
+    for resolved in &resolved_paths {
+        if resolved.absolute.is_dir()
+            && grants.iter().any(|grant| {
+                !grant.revoked
+                    && crate::platform::path_within(
+                        std::path::Path::new(&grant.real_path),
+                        &resolved.absolute,
+                    )
+            })
+        {
+            return Err(AppError::Conflict(
+                "the directory contains a remote share; remove the share first".to_owned(),
+            ));
+        }
+    }
     resolve_ns += phase.elapsed().as_nanos();
     for resolved in resolved_paths {
         let relative = resolved.relative.clone();
@@ -2975,7 +3053,37 @@ pub async fn dir_size(
         .map_err(AppError::internal)?;
 
     if let Some((indexed_mtime, size, partial, status)) = &indexed_state {
-        if status == "ready" && !partial && *indexed_mtime == mtime {
+        if status == "ready" && *indexed_mtime == mtime {
+            if !partial {
+                return Ok(Json(json!({
+                    "status": "ready",
+                    "size": size,
+                    "actual_size": null,
+                    "hardlink_files": 0,
+                    "mode": if use_logical { "logical" } else { "disk" },
+                    "indexed": true,
+                    "partial": false,
+                    "stale": false,
+                    "refreshing": false,
+                    "error": null,
+                })));
+            }
+            // A partial index still carries a useful lower bound. Return it
+            // immediately instead of falling back to "calculating", and let a
+            // full directory-size job refine the number in the background.
+            let refreshing = {
+                let retry_blocked =
+                    cached_state
+                        .as_ref()
+                        .is_some_and(|(status, _, _, _, _, _, updated_at, _)| {
+                            status == "error" && now.saturating_sub(*updated_at) <= retry
+                        });
+                if retry_blocked {
+                    false
+                } else {
+                    try_enqueue_dir_size(&state, current.user.id, &real_path, &path, mtime).await
+                }
+            };
             return Ok(Json(json!({
                 "status": "ready",
                 "size": size,
@@ -2983,10 +3091,10 @@ pub async fn dir_size(
                 "hardlink_files": 0,
                 "mode": if use_logical { "logical" } else { "disk" },
                 "indexed": true,
-                "partial": false,
-                "stale": false,
-                "refreshing": false,
-                "error": null,
+                "partial": true,
+                "stale": true,
+                "refreshing": refreshing,
+                "error": "indexed directory size is partial",
             })));
         }
         if status == "ready" || status == "error" {
@@ -3301,6 +3409,7 @@ pub async fn mkdir(
     Json(request): Json<MkdirRequest>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
     let root = load_root(&state, current.user.id, request.root).await?;
     let name = validate_filename(&request.name)?;
     if root.is_remote() {
@@ -3315,16 +3424,32 @@ pub async fn mkdir(
     }
     let target = join_relative(&request.path, &name);
     let resolved = authz::resolve(&state, current.user.id, root.id, &target, true).await?;
-    let absolute = resolved.absolute.clone();
-    let exists_path = absolute.clone();
-    let target_exists =
-        tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&exists_path).is_ok())
-            .await
-            .map_err(|err| AppError::internal(anyhow::anyhow!("mkdir stat task failed: {err}")))?;
-    if !target_exists {
-        crate::usage::ensure_entry_capacity(&state, &current.user, 1).await?;
-    }
     let recursive = request.recursive.unwrap_or(false);
+    let absolute = resolved.absolute.clone();
+    let root_path = resolved.root.real_path.clone();
+    let exists_path = absolute.clone();
+    let missing_dirs = tokio::task::spawn_blocking(move || -> Result<u64, AppError> {
+        let mut current = exists_path;
+        let mut missing = 0_u64;
+        while std::fs::symlink_metadata(&current).is_err() {
+            missing = missing.saturating_add(1);
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            if !crate::platform::path_within(parent, std::path::Path::new(&root_path)) {
+                break;
+            }
+            current = parent.to_path_buf();
+        }
+        Ok(missing)
+    })
+    .await
+    .map_err(|err| AppError::internal(anyhow::anyhow!("mkdir stat task failed: {err}")))??;
+    let target_exists = missing_dirs == 0;
+    let created_count = if recursive { missing_dirs.max(1) } else { 1 };
+    if !target_exists {
+        crate::usage::ensure_entry_capacity(&state, &current.user, created_count).await?;
+    }
     let created = tokio::task::spawn_blocking(move || {
         if recursive {
             fsops::create_directory_all(&absolute)
@@ -3337,7 +3462,7 @@ pub async fn mkdir(
     if !created {
         return Err(AppError::Conflict("directory already exists".to_owned()));
     }
-    state.adjust_entries(current.user.id, 1);
+    state.adjust_entries(current.user.id, created_count as i64);
     state
         .invalidate_path_caches_with_usage(
             &resolved.absolute,
@@ -3373,6 +3498,7 @@ pub async fn touch(
     Json(request): Json<TouchRequest>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
     let root = load_root(&state, current.user.id, request.root).await?;
     let name = validate_filename(&request.name)?;
     if root.is_remote() {
@@ -3425,6 +3551,7 @@ pub async fn rename(
     Json(request): Json<RenameRequest>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
     let root = load_root(&state, current.user.id, request.root).await?;
     if request.path.is_empty() {
         return Err(AppError::invalid_path(
@@ -3822,13 +3949,15 @@ async fn execute_transfer_job(
         ctx.check_cancelled()?;
     }
 
+    let mut source_entry_counts = Vec::with_capacity(total_items);
     if !payload.move_items {
         let mut wanted = 0_u64;
         for source in &sources {
-            wanted = wanted.saturating_add(fsops::count_entries_limited(&source.absolute, 10_000));
+            let count = fsops::count_entries_limited(&source.absolute, 100_000);
+            source_entry_counts.push(count);
+            wanted = wanted.saturating_add(count);
         }
         usage::ensure_entry_capacity(&state, &user, wanted).await?;
-        state.adjust_entries(user_id, wanted as i64);
     }
     if !payload.move_items && user.quota_bytes.is_some() {
         let used = usage::cached_or_scan(&state, &user).await?;
@@ -3943,6 +4072,12 @@ async fn execute_transfer_job(
             Ok(()) => {
                 ctx.file_finished("done");
                 bytes_done_total = bytes_done_total.saturating_add(expected);
+                if !payload.move_items {
+                    state.adjust_entries(
+                        user_id,
+                        source_entry_counts.get(index).copied().unwrap_or_default() as i64,
+                    );
+                }
                 ctx.report(index + 1, total_items, bytes_done_total, total_bytes);
                 let target_relative = target
                     .strip_prefix(&dest.absolute)
@@ -3962,6 +4097,16 @@ async fn execute_transfer_job(
             }
             Err(AppError::Cancelled) => {
                 ctx.file_finished("failed");
+                if !cache_targets.is_empty() {
+                    state
+                        .invalidate_paths_exact_with_usage(
+                            &cache_targets,
+                            Some(user_id),
+                            UsageInvalidation::None,
+                        )
+                        .await;
+                    state.schedule_cache_cleanup(cache_targets);
+                }
                 return Err(AppError::Cancelled);
             }
             Err(error) => {
@@ -3982,8 +4127,13 @@ async fn execute_transfer_job(
     }
 
     if !cache_targets.is_empty() {
+        let usage = if payload.move_items {
+            UsageInvalidation::None
+        } else {
+            UsageInvalidation::Delta(bytes_done_total as i64)
+        };
         state
-            .invalidate_paths_exact(&cache_targets, Some(user_id))
+            .invalidate_paths_exact_with_usage(&cache_targets, Some(user_id), usage)
             .await;
         state.schedule_cache_cleanup(cache_targets);
     }

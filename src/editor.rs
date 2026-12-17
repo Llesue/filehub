@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use tokio::io::AsyncReadExt;
+
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, header};
@@ -557,6 +559,60 @@ fn probe_json(size: u64, classification: &Classification<'_>) -> Value {
     })
 }
 
+struct LoadedText {
+    content: String,
+    encoding: String,
+    bom: bool,
+    lossy: bool,
+}
+
+async fn read_text_limited(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, AppError> {
+    let file = tokio::fs::File::open(path).await.map_err(fsops::io_error)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(fsops::io_error)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(AppError::too_large("file exceeds the editor size limit"));
+    }
+    Ok(bytes)
+}
+
+async fn decode_for_read(bytes: Vec<u8>, encoding: Option<String>) -> Result<LoadedText, AppError> {
+    tokio::task::spawn_blocking(move || {
+        let decoded = if let Some(label) = encoding.as_deref() {
+            decode_requested(&bytes, label)?
+        } else {
+            decode_text(&bytes)
+                .ok_or_else(|| AppError::UnsupportedMedia("file is not text".to_owned()))?
+        };
+        if looks_binary(&decoded.text) {
+            return Err(AppError::UnsupportedMedia("file is not text".to_owned()));
+        }
+        let encoding = decoded.encoding_label();
+        let bom = decoded.bom;
+        let lossy = decoded.lossy;
+        Ok(LoadedText {
+            content: decoded.text.into_owned(),
+            encoding,
+            bom,
+            lossy,
+        })
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("editor decode task failed: {error}")))?
+}
+
+async fn probe_text(bytes: Vec<u8>, size: u64) -> Result<Value, AppError> {
+    tokio::task::spawn_blocking(move || {
+        let classification = classify_text(&bytes);
+        probe_json(size, &classification)
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("editor probe task failed: {error}")))
+}
+
 pub async fn probe(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -597,8 +653,7 @@ pub async fn probe(
             )
             .await
             .map_err(|error| error.into_app())?;
-        let classification = classify_text(&bytes);
-        return Ok(Json(probe_json(size, &classification)));
+        return Ok(Json(probe_text(bytes, size).await?));
     }
     let resolved = authz::resolve(&state, current.user.id, query.root, &query.path, false).await?;
     let info = tokio::task::spawn_blocking({
@@ -610,11 +665,9 @@ pub async fn probe(
     if info.size > settings.settings.editor.max_file_bytes {
         return Ok(Json(too_large_json(info.size)));
     }
-    let bytes = tokio::fs::read(&resolved.absolute)
-        .await
-        .map_err(fsops::io_error)?;
-    let classification = classify_text(&bytes);
-    Ok(Json(probe_json(info.size, &classification)))
+    let bytes =
+        read_text_limited(&resolved.absolute, settings.settings.editor.max_file_bytes).await?;
+    Ok(Json(probe_text(bytes, info.size).await?))
 }
 
 pub async fn read(
@@ -657,16 +710,8 @@ pub async fn read(
             )
             .await
             .map_err(|error| error.into_app())?;
-        let decoded = if let Some(label) = query.encoding.as_deref() {
-            decode_requested(&bytes, label)?
-        } else {
-            decode_text(&bytes)
-                .ok_or_else(|| AppError::UnsupportedMedia("file is not text".to_owned()))?
-        };
-        if looks_binary(&decoded.text) {
-            return Err(AppError::UnsupportedMedia("file is not text".to_owned()));
-        }
-        let line_ending = detect_line_ending(&decoded.text);
+        let decoded = decode_for_read(bytes, query.encoding.clone()).await?;
+        let line_ending = detect_line_ending(&decoded.content);
         let upstream_writable = stat
             .get("writable")
             .and_then(Value::as_bool)
@@ -680,14 +725,14 @@ pub async fn read(
             json!("file")
         };
         return Ok(Json(json!({
-            "content": decoded.text,
+            "content": decoded.content,
             "etag": etag,
             "size": size,
             "modified": stat.get("modified").cloned().unwrap_or(Value::Null),
             "line_ending": line_ending,
             "writable": writable,
             "read_only_reason": read_only_reason,
-            "encoding": decoded.encoding_label(),
+            "encoding": decoded.encoding,
             "bom": decoded.bom,
             "lossy": decoded.lossy,
         })));
@@ -704,30 +749,21 @@ pub async fn read(
         return Err(AppError::too_large("file exceeds the editor size limit"));
     }
 
-    let bytes = tokio::fs::read(&resolved.absolute)
-        .await
-        .map_err(fsops::io_error)?;
-    let decoded = if let Some(label) = query.encoding.as_deref() {
-        decode_requested(&bytes, label)?
-    } else {
-        decode_text(&bytes)
-            .ok_or_else(|| AppError::UnsupportedMedia("file is not text".to_owned()))?
-    };
-    if looks_binary(&decoded.text) {
-        return Err(AppError::UnsupportedMedia("file is not text".to_owned()));
-    }
-    let line_ending = detect_line_ending(&decoded.text);
+    let bytes =
+        read_text_limited(&resolved.absolute, settings.settings.editor.max_file_bytes).await?;
+    let decoded = decode_for_read(bytes, query.encoding.clone()).await?;
+    let line_ending = detect_line_ending(&decoded.content);
     let (writable, read_only_reason) = writability(&resolved.absolute);
 
     Ok(Json(json!({
-        "content": decoded.text,
+        "content": decoded.content,
         "etag": info.etag,
         "size": info.size,
         "modified": info.modified,
         "line_ending": line_ending,
         "writable": writable,
         "read_only_reason": read_only_reason,
-        "encoding": decoded.encoding_label(),
+        "encoding": decoded.encoding,
         "bom": decoded.bom,
         "lossy": decoded.lossy,
     })))
@@ -855,6 +891,8 @@ pub async fn save(
         })));
     }
     let resolved = authz::resolve(&state, current.user.id, query.root, &query.path, true).await?;
+    let edit_lock = state.upload_lock(&format!("edit:{}", resolved.absolute.to_string_lossy()));
+    let _edit_guard = edit_lock.lock().await;
     let info = tokio::task::spawn_blocking({
         let path = resolved.absolute.clone();
         move || fsops::file_info(&path)

@@ -509,7 +509,16 @@ pub(crate) async fn execute(
                 return Err(AppError::ConfirmRequired);
             }
             let mut cache_targets = Vec::with_capacity(items.len());
-            for (resolved, _, _) in &items {
+            let mut removed_entries = 0_u64;
+            for (resolved, is_dir, _) in &items {
+                if *is_dir {
+                    removed_entries = removed_entries.saturating_add(fsops::count_entries_limited(
+                        &resolved.absolute,
+                        1_000_000,
+                    ));
+                } else {
+                    removed_entries = removed_entries.saturating_add(1);
+                }
                 let absolute = resolved.absolute.clone();
                 let relative = resolved.relative.clone();
                 tokio::task::spawn_blocking(move || fsops::remove_path(&absolute, &relative))
@@ -523,7 +532,7 @@ pub(crate) async fn execute(
                 .invalidate_paths_exact(&cache_targets, Some(user_id))
                 .await;
             state.schedule_cache_cleanup(cache_targets);
-            state.adjust_entries(user_id, -(items.len() as i64));
+            state.adjust_entries(user_id, -(removed_entries as i64));
             String::new()
         }
         "cp" => {
@@ -557,13 +566,34 @@ pub(crate) async fn execute(
                 ));
             }
             let mut wanted = 0_u64;
+            let mut copied_bytes = 0_u64;
             for source in &sources {
                 let resolved =
                     authz::resolve(state, user_id, root.id, &join(&cwd, source), false).await?;
                 wanted =
                     wanted.saturating_add(fsops::count_entries_limited(&resolved.absolute, 10_000));
+                let size_path = resolved.absolute.clone();
+                copied_bytes = copied_bytes.saturating_add(
+                    tokio::task::spawn_blocking(move || fsops::path_size(&size_path))
+                        .await
+                        .map_err(|err| {
+                            AppError::internal(anyhow::anyhow!("cp size task failed: {err}"))
+                        })?
+                        .unwrap_or(0),
+                );
             }
             crate::usage::ensure_entry_capacity(state, &user, wanted).await?;
+            if let Some(quota_bytes) = user.quota_bytes
+                && crate::platform::path_within(
+                    &dest.absolute,
+                    std::path::Path::new(&user.home_dir),
+                )
+            {
+                let used = crate::usage::cached_or_scan(state, &user).await?;
+                if used.saturating_add(copied_bytes) > quota_bytes.max(0) as u64 {
+                    return Err(AppError::QuotaExceeded);
+                }
+            }
             for source in sources {
                 let source =
                     authz::resolve(state, user_id, root.id, &join(&cwd, &source), false).await?;
@@ -572,12 +602,26 @@ pub(crate) async fn execute(
                         "the root directory cannot be copied",
                     ));
                 }
-                let target = if dest.absolute.is_dir() {
-                    dest.absolute
-                        .join(source.absolute.file_name().unwrap_or_default())
+                let target_relative = if dest.absolute.is_dir() {
+                    let name = source
+                        .absolute
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .ok_or_else(|| AppError::invalid_path("invalid source name"))?;
+                    join(&dest.relative, name)
                 } else {
-                    dest.absolute.clone()
+                    dest.relative.clone()
                 };
+                let target_resolved =
+                    authz::resolve(state, user_id, root.id, &target_relative, true).await?;
+                let target = target_resolved.absolute;
+                if let Ok(meta) = std::fs::symlink_metadata(&target)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(AppError::invalid_path(
+                        "refusing to overwrite a symbolic link",
+                    ));
+                }
                 if source.absolute.is_dir()
                     && (target == source.absolute || target.starts_with(&source.absolute))
                 {
@@ -586,10 +630,27 @@ pub(crate) async fn execute(
                     ));
                 }
                 let source_path = source.absolute.clone();
+                let target_for_usage = target.clone();
                 tokio::task::spawn_blocking(move || copy_path(&source_path, &target, recursive))
                     .await
                     .map_err(|err| AppError::internal(anyhow::anyhow!("cp task failed: {err}")))?
                     .map_err(io_error)?;
+                let usage = if crate::platform::path_within(
+                    &target_for_usage,
+                    std::path::Path::new(&user.home_dir),
+                ) {
+                    crate::state::UsageInvalidation::Delta(copied_bytes as i64)
+                } else {
+                    crate::state::UsageInvalidation::None
+                };
+                state
+                    .invalidate_path_caches_with_usage(
+                        &target_for_usage,
+                        Some(user_id),
+                        false,
+                        usage,
+                    )
+                    .await;
             }
             state.adjust_entries(user_id, wanted as i64);
             String::new()
@@ -629,12 +690,26 @@ pub(crate) async fn execute(
                 if source.relative.is_empty() {
                     return Err(AppError::invalid_path("the root directory cannot be moved"));
                 }
-                let target = if dest.absolute.is_dir() {
-                    dest.absolute
-                        .join(source.absolute.file_name().unwrap_or_default())
+                let target_relative = if dest.absolute.is_dir() {
+                    let name = source
+                        .absolute
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .ok_or_else(|| AppError::invalid_path("invalid source name"))?;
+                    join(&dest.relative, name)
                 } else {
-                    dest.absolute.clone()
+                    dest.relative.clone()
                 };
+                let target_resolved =
+                    authz::resolve(state, user_id, root.id, &target_relative, true).await?;
+                let target = target_resolved.absolute;
+                if let Ok(meta) = std::fs::symlink_metadata(&target)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(AppError::invalid_path(
+                        "refusing to overwrite a symbolic link",
+                    ));
+                }
                 if source.absolute.is_dir()
                     && (target == source.absolute || target.starts_with(&source.absolute))
                 {
@@ -643,10 +718,19 @@ pub(crate) async fn execute(
                     ));
                 }
                 let source_path = source.absolute.clone();
+                let source_target_cache = source.absolute.clone();
+                let target_for_cache = target.clone();
                 tokio::task::spawn_blocking(move || move_path(&source_path, &target))
                     .await
                     .map_err(|err| AppError::internal(anyhow::anyhow!("mv task failed: {err}")))?
                     .map_err(io_error)?;
+                state
+                    .invalidate_paths_exact_with_usage(
+                        &[source_target_cache, target_for_cache],
+                        Some(user_id),
+                        crate::state::UsageInvalidation::None,
+                    )
+                    .await;
             }
             String::new()
         }
@@ -1359,6 +1443,20 @@ fn tokenize(line: &str) -> Result<Vec<String>, AppError> {
 
 fn copy_path(source: &Path, target: &Path, recursive: bool) -> std::io::Result<()> {
     let metadata = std::fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "copying symbolic links is not supported",
+        ));
+    }
+    if let Ok(target_metadata) = std::fs::symlink_metadata(target)
+        && target_metadata.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite a symbolic link",
+        ));
+    }
     if metadata.is_dir() {
         if !recursive {
             return Err(std::io::Error::new(
@@ -1378,6 +1476,21 @@ fn copy_path(source: &Path, target: &Path, recursive: bool) -> std::io::Result<(
 }
 
 fn move_path(source: &Path, target: &Path) -> std::io::Result<()> {
+    let source_metadata = std::fs::symlink_metadata(source)?;
+    if source_metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "moving symbolic links is not supported",
+        ));
+    }
+    if let Ok(target_metadata) = std::fs::symlink_metadata(target)
+        && target_metadata.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to overwrite a symbolic link",
+        ));
+    }
     match std::fs::rename(source, target) {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(18) => {

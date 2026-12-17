@@ -20,6 +20,7 @@
   import ModeSwitch from './ModeSwitch.svelte';
   import Switch from './Switch.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import { focusTrap } from '../focusTrap';
 
   const collapseDuration =
     typeof window !== 'undefined' &&
@@ -563,6 +564,7 @@
       aria-modal="true"
       aria-label={t($language, '远程共享设置')}
       data-fh-component="remote-share-settings"
+      use:focusTrap
       onclick={(event) => event.stopPropagation()}
       onkeydown={(event) => event.stopPropagation()}
     >
@@ -824,6 +826,7 @@
         role="dialog"
         tabindex="-1"
         aria-modal="true"
+        use:focusTrap
         data-fh-component="dialog"
         onclick={(e) => e.stopPropagation()}
         onkeydown={(e) => e.stopPropagation()}
@@ -933,6 +936,7 @@
         role="dialog"
         tabindex="-1"
         aria-modal="true"
+        use:focusTrap
         data-fh-component="dialog"
         onclick={(e) => e.stopPropagation()}
         onkeydown={(e) => e.stopPropagation()}
@@ -984,6 +988,7 @@
         role="dialog"
         tabindex="-1"
         aria-modal="true"
+        use:focusTrap
         data-fh-component="dialog"
         onclick={(e) => e.stopPropagation()}
         onkeydown={(e) => e.stopPropagation()}
@@ -1030,6 +1035,7 @@
         role="dialog"
         tabindex="-1"
         aria-modal="true"
+        use:focusTrap
         data-fh-component="dialog"
         onclick={(e) => e.stopPropagation()}
         onkeydown={(e) => e.stopPropagation()}

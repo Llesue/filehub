@@ -688,8 +688,7 @@ fn backup_timestamp() -> u64 {
         .unwrap_or_default()
 }
 
-fn backup_database(data_dir: &Path, stamp: u64) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-    let db_path = data_dir.join("filehub.db");
+fn backup_database(db_path: &Path, stamp: u64) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
     let mut backups = Vec::new();
     for suffix in ["", "-wal", "-shm"] {
         let source = PathBuf::from(format!("{}{suffix}", db_path.display()));
@@ -715,6 +714,7 @@ fn upgrade_install(request: &ElevationRequest) -> anyhow::Result<()> {
         .and_then(|item| item.config_path.clone())
         .unwrap_or_else(|| request.config_path.clone());
     let data_dir = existing_data_dir(&config_path).unwrap_or_else(|| request.data_dir.clone());
+    let db_path = existing_db_path(&config_path).unwrap_or_else(|| data_dir.join("filehub.db"));
     let listen = existing_listen(&config_path)
         .or_else(|| request.listen.parse::<SocketAddr>().ok())
         .unwrap_or_else(default_listen);
@@ -737,7 +737,7 @@ fn upgrade_install(request: &ElevationRequest) -> anyhow::Result<()> {
     } else {
         None
     };
-    let db_backups = backup_database(&data_dir, stamp)?;
+    let db_backups = backup_database(&db_path, stamp)?;
 
     let outcome = (|| -> anyhow::Result<()> {
         let installed = install_executable(&executable)?;
@@ -803,6 +803,12 @@ fn existing_data_dir(config_path: &Path) -> Option<PathBuf> {
     let config = crate::config::load_config_file(Some(config_path)).ok()?;
     let snapshot = crate::config::build_snapshot(&config, &[]).ok()?;
     snapshot.settings.db_path.parent().map(Path::to_path_buf)
+}
+
+fn existing_db_path(config_path: &Path) -> Option<PathBuf> {
+    let config = crate::config::load_config_file(Some(config_path)).ok()?;
+    let snapshot = crate::config::build_snapshot(&config, &[]).ok()?;
+    Some(snapshot.settings.db_path)
 }
 
 fn default_listen() -> SocketAddr {

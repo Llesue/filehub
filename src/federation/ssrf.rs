@@ -52,11 +52,32 @@ impl SsrfError {
 
 pub fn normalize_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains("://") {
+    let candidate = if trimmed.is_empty() || trimmed.contains("://") {
         trimmed.to_owned()
     } else {
         format!("https://{trimmed}")
+    };
+    let Ok(mut parsed) = reqwest::Url::parse(&candidate) else {
+        return candidate;
+    };
+    if let Some(host) = parsed.host_str().map(str::to_owned) {
+        let clean = host.trim_end_matches('.').to_ascii_lowercase();
+        if clean != host {
+            let _ = parsed.set_host(Some(&clean));
+        }
     }
+    let mut normalized = parsed.to_string();
+    // Url::to_string always adds "/" for an authority-only URL. Keep the
+    // stored endpoint form matching callers' input when no path was given.
+    if !trimmed.ends_with('/')
+        && parsed.path() == "/"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && normalized.ends_with('/')
+    {
+        normalized.pop();
+    }
+    normalized
 }
 
 pub async fn resolve(
@@ -170,6 +191,10 @@ fn classify_v4(ip: Ipv4Addr, allow_loopback: bool) -> Result<AddressClass, SsrfE
     Ok(AddressClass::Public)
 }
 
+fn embedded_v4(high: u16, low: u16) -> Ipv4Addr {
+    Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8)
+}
+
 fn classify_v6(ip: Ipv6Addr, allow_loopback: bool) -> Result<AddressClass, SsrfError> {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return classify_v4(v4, allow_loopback);
@@ -185,6 +210,45 @@ fn classify_v6(ip: Ipv6Addr, allow_loopback: bool) -> Result<AddressClass, SsrfE
     if ip.is_unspecified() || ip.is_multicast() {
         return Err(SsrfError::Blocked);
     }
+    // IPv4-compatible ::/96 (excluding :: and ::1 handled above).
+    if segments[0..6].iter().all(|segment| *segment == 0) {
+        return classify_v4(embedded_v4(segments[6], segments[7]), allow_loopback);
+    }
+    // NAT64 64:ff9b::/96 embeds an IPv4 address; classify it as that address.
+    if segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2..6].iter().all(|segment| *segment == 0)
+    {
+        return classify_v4(embedded_v4(segments[6], segments[7]), allow_loopback);
+    }
+    // 6to4 2002::/16 embeds IPv4 in segments 1..3.
+    if segments[0] == 0x2002 {
+        let class = classify_v4(embedded_v4(segments[1], segments[2]), allow_loopback)?;
+        return if class == AddressClass::Public {
+            Ok(AddressClass::Public)
+        } else {
+            Ok(class)
+        };
+    }
+    // Teredo 2001:0000::/32 embeds the client IPv4 (obfuscated) in the last
+    // 32 bits; classify both the embedded client and server addresses.
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        let client = embedded_v4(!segments[6], !segments[7]);
+        let server = embedded_v4(segments[2], segments[3]);
+        let client_class = classify_v4(client, allow_loopback)?;
+        let server_class = classify_v4(server, allow_loopback)?;
+        if client_class != AddressClass::Public || server_class != AddressClass::Public {
+            return Ok(
+                if client_class == AddressClass::Loopback || server_class == AddressClass::Loopback
+                {
+                    AddressClass::Loopback
+                } else {
+                    AddressClass::Private
+                },
+            );
+        }
+        return Ok(AddressClass::Public);
+    }
     // fd00:ec2::254 is the AWS IPv6 metadata endpoint.
     if segments[0] == 0xfd00
         && segments[1] == 0x0ec2
@@ -194,7 +258,17 @@ fn classify_v6(ip: Ipv6Addr, allow_loopback: bool) -> Result<AddressClass, SsrfE
     {
         return Err(SsrfError::Blocked);
     }
+    // Discard-only 100::/64 and documentation 2001:db8::/32.
+    if segments[0] == 0x0100 && segments[1..4].iter().all(|segment| *segment == 0) {
+        return Err(SsrfError::Blocked);
+    }
+    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return Err(SsrfError::Blocked);
+    }
     if (segments[0] & 0xfe00) == 0xfc00 {
+        return Ok(AddressClass::Private);
+    }
+    if (segments[0] & 0xffc0) == 0xfec0 {
         return Ok(AddressClass::Private);
     }
     if (segments[0] & 0xffc0) == 0xfe80 {
@@ -251,6 +325,18 @@ mod tests {
         assert_eq!(classify_v6(mapped, false).unwrap(), AddressClass::Public);
         let metadata: Ipv6Addr = "fd00:ec2::254".parse().unwrap();
         assert!(classify_v6(metadata, false).is_err());
+        let nat64: Ipv6Addr = "64:ff9b::7f00:1".parse().unwrap();
+        assert!(classify_v6(nat64, false).is_err());
+        let six_to_four: Ipv6Addr = "2002:0a00:0001::1".parse().unwrap();
+        assert_eq!(
+            classify_v6(six_to_four, false).unwrap(),
+            AddressClass::Private
+        );
+        let site_local: Ipv6Addr = "fec0::1".parse().unwrap();
+        assert_eq!(
+            classify_v6(site_local, false).unwrap(),
+            AddressClass::Private
+        );
     }
 
     #[tokio::test]

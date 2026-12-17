@@ -60,6 +60,23 @@ const initial: ProgressState = {
 
 export const progress = writable<ProgressState>(initial);
 
+let resetTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearResetTimer(): void {
+  if (resetTimer !== null) {
+    clearTimeout(resetTimer);
+    resetTimer = null;
+  }
+}
+
+function scheduleReset(delayMs: number): void {
+  clearResetTimer();
+  resetTimer = setTimeout(() => {
+    resetTimer = null;
+    progress.set(initial);
+  }, delayMs);
+}
+
 export function startProgress(
   title: string,
   total = 0,
@@ -67,6 +84,7 @@ export function startProgress(
   transport: TransportKind | null = null,
   phase: TransferPhase = 'transfer',
 ): void {
+  clearResetTimer();
   progress.set({
     visible: true,
     title,
@@ -121,13 +139,20 @@ export function updateProgress(
     let sampleBytes = value.sampleBytes;
     let sampleAt = value.sampleAt;
     if (bytesDone !== undefined) {
-      if (sampleAt > 0 && now > sampleAt + 200 && bytesDone >= sampleBytes) {
+      if (sampleAt === 0 || bytesDone < sampleBytes) {
+        // Start (or restart) the baseline instead of treating a rewind as a
+        // zero-byte sample.
+        sampleBytes = bytesDone;
+        sampleAt = now;
+        bytesPerSecond = 0;
+      } else if (bytesDone > sampleBytes && now > sampleAt + 200) {
+        // Only sample when bytes actually advanced. Unchanged polls must keep
+        // the previous rate and baseline; otherwise a coarse backend report
+        // (e.g. every 4 MiB) decays to zero between jumps and spikes when the
+        // next jump arrives.
         const instant = (bytesDone - sampleBytes) / ((now - sampleAt) / 1000);
         bytesPerSecond =
           bytesPerSecond > 0 ? bytesPerSecond * 0.65 + instant * 0.35 : instant;
-        sampleBytes = bytesDone;
-        sampleAt = now;
-      } else if (sampleAt === 0) {
         sampleBytes = bytesDone;
         sampleAt = now;
       }
@@ -155,14 +180,15 @@ export function finishProgress(detail = t(get(language), '完成')): void {
     status: 'done',
     phase: 'done',
   }));
-  setTimeout(() => progress.set(initial), 1800);
+  scheduleReset(1800);
 }
 
 export function failProgress(detail: string): void {
   progress.update((value) => ({ ...value, detail, status: 'error', phase: 'error' }));
-  setTimeout(() => progress.set(initial), 4000);
+  scheduleReset(4000);
 }
 
 export function hideProgress(): void {
+  clearResetTimer();
   progress.set(initial);
 }

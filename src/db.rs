@@ -117,6 +117,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
         53,
         include_str!("../migrations/0053_mount_read_only_locked.sql"),
     ),
+    (
+        54,
+        include_str!("../migrations/0054_share_item_sources.sql"),
+    ),
+    (
+        55,
+        include_str!("../migrations/0055_maintenance_indexes.sql"),
+    ),
 ];
 
 pub fn unix_now() -> i64 {
@@ -409,6 +417,8 @@ pub struct ShareItem {
     pub display_name: String,
     pub is_dir: bool,
     pub sort_order: i64,
+    pub root_id: Option<i64>,
+    pub relative_path: String,
 }
 
 pub struct TrustedLink {
@@ -685,68 +695,49 @@ impl Db {
         dir_id: i64,
         entries: Vec<IndexEntry>,
     ) -> anyhow::Result<usize> {
-        let _permit = self.write_lock.lock().await;
-        // Commit in bounded chunks. A single transaction for a directory with
-        // tens of thousands of entries keeps the SQLite writer lock for seconds
-        // and makes deletes/uploads/listing wait behind it.
-        const CHUNK: usize = 500;
-        loop {
-            let removed = self
-                .call(move |connection| {
-                    connection.execute(
-                        "DELETE FROM index_entries WHERE rowid IN (\
-                           SELECT rowid FROM index_entries WHERE dir_id = ?1 LIMIT ?2)",
-                        params![dir_id, CHUNK as i64],
-                    )
-                })
-                .await?;
-            if removed == 0 {
-                break;
-            }
-        }
-
         let total = entries.len();
-        for chunk in entries.chunks(CHUNK) {
-            let rows = chunk.to_vec();
-            self.call(move |connection| {
-                let transaction = connection.transaction()?;
-                {
-                    let mut statement = transaction.prepare(
-                        "INSERT INTO index_entries \
-                         (dir_id, name, real_path, is_dir, size, mtime, created_at, mime_type, \
-                          has_preview, is_hidden) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
+        self.call_serialized(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM index_entries WHERE dir_id = ?1",
+                params![dir_id],
+            )?;
+            {
+                let mut statement = transaction.prepare(
+                    "INSERT INTO index_entries \
+                     (dir_id, name, real_path, is_dir, size, mtime, created_at, mime_type, \
+                      has_preview, is_hidden) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
+                )?;
+                let mut gram_statement = transaction.prepare(
+                    "INSERT OR IGNORE INTO index_name_bigrams (entry_id, gram) VALUES (?1, ?2)",
+                )?;
+                for entry in &entries {
+                    let entry_id: i64 = statement.query_row(
+                        params![
+                            dir_id,
+                            entry.name,
+                            entry.real_path,
+                            entry.is_dir as i64,
+                            entry.size,
+                            entry.mtime,
+                            entry.created_at,
+                            entry.mime_type,
+                            entry.has_preview as i64,
+                            entry.is_hidden as i64
+                        ],
+                        |row| row.get(0),
                     )?;
-                    let mut gram_statement = transaction.prepare(
-                        "INSERT OR IGNORE INTO index_name_bigrams (entry_id, gram) VALUES (?1, ?2)",
-                    )?;
-                    for entry in &rows {
-                        let entry_id: i64 = statement.query_row(
-                            params![
-                                dir_id,
-                                entry.name,
-                                entry.real_path,
-                                entry.is_dir as i64,
-                                entry.size,
-                                entry.mtime,
-                                entry.created_at,
-                                entry.mime_type,
-                                entry.has_preview as i64,
-                                entry.is_hidden as i64
-                            ],
-                            |row| row.get(0),
-                        )?;
-                        for gram in name_bigrams(&entry.name) {
-                            gram_statement.execute(params![entry_id, gram])?;
-                        }
+                    for gram in name_bigrams(&entry.name) {
+                        gram_statement.execute(params![entry_id, gram])?;
                     }
                 }
-                transaction.commit()?;
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(total)
+            }
+            transaction.commit()?;
+            Ok(total)
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1198,7 +1189,6 @@ impl Db {
         prefix: &str,
         limit: usize,
     ) -> anyhow::Result<usize> {
-        let _permit = self.write_lock.lock().await;
         let bounds = Self::subtree_bounds(prefix);
         if bounds.is_empty() {
             return Ok(0);
@@ -2112,6 +2102,16 @@ impl Db {
                  {from} WHERE d.status IN ('ready', 'stale') AND d.visible = 1 AND {match_clause}"
             );
 
+            if spec.fts_query.is_some()
+                && let Some(anchor) = spec.bigram_anchor.as_ref()
+            {
+                params.push(Value::Text(anchor.clone()));
+                let index = params.len();
+                sql.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM index_name_bigrams ba \
+                     WHERE ba.entry_id = e.id AND ba.gram = ?{index})"
+                ));
+            }
             for gram in &spec.extra_bigrams {
                 params.push(Value::Text(gram.clone()));
                 let index = params.len();
@@ -3434,7 +3434,6 @@ impl Db {
         if bounds.is_empty() {
             return Ok(0);
         }
-        let _permit = self.write_lock.lock().await;
         self.call(move |connection| {
             let mut removed = connection.execute(
                 "DELETE FROM indexed_dirs \

@@ -1,7 +1,3 @@
-import { webGpuAllowed } from './device';
-import { GpuHistogram } from './histogram';
-import { collectRgbBins } from './histogramMath';
-
 export interface UploadPreview {
   /** Object URL for the ~320px thumbnail. */
   thumbnail: string;
@@ -9,7 +5,6 @@ export interface UploadPreview {
   placeholder: string;
   width: number;
   height: number;
-  histogram?: Uint32Array;
   dispose: () => void;
 }
 
@@ -123,43 +118,10 @@ function encodeCanvas(canvas: HTMLCanvasElement, quality: number): Promise<Blob 
   });
 }
 
-function collectCpuBins(canvas: HTMLCanvasElement): Uint32Array | undefined {
-  const context = canvas.getContext('2d', { willReadFrequently: true });
-  if (!context) return undefined;
-  try {
-    const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-    return collectRgbBins(pixels);
-  } catch {
-    return undefined;
-  }
-}
-
-async function computeHistogram(canvas: HTMLCanvasElement): Promise<Uint32Array | undefined> {
-  if (webGpuAllowed()) {
-    let result: Uint32Array | undefined;
-    const histogram = await GpuHistogram.create({
-      onBins: (bins) => {
-        result = bins;
-      },
-    });
-    if (histogram) {
-      try {
-        const ok = await histogram.updateSource(canvas, canvas.width, canvas.height, 2048);
-        if (ok && result) return result;
-      } catch {
-        // Fall through to the lightweight CPU thumbnail histogram.
-      } finally {
-        histogram.dispose();
-      }
-    }
-  }
-  return collectCpuBins(canvas);
-}
-
 /**
- * Generate a local upload thumbnail, blurred placeholder and optional RGB
- * histogram. Any decode or canvas failure returns null so the queue falls
- * back to the file-type icon without blocking the upload.
+ * Generate a local upload thumbnail and blurred placeholder. Any decode or
+ * canvas failure returns null so the queue falls back to the file-type icon
+ * without blocking the upload.
  */
 export async function preprocessUploadPreview(file: File): Promise<UploadPreview | null> {
   if (typeof document === 'undefined') return null;
@@ -196,14 +158,12 @@ export async function preprocessUploadPreview(file: File): Promise<UploadPreview
     if (!thumbBlob || !placeholderBlob) throw new Error('thumbnail encode failed');
     thumbnailUrl = URL.createObjectURL(thumbBlob);
     placeholderUrl = URL.createObjectURL(placeholderBlob);
-    const histogram = await computeHistogram(thumb);
     let disposed = false;
     return {
       thumbnail: thumbnailUrl,
       placeholder: placeholderUrl,
       width: thumb.width,
       height: thumb.height,
-      histogram,
       dispose: () => {
         if (disposed) return;
         disposed = true;

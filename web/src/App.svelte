@@ -20,6 +20,7 @@
   import PropertiesDialog from './lib/components/PropertiesDialog.svelte';
   import RemoteMountDialog from './lib/components/RemoteMountDialog.svelte';
   import { remoteLatency } from './lib/remoteLatency.svelte';
+  import { shouldAutoDockPlainText } from './lib/editorAutoDock';
   import {
     extractMarkdownOutline,
     type MarkdownHeading,
@@ -43,6 +44,7 @@
   import { downloadWithBestTransport } from './lib/webrtcDownload';
   import { resolveViewPreference, type FileView } from './lib/viewPref';
   import { connectEvents, disconnectEvents, realtimeActive, realtimeEvent } from './lib/events';
+  import { storageGet, storageKeys, storageRemove, storageSet } from './lib/storage';
   import {
     addNotification,
     clearNotifications,
@@ -164,6 +166,7 @@
   let filesRefreshing = $state(false);
   let filesLoadingMore = $state(false);
   let listGeneration = 0;
+  let openEditorRequest = 0;
   let listAbort: AbortController | null = null;
   let loadMoreAbort: AbortController | null = null;
   let usageAbort: AbortController | null = null;
@@ -249,9 +252,12 @@
   const LIVE_PREVIEW_LIMIT = 300_000;
   let editorPreviewSource = $state('');
   let editorPreviewStale = $state(false);
+  let editorOutlineSource = $state('');
+  let editorOutlineTimer: ReturnType<typeof setTimeout> | null = null;
   let previewTimer: ReturnType<typeof setTimeout> | null = null;
   let previewElement = $state<HTMLDivElement | null>(null);
   let editorDocked = $state(false);
+  let editorAutoDockPending = $state(false);
   let editorOutlineOpen = $state(true);
   let editorActiveHeadingId = $state<string | null>(null);
   let editorCursorLine = $state(0);
@@ -455,8 +461,25 @@
       : '',
   );
 
+  $effect(() => {
+    const content = editorContent;
+    if (!editorOpen || !isMarkdown(editorName)) return;
+    if (content === editorOutlineSource) return;
+    if (editorOutlineTimer) clearTimeout(editorOutlineTimer);
+    editorOutlineTimer = setTimeout(() => {
+      editorOutlineTimer = null;
+      if (editorOpen) editorOutlineSource = content;
+    }, 180);
+    return () => {
+      if (editorOutlineTimer) {
+        clearTimeout(editorOutlineTimer);
+        editorOutlineTimer = null;
+      }
+    };
+  });
+
   let editorOutline = $derived(
-    isMarkdown(editorName) ? extractMarkdownOutline(editorContent) : [],
+    isMarkdown(editorName) ? extractMarkdownOutline(editorOutlineSource) : [],
   );
 
   $effect(() => {
@@ -469,6 +492,18 @@
       else break;
     }
     if (editorActiveHeadingId !== active) editorActiveHeadingId = active;
+  });
+
+  $effect(() => {
+    if (!editorOpen || !editorAutoDockPending || !editorPreview) return;
+    const element = previewElement;
+    if (!element) return;
+    editorAutoDockPending = false;
+    if (typeof window === 'undefined' || window.innerWidth <= 900) return;
+    if (element.scrollHeight > element.clientHeight + 2) {
+      editorDocked = true;
+      editorOutlineOpen = true;
+    }
   });
 
   function enhanceMarkdownCodeBlocks(element: HTMLElement): void {
@@ -706,9 +741,8 @@
   }
 
   function toggleEditorDocked(): void {
-    if (!isMarkdown(editorName)) return;
     editorDocked = !editorDocked;
-    if (editorDocked) {
+    if (editorDocked && isMarkdown(editorName)) {
       editorOutlineOpen = typeof window === 'undefined' ? true : window.innerWidth > 900;
     }
   }
@@ -845,6 +879,11 @@
   }
 
   function refreshEditorPreview(): void {
+    if (editorContent.length > LIVE_PREVIEW_LIMIT) {
+      editorPreviewSource = '';
+      editorPreviewStale = true;
+      return;
+    }
     editorPreviewSource = editorContent;
     editorPreviewStale = false;
   }
@@ -1120,14 +1159,10 @@
   onMount(() => {
     initLanguage();
     void loadBranding();
-    try {
-      theme = resolveTheme(
-        localStorage.getItem('filehub.theme'),
-        window.matchMedia('(prefers-color-scheme: dark)').matches,
-      );
-    } catch (error) {
-      console.warn('could not read theme preference', error);
-    }
+    theme = resolveTheme(
+      storageGet('filehub.theme'),
+      window.matchMedia('(prefers-color-scheme: dark)').matches,
+    );
 
     applyTheme(theme);
     const compactQuery = window.matchMedia('(max-width: 640px)');
@@ -1158,9 +1193,57 @@
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
       const typing = isTypingTarget(event.target);
+      const blockingOverlay =
+        Boolean(
+          $notice ||
+            confirmState ||
+            nameDialog ||
+            transfer ||
+            properties ||
+            dirStatsOpen ||
+            searchModalOpen ||
+            accountOpen ||
+            mountDialogOpen ||
+            preview ||
+            shareTargets ||
+            shareCurrent ||
+            searchShare ||
+            searchShareTarget,
+        ) ||
+        Boolean(
+          document.querySelector(
+            '.confirm-overlay, .dialog-overlay, .notice-overlay, .account-overlay, .backdrop, .ui-dialog-overlay, .lightbox, .terminal-overlay:not(.minimized):not(.hidden), .properties-overlay, .qr-overlay, .crop-overlay, .overlay[role="presentation"]',
+          ),
+        );
+      if (blockingOverlay) return;
 
-      if (event.key === '/' && !typing) {
+      if (editorOpen) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeEditor();
+          return;
+        }
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+          event.preventDefault();
+          void saveEditor({ closeAfter: false });
+          return;
+        }
+        if (
+          (event.metaKey || event.ctrlKey) &&
+          event.shiftKey &&
+          event.key.toLowerCase() === 'p' &&
+          isMarkdown(editorName) &&
+          !editorReadOnly
+        ) {
+          event.preventDefault();
+          toggleEditorPreview();
+        }
+        return;
+      }
+
+      if (event.key === '/' && !typing && !fileShortcutsBlocked()) {
         event.preventDefault();
         searchInput?.focus();
         return;
@@ -1179,8 +1262,6 @@
       if (event.key === 'Escape') {
         if (pathMenuOpen) {
           pathMenuOpen = false;
-        } else if (editorOpen) {
-          closeEditor();
         } else if (searchActive) {
           exitSearch();
         } else if (sidebarOpen) {
@@ -1208,29 +1289,17 @@
         }
         return;
       }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && editorOpen) {
-        event.preventDefault();
-        void saveEditor({ closeAfter: false });
-        return;
-      }
       if (
         (event.metaKey || event.ctrlKey) &&
-        event.shiftKey &&
-        event.key.toLowerCase() === 'p' &&
-        editorOpen &&
-        isMarkdown(editorName) &&
-        !editorReadOnly
+        event.key.toLowerCase() === 'a' &&
+        !typing &&
+        !fileShortcutsBlocked()
       ) {
-        event.preventDefault();
-        toggleEditorPreview();
-        return;
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a' && !typing) {
         event.preventDefault();
         selected = entries.map((entry) => entry.name);
         return;
       }
-      if (event.key === 'Delete' && selected.length > 0 && !typing) {
+      if (event.key === 'Delete' && selected.length > 0 && !typing && !fileShortcutsBlocked()) {
         event.preventDefault();
         void deleteSelected();
       }
@@ -1238,6 +1307,10 @@
 
     const unsubscribeEvents = realtimeEvent.subscribe((event) => {
       if (!event) return;
+      if (event.type === 'session.expired') {
+        resetSessionState();
+        return;
+      }
       if (event.type === 'roots.changed') {
         const rootId = Number(event.data.root_id ?? 0);
         const online = event.data.online;
@@ -1411,11 +1484,7 @@
       typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches;
     theme = next === 'system' ? (prefersDark ? 'dark' : 'light') : next;
     applyTheme(theme);
-    try {
-      localStorage.setItem('filehub.theme', next);
-    } catch (error) {
-      console.warn('could not persist theme preference', error);
-    }
+    storageSet('filehub.theme', next);
   }
 
   function setThemePreference(next: ThemePreference): void {
@@ -1515,6 +1584,8 @@
     filesLoading = true;
     filesLoadedOnce = false;
     historyReady = false;
+    uploadBatchDone = 0;
+    uploadBatchDoneBytes = 0;
     ensureNotificationOwner(auth.user.id);
     connectEvents(auth.user.id);
     attachUploads(auth.user.id);
@@ -1544,10 +1615,7 @@
           if (auth.user.must_change_password) return;
         } catch (error) {
           if (error instanceof ApiError && error.status === 401) {
-            uploadManager.detach();
-            user = null;
-            userRemote = null;
-            csrf = '';
+            resetSessionState();
             return;
           }
           console.warn('could not refresh session', error);
@@ -1561,12 +1629,12 @@
   async function restoreJobs(userId: number): Promise<void> {
     const seenKey = `filehub.jobs.seen.${userId}`;
     const notifiedKey = `filehub.jobs.notified.${userId}`;
-    const stored = Number(localStorage.getItem(seenKey));
+    const stored = Number(storageGet(seenKey));
     const since =
       Number.isFinite(stored) && stored > 0 ? Math.floor(stored) : Math.floor(Date.now() / 1000);
     let notified: string[] = [];
     try {
-      const raw = JSON.parse(localStorage.getItem(notifiedKey) ?? '[]') as unknown;
+      const raw = JSON.parse(storageGet(notifiedKey) ?? '[]') as unknown;
       if (Array.isArray(raw)) {
         notified = raw.filter((value): value is string => typeof value === 'string');
       }
@@ -1578,7 +1646,9 @@
     try {
       jobs = await api.jobs(since);
     } catch (error) {
-      if (!(error instanceof ApiError && error.status === 401)) {
+      if (error instanceof ApiError && error.status === 401) {
+        resetSessionState();
+      } else {
         console.warn('could not restore jobs', error);
       }
       return;
@@ -1633,12 +1703,8 @@
         );
       }
     }
-    try {
-      localStorage.setItem(seenKey, String(Math.floor(Date.now() / 1000)));
-      localStorage.setItem(notifiedKey, JSON.stringify(notified.slice(-100)));
-    } catch {
-      // Storage may be unavailable; restoring jobs still works.
-    }
+    storageSet(seenKey, String(Math.floor(Date.now() / 1000)));
+    storageSet(notifiedKey, JSON.stringify(notified.slice(-100)));
   }
 
   function jobFailureMessage(data: Record<string, unknown>): string {
@@ -1663,11 +1729,7 @@
   }
 
   function shareNotifyEnabled(): boolean {
-    try {
-      return localStorage.getItem('filehub.notify.share_activity') !== '0';
-    } catch {
-      return true;
-    }
+    return storageGet('filehub.notify.share_activity') !== '0';
   }
 
   function notifyShareActivity(type: string, data: Record<string, unknown>): void {
@@ -1721,6 +1783,10 @@
 
   function attachUploads(userId: number): void {
     uploadManager.attach(userId, () => csrf, {
+      onBatchStart: () => {
+        uploadBatchDone = 0;
+        uploadBatchDoneBytes = 0;
+      },
       onUploaded: (rootId, directory, size) => {
         uploadBatchDone += 1;
         uploadBatchDoneBytes += size;
@@ -1794,6 +1860,138 @@
     }
   }
 
+  function resetSessionState(): void {
+    endEditPresence();
+    uploadManager.detach();
+    disconnectEvents();
+    clearNotifications();
+    if (editorOpen || editorSaving) closeEditor(true);
+    openEditorRequest += 1;
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = null;
+    }
+    if (editorOutlineTimer) {
+      clearTimeout(editorOutlineTimer);
+      editorOutlineTimer = null;
+    }
+    if (usagePollTimer) {
+      clearTimeout(usagePollTimer);
+      usagePollTimer = null;
+    }
+    if (rootsRefreshTimer !== null) {
+      clearTimeout(rootsRefreshTimer);
+      rootsRefreshTimer = null;
+    }
+    if (activeListRefreshTimer !== null) {
+      clearTimeout(activeListRefreshTimer);
+      activeListRefreshTimer = null;
+    }
+    if (dirVersionTimer) {
+      clearInterval(dirVersionTimer);
+      dirVersionTimer = null;
+    }
+    if (thumbWarmTimer) {
+      clearTimeout(thumbWarmTimer);
+      thumbWarmTimer = 0;
+    }
+    usageAbort?.abort();
+    usageAbort = null;
+    listAbort?.abort();
+    listAbort = null;
+    loadMoreAbort?.abort();
+    loadMoreAbort = null;
+    searchAbort?.abort();
+    searchAbort = null;
+    abortDirSizeRequests();
+    stopFilesSlowHint();
+    stopBootSlowHint();
+    jobProgressRestored = false;
+    uploadBatchDone = 0;
+    uploadBatchDoneBytes = 0;
+    user = null;
+    userRemote = null;
+    preferences = null;
+    csrf = '';
+    loggingOut = false;
+    roots = [];
+    remoteMounts = {};
+    remoteCaps = {};
+    avatarFailures = {};
+    entries = [];
+    filesLoadedOnce = false;
+    filesLoading = false;
+    filesRefreshing = false;
+    filesLoadingMore = false;
+    currentPath = '';
+    currentReadOnly = false;
+    currentReadOnlyReason = null;
+    currentStale = false;
+    historyReady = false;
+    viewRootId = null;
+    viewPath = '';
+    activeRootId = null;
+    selected = [];
+    selectionAnchor = null;
+    dirSizes = {};
+    dirSizeErrors = {};
+    thumbVersions = {};
+    thumbFailures = {};
+    remoteEditors = {};
+    presenceRoot = null;
+    presencePath = '';
+    stopPresenceHeartbeat();
+    searchActive = false;
+    searchQuery = '';
+    searchResults = [];
+    searchSelected = [];
+    searchNextCursor = null;
+    searchModalOpen = false;
+    searchFiltersOpen = false;
+    preview = null;
+    properties = null;
+    shareTargets = null;
+    shareCurrent = null;
+    searchShare = null;
+    searchShareTarget = null;
+    confirmState = null;
+    nameDialog = null;
+    transfer = null;
+    archiveTargets = [];
+    dirStatsOpen = false;
+    accountOpen = false;
+    mountDialogOpen = false;
+    terminalOpen = false;
+    terminalMinimized = false;
+    pathMenuOpen = false;
+    contextMenu = null;
+    blankMenu = null;
+    searchMenu = null;
+    sortMenuOpen = false;
+    sidebarOpen = false;
+    usage = null;
+    usagePollAttempts = 0;
+    offlineOpen = false;
+    shareNotifySeen.clear();
+    // Clear user-scoped local data (paths, terminal history, pending uploads,
+    // job markers) while keeping harmless device preferences like theme/lang.
+    for (const key of storageKeys()) {
+      if (
+        key.startsWith('filehub.terminal.history') ||
+        key.startsWith('filehub.uploads.pending') ||
+        key.startsWith('filehub.jobs.') ||
+        key.startsWith('filehub.notifications') ||
+        key.startsWith('filehub.events.') ||
+        key.startsWith('filehub.notify.') ||
+        key.startsWith('filehub.rtc-upload') ||
+        key.startsWith('view:') ||
+        key.startsWith('sort:')
+      ) {
+        storageRemove(key);
+      }
+    }
+  }
+
   async function logout(): Promise<void> {
     if (loggingOut) return;
 
@@ -1804,34 +2002,7 @@
     } catch (error) {
       console.warn('logout request failed', error);
     } finally {
-      clearNotifications();
-      uploadManager.detach();
-      jobProgressRestored = false;
-      user = null;
-      userRemote = null;
-      preferences = null;
-      csrf = '';
-      disconnectEvents();
-      try {
-        for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-          const key = localStorage.key(index);
-          if (key?.startsWith('filehub.terminal.history')) localStorage.removeItem(key);
-        }
-      } catch (error) {
-        console.warn('failed to clear terminal history', error);
-      }
-      roots = [];
-      entries = [];
-      currentPath = '';
-      historyReady = false;
-      viewRootId = null;
-      viewPath = '';
-      currentReadOnly = false;
-      selected = [];
-      activeRootId = null;
-      usagePollAttempts = 0;
-      if (usagePollTimer) clearTimeout(usagePollTimer);
-      usagePollTimer = null;
+      resetSessionState();
       loggingOut = false;
     }
   }
@@ -2346,6 +2517,8 @@
     const generation = ++listGeneration;
     listAbort?.abort();
     loadMoreAbort?.abort();
+    loadMoreAbort = null;
+    filesLoadingMore = false;
     abortDirSizeRequests();
     dirSizeGeneration += 1;
     const controller = new AbortController();
@@ -2376,8 +2549,8 @@
     try {
       view = compactMobile
         ? 'tile'
-        : (resolveViewPreference(localStorage.getItem(`view:${rootId}:${path}`)) ?? DEFAULT_VIEW);
-      const savedSort = parseSortPreference(localStorage.getItem(`sort:${rootId}:${path}`));
+        : (resolveViewPreference(storageGet(`view:${rootId}:${path}`)) ?? DEFAULT_VIEW);
+      const savedSort = parseSortPreference(storageGet(`sort:${rootId}:${path}`));
       sortField = savedSort.field;
       sortOrder = savedSort.order;
       const result = await api.list(
@@ -2429,19 +2602,19 @@
       const sortKey = `sort:${result.root.id}:${result.path}`;
       try {
         if (!compactMobile) {
-          view = resolveViewPreference(localStorage.getItem(viewKey)) ?? DEFAULT_VIEW;
+          view = resolveViewPreference(storageGet(viewKey)) ?? DEFAULT_VIEW;
           // Pin the first resolved view to this directory so other directories
           // do not inherit it.
-          if (!localStorage.getItem(viewKey)) {
-            localStorage.setItem(viewKey, view);
+          if (storageGet(viewKey) === null) {
+            storageSet(viewKey, view);
           }
         }
 
-        const savedSort = parseSortPreference(localStorage.getItem(sortKey));
+        const savedSort = parseSortPreference(storageGet(sortKey));
         sortField = savedSort.field;
         sortOrder = savedSort.order;
-        if (!localStorage.getItem(sortKey)) {
-          localStorage.setItem(sortKey, `${sortField}:${sortOrder}`);
+        if (storageGet(sortKey) === null) {
+          storageSet(sortKey, `${sortField}:${sortOrder}`);
         }
       } catch (error) {
         console.warn('could not persist view preference', error);
@@ -2500,7 +2673,8 @@
     } catch (error) {
       if (!isAbortError(error)) handleFilesError(error);
     } finally {
-      if (generation === listGeneration) filesLoadingMore = false;
+      if (loadMoreAbort === controller) loadMoreAbort = null;
+      filesLoadingMore = false;
     }
   }
 
@@ -2510,6 +2684,7 @@
   const dirSizeQueue: Array<() => void> = [];
   const DIR_SIZE_CONCURRENCY = 6;
   const DIR_SIZE_MAX_RETRIES = 2;
+  const DIR_SIZE_MAX_POLLS = 30;
   let dirSizeActive = 0;
 
   function abortDirSizeRequests(): void {
@@ -2584,6 +2759,20 @@
     }
   }
 
+  function scheduleDirSizeRetry(
+    key: string,
+    rootId: number,
+    path: string,
+    generation: number,
+    delay: number,
+  ): void {
+    const timer = setTimeout(() => {
+      dirSizeTimers.delete(key);
+      void requestDirectorySize(key, rootId, path, generation);
+    }, delay);
+    dirSizeTimers.set(key, timer);
+  }
+
   async function requestDirectorySize(
     key: string,
     rootId: number,
@@ -2591,6 +2780,10 @@
     generation: number,
   ): Promise<void> {
     if (generation !== dirSizeGeneration) return;
+    if (document.visibilityState === 'hidden') {
+      scheduleDirSizeRetry(key, rootId, path, generation, 5000);
+      return;
+    }
     const controller = new AbortController();
     dirSizeControllers.add(controller);
     try {
@@ -2625,18 +2818,15 @@
         return;
       }
       const attempts = (dirSizeAttempts.get(key) ?? 0) + 1;
-      if (attempts > 150) {
+      if (attempts > DIR_SIZE_MAX_POLLS) {
         keepDirSizeValue(key);
         dirSizeErrors = { ...dirSizeErrors, [key]: t($language, '统计超时') };
         dirSizeAttempts.delete(key);
         return;
       }
       dirSizeAttempts.set(key, attempts);
-      const timer = setTimeout(() => {
-        dirSizeTimers.delete(key);
-        void requestDirectorySize(key, rootId, path, generation);
-      }, 2000);
-      dirSizeTimers.set(key, timer);
+      const delay = Math.min(15_000, 1500 * 2 ** Math.min(attempts - 1, 4));
+      scheduleDirSizeRetry(key, rootId, path, generation, delay);
     } catch (error) {
       if (isAbortError(error) || generation !== dirSizeGeneration) return;
       // Remote size scans can time out while the peer is busy. Retry a couple
@@ -2644,14 +2834,7 @@
       const attempt = (dirSizeAttempts.get(key) ?? 0) + 1;
       if (attempt <= DIR_SIZE_MAX_RETRIES) {
         dirSizeAttempts.set(key, attempt);
-        const timer = setTimeout(
-          () => {
-            dirSizeTimers.delete(key);
-            void requestDirectorySize(key, rootId, path, generation);
-          },
-          1000 * attempt * attempt,
-        );
-        dirSizeTimers.set(key, timer);
+        scheduleDirSizeRetry(key, rootId, path, generation, 1000 * attempt * attempt);
         return;
       }
       keepDirSizeValue(key);
@@ -2919,10 +3102,7 @@
       return;
     }
     if (error instanceof ApiError && error.status === 401) {
-      uploadManager.detach();
-      user = null;
-      userRemote = null;
-      csrf = '';
+      resetSessionState();
       return;
     }
     if (error instanceof ApiError && error.code === 'PASSWORD_CHANGE_REQUIRED') {
@@ -4284,7 +4464,9 @@
       properties ||
       dirStatsOpen ||
       searchModalOpen ||
-      accountOpen,
+      accountOpen ||
+      mountDialogOpen ||
+      terminalOpen,
     );
   }
 
@@ -5211,7 +5393,7 @@
       sortOrder = field === 'name' ? 'asc' : 'desc';
     }
     if (activeRootId !== null) {
-      localStorage.setItem(`sort:${activeRootId}:${currentPath}`, `${sortField}:${sortOrder}`);
+      storageSet(`sort:${activeRootId}:${currentPath}`, `${sortField}:${sortOrder}`);
       void loadList(activeRootId, currentPath);
     }
   }
@@ -5227,12 +5409,8 @@
       return;
     }
     view = next;
-    try {
-      if (activeRootId !== null) {
-        localStorage.setItem(`view:${activeRootId}:${currentPath}`, next);
-      }
-    } catch (error) {
-      console.warn('could not persist view preference', error);
+    if (activeRootId !== null) {
+      storageSet(`view:${activeRootId}:${currentPath}`, next);
     }
   }
 
@@ -5357,6 +5535,7 @@
 
   function closeEditor(force = false): void {
     if (editorSaving && !force) return;
+    openEditorRequest += 1;
     if (!force && editorDirty && !editorReadOnly) {
       confirmState = {
         title: t($language, '关闭编辑器'),
@@ -5376,13 +5555,19 @@
       clearTimeout(previewTimer);
       previewTimer = null;
     }
+    if (editorOutlineTimer) {
+      clearTimeout(editorOutlineTimer);
+      editorOutlineTimer = null;
+    }
     editorPreviewSource = '';
     editorPreviewStale = false;
+    editorOutlineSource = '';
     editorCodeMounted = false;
     editorPreviewScrollTop = 0;
     editorOpen = false;
     editorRootId = null;
     editorDocked = false;
+    editorAutoDockPending = false;
     editorOutlineOpen = true;
     editorActiveHeadingId = null;
     editorCursorLine = 0;
@@ -5391,10 +5576,12 @@
 
   async function openEditor(entry: Entry): Promise<void> {
     if (activeRootId === null) return;
+    const request = ++openEditorRequest;
     const rootId = activeRootId;
     const path = joinPath(currentPath, entry.name);
     try {
       const probe = await api.probeFile(rootId, path);
+      if (request !== openEditorRequest) return;
       if (!probe.is_text) {
         const tooLarge = probe.reason === 'too_large';
         showNoticeAction(
@@ -5409,16 +5596,19 @@
         return;
       }
       const file = await api.getFile(rootId, path);
+      if (request !== openEditorRequest) return;
       editorRootId = rootId;
       editorName = entry.name;
       editorPath = path;
       editorContent = file.content;
       editorOriginalContent = file.content;
+      editorOutlineSource = file.content;
       editorEtag = file.etag;
       editorError = '';
       editorPreview = isMarkdown(entry.name);
-      editorPreviewSource = editorPreview ? file.content : '';
-      editorPreviewStale = false;
+      const initialTooLarge = editorPreview && file.content.length > LIVE_PREVIEW_LIMIT;
+      editorPreviewSource = editorPreview && !initialTooLarge ? file.content : '';
+      editorPreviewStale = initialTooLarge;
       editorReadOnly = file.writable === false || currentReadOnly;
       editorReadOnlyReason =
         file.writable === false
@@ -5434,7 +5624,13 @@
         editorReadOnly = true;
         editorReadOnlyReason = 'lossy';
       }
-      editorDocked = false;
+      const markdown = editorPreview;
+      const viewport =
+        typeof window === 'undefined'
+          ? { width: 0, height: 0 }
+          : { width: window.innerWidth, height: window.innerHeight };
+      editorDocked = !markdown && shouldAutoDockPlainText(file.content, viewport);
+      editorAutoDockPending = markdown && viewport.width > 900;
       editorOutlineOpen = true;
       editorActiveHeadingId = null;
       editorCursorLine = 0;
@@ -5444,6 +5640,7 @@
       editorOpen = true;
       if (!editorReadOnly) beginEditPresence(rootId, path);
     } catch (error) {
+      if (request !== openEditorRequest) return;
       if (error instanceof ApiError && (error.status === 400 || error.status === 415)) {
         showUnsupported(entry);
       } else {
@@ -5469,8 +5666,10 @@
     editorEncoding = file.encoding ?? 'utf-8';
     editorBom = file.bom ?? false;
     editorLossy = file.lossy ?? false;
-    editorPreviewSource = editorPreview ? file.content : '';
-    editorPreviewStale = false;
+    editorOutlineSource = file.content;
+    const tooLarge = editorPreview && file.content.length > LIVE_PREVIEW_LIMIT;
+    editorPreviewSource = editorPreview && !tooLarge ? file.content : '';
+    editorPreviewStale = tooLarge;
     editorReadOnly = file.writable === false || currentReadOnly || editorLossy;
     editorReadOnlyReason = editorLossy
       ? 'lossy'
@@ -6508,7 +6707,7 @@
               <div class:view-hidden={appView !== 'shares'}>
                 {#await import('./lib/components/SharesPage.svelte') then module}
                   {@const SharesPage = module.default}
-                  <SharesPage {csrf} />
+                  <SharesPage {csrf} active={appView === 'shares'} />
                 {/await}
               </div>
             {/if}
@@ -7388,6 +7587,7 @@
         open
         class="editor-panel"
         class:docked={editorDocked}
+        style={`--docked-editor-width:${isMarkdown(editorName) ? '1180px' : '940px'}`}
         aria-labelledby="editor-title"
         onclick={(event) => event.stopPropagation()}
       >
@@ -7423,27 +7623,25 @@
                 {editorPreview ? t($language, '编辑') : t($language, '预览')}
               </button>
             {/if}
-            {#if isMarkdown(editorName)}
+            <button
+              type="button"
+              class="ghost"
+              title={editorDocked ? t($language, '切换到浮窗模式') : t($language, '停靠到主区域')}
+              aria-pressed={editorDocked}
+              onclick={() => toggleEditorDocked()}
+            >
+              {editorDocked ? t($language, '浮窗') : t($language, '停靠')}
+            </button>
+            {#if editorDocked && isMarkdown(editorName)}
               <button
                 type="button"
-                class="ghost"
-                title={editorDocked ? t($language, '还原为弹窗') : t($language, '停靠到主区域')}
-                aria-pressed={editorDocked}
-                onclick={() => toggleEditorDocked()}
+                class="ghost outline-toggle"
+                aria-expanded={editorOutlineOpen}
+                title={editorOutlineOpen ? t($language, '隐藏大纲') : t($language, '显示大纲')}
+                onclick={() => (editorOutlineOpen = !editorOutlineOpen)}
               >
-                {editorDocked ? t($language, '还原') : t($language, '停靠')}
+                {t($language, '大纲')}
               </button>
-              {#if editorDocked}
-                <button
-                  type="button"
-                  class="ghost outline-toggle"
-                  aria-expanded={editorOutlineOpen}
-                  title={editorOutlineOpen ? t($language, '隐藏大纲') : t($language, '显示大纲')}
-                  onclick={() => (editorOutlineOpen = !editorOutlineOpen)}
-                >
-                  {t($language, '大纲')}
-                </button>
-              {/if}
             {/if}
             <button
               type="button"
@@ -8762,7 +8960,7 @@
 
   .editor-panel.docked .editor-layout {
     width: 100%;
-    max-width: 1180px;
+    max-width: var(--docked-editor-width, 1180px);
     margin: 0 auto;
     padding: 0 20px;
     gap: 24px;
@@ -8770,7 +8968,7 @@
 
   .editor-panel.docked .editor-header-inner,
   .editor-panel.docked .editor-footer-inner {
-    max-width: 1180px;
+    max-width: var(--docked-editor-width, 1180px);
     padding: 0 20px;
   }
 

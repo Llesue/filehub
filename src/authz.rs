@@ -50,6 +50,19 @@ pub async fn resolve_many(
     paths: Vec<String>,
     require_write: bool,
 ) -> Result<Vec<ResolvedPath>, AppError> {
+    resolve_many_results(state, user_id, root_id, paths, require_write)
+        .await?
+        .into_iter()
+        .collect()
+}
+
+pub async fn resolve_many_results(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root_id: i64,
+    paths: Vec<String>,
+    require_write: bool,
+) -> Result<Vec<Result<ResolvedPath, AppError>>, AppError> {
     let roots = state
         .db
         .list_roots(user_id)
@@ -85,7 +98,7 @@ pub async fn resolve_many(
             .collect()
     })
     .await
-    .map_err(|err| AppError::internal(anyhow::anyhow!("authorization task failed: {err}")))?
+    .map_err(|err| AppError::internal(anyhow::anyhow!("authorization task failed: {err}")))
 }
 
 fn resolve_sync(
@@ -175,9 +188,9 @@ fn resolve_sync(
                         ));
                     };
 
-                    let (link_dev, link_ino) = crate::platform::metadata_identity(&metadata);
+                    let (link_dev, link_ino) = crate::platform::metadata_identity(&next, &metadata);
                     let (target_dev, target_ino) =
-                        crate::platform::metadata_identity(&target_metadata);
+                        crate::platform::metadata_identity(&target, &target_metadata);
                     let link_matches = link.link_dev == link_dev
                         && link.link_ino == link_ino
                         && link.link_mtime == crate::platform::metadata_mtime(&metadata);

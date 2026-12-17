@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api } from '../api';
   import { language, t } from '../i18n';
   import Icon from './Icon.svelte';
@@ -41,6 +41,8 @@
   let pendingCode = $state<string | null>(null);
   let pendingCodeLine = $state<string | null>(null);
   let inputElement = $state<HTMLInputElement | null>(null);
+  let terminalBody = $state<HTMLElement | null>(null);
+  let followOutput = true;
   let socket = $state<WebSocket | null>(null);
   let connected = $state(false);
   let offsetX = $state(0);
@@ -67,7 +69,7 @@
       const files = listing.entries.length - directories;
       const diskTotal = usage.disks.reduce((sum, disk) => sum + disk.total, 0);
       const diskUsed = usage.disks.reduce((sum, disk) => sum + disk.used, 0);
-      lines = [
+      setLines([
         { kind: 'system', text: t($language, '当前目录：/{path}', { path: workdir }) },
         {
           kind: 'system',
@@ -90,14 +92,14 @@
             files,
           }),
         },
-      ];
+      ]);
     } catch (error) {
-      lines = [
+      setLines([
         {
           kind: 'error',
           text: error instanceof Error ? error.message : t($language, '无法读取终端信息'),
         },
-      ];
+      ]);
     }
   }
 
@@ -157,8 +159,14 @@
     return segments;
   }
 
+  const MAX_LINES = 2000;
+
+  function setLines(next: Line[]): void {
+    lines = next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next;
+  }
+
   function append(kind: Line['kind'], text: string): void {
-    lines = [...lines, { kind, text }];
+    setLines([...lines, { kind, text }]);
   }
 
   function send(message: unknown): boolean {
@@ -248,6 +256,21 @@
   });
 
   $effect(() => {
+    const count = lines.length;
+    if (!count || !followOutput) return;
+    void tick().then(() => {
+      const element = terminalBody;
+      if (element && followOutput) element.scrollTop = element.scrollHeight;
+    });
+  });
+
+  function onTerminalScroll(): void {
+    const element = terminalBody;
+    if (!element) return;
+    followOutput = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+  }
+
+  $effect(() => {
     if (!visible) return;
     if (!started) {
       started = true;
@@ -323,7 +346,7 @@
     input = '';
 
     if (pendingCode) {
-      lines = [...lines, { kind: 'input', text: '$ ********' }];
+      setLines([...lines, { kind: 'input', text: '$ ********' }]);
       const command = pendingCodeLine ?? '';
       const code = line;
       pendingCode = null;
@@ -336,7 +359,7 @@
       return;
     }
 
-    lines = [...lines, { kind: 'input', text: `$ ${line}` }];
+    setLines([...lines, { kind: 'input', text: `$ ${line}` }]);
 
     if (line === 'exit' || line === 'quit') {
       disconnect();
@@ -350,7 +373,7 @@
       if (line.toLowerCase() === 'y') {
         execute(command, true);
       } else {
-        lines = [...lines, { kind: 'system', text: t($language, '已取消删除。') }];
+        setLines([...lines, { kind: 'system', text: t($language, '已取消删除。') }]);
         focusInput();
       }
       return;
@@ -358,10 +381,10 @@
 
     if (/^rm(?:\s|$)/.test(line) && !/\s-y(?:\s|$)/.test(line)) {
       pendingDelete = line;
-      lines = [
+      setLines([
         ...lines,
         { kind: 'prompt', text: t($language, '确认删除？输入 y 确认，其他内容取消。') },
-      ];
+      ]);
       focusInput();
       return;
     }
@@ -427,7 +450,7 @@
         </button>
       </div>
     </header>
-    <div class="terminal-body">
+    <div class="terminal-body" bind:this={terminalBody} onscroll={onTerminalScroll}>
       <div class="scrollback">
         {#each lines as line, index (index)}
           <pre class={line.kind}>{#each ansiSegments(line.text) as segment, segmentIndex (segmentIndex)}<span

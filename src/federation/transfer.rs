@@ -34,18 +34,22 @@ const UPLOAD_CONCURRENCY: usize = 3;
 /// instance busy while the previous chunk is still being stored upstream.
 const CHAINED_UPLOAD_CONCURRENCY: usize = 6;
 const COPY_BUFFER: usize = 256 * 1024;
+/// Report remote copy progress more often than the old 4 MiB steps so the
+/// progress card stays responsive; JobContext::report still throttles DB
+/// writes to roughly once per second.
+const PROGRESS_REPORT_BYTES: u64 = 512 * 1024;
 
 /// A comparative probe must be large enough to see steady-state throughput.
 /// The total is split into two equal windows after a warm-up prefix.
-const PROBE_MIN_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
-const PROBE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-const PROBE_MAX_WARMUP_BYTES: u64 = 8 * 1024 * 1024;
+const PROBE_MIN_TOTAL_BYTES: u64 = 2 * 1024 * 1024;
+const PROBE_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+const PROBE_MAX_WARMUP_BYTES: u64 = 2 * 1024 * 1024;
 /// Negative decisions (relay won) are re-probed sooner than positive ones.
 const NEGATIVE_DECISION_SECONDS: u64 = 60;
 
 fn probe_plan(job_bytes: u64) -> (u64, u64) {
     let chunk = crate::federation::data::CHUNK as u64;
-    let total = (job_bytes / 4)
+    let total = (job_bytes / 8)
         .clamp(PROBE_MIN_TOTAL_BYTES, PROBE_MAX_TOTAL_BYTES)
         .max(chunk * 3);
     let warmup = ((total / 4).clamp(chunk, PROBE_MAX_WARMUP_BYTES))
@@ -82,8 +86,18 @@ async fn open_ws_session(
     base: &str,
     token: &str,
     grant: i64,
+    allow_loopback: bool,
+    allow_plaintext_lan: bool,
 ) -> Option<crate::federation::data::DataSession> {
-    match crate::federation::data::DataSession::connect_ws(base, token, grant).await {
+    match crate::federation::data::DataSession::connect_ws(
+        base,
+        token,
+        grant,
+        allow_loopback,
+        allow_plaintext_lan,
+    )
+    .await
+    {
         Ok(session) => Some(session),
         Err(error) => {
             tracing::warn!(%error, "data websocket connect failed");
@@ -127,6 +141,8 @@ async fn open_rtc_session(
                 &stun_list,
                 Some(&bind_addrs),
                 crate::federation::webrtc::PathMode::Public,
+                federation.allow_loopback,
+                federation.allow_plaintext_lan,
             ),
         )
         .await;
@@ -190,6 +206,8 @@ async fn open_rtc_session(
             &[],
             None,
             crate::federation::webrtc::PathMode::Overlay,
+            federation.allow_loopback,
+            federation.allow_plaintext_lan,
         ),
     )
     .await
@@ -299,7 +317,7 @@ impl DataSessions {
         let mut direct = false;
         if mount.chain_depth > 0 && has_capability(&mount, "direct-session") {
             match client
-                .direct_session(mount.grant_id, &self.instance_id)
+                .direct_session(mount.grant_id, &self.instance_id, None, None)
                 .await
             {
                 Ok(value) => {
@@ -342,7 +360,23 @@ impl DataSessions {
             return false;
         }
 
-        let cached = self.cached_decision(root.id, for_write);
+        let probe_upload_rx = has_capability(&mount, "probe-upload-rx");
+        let mut cached = self.cached_decision(root.id, for_write);
+        let may_probe = cached.is_none()
+            && settings.settings.federation.webrtc
+            && settings.settings.federation.webrtc_probe
+            && self.job_bytes >= settings.settings.federation.webrtc_min_job_bytes
+            && !self.force_ws.contains(&root.id)
+            && has_capability(&mount, crate::federation::webrtc::CAPABILITY)
+            && (!for_write || probe_upload_rx);
+        let probe_lock = may_probe.then(|| self.state.data_probe_lock(root.id, for_write));
+        let _probe_guard = match probe_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if may_probe {
+            cached = self.cached_decision(root.id, for_write);
+        }
         if cached.is_some() {
             self.stat(|stats| stats.cache_hits += 1);
         }
@@ -350,7 +384,6 @@ impl DataSessions {
         let cached_relay = cached.as_ref().is_some_and(|decision| !decision.use_rtc);
         let ws_possible = settings.settings.federation.data_ws
             && has_capability(&mount, crate::federation::data::CAPABILITY);
-        let probe_upload_rx = has_capability(&mount, "probe-upload-rx");
         let mut allow_rtc = settings.settings.federation.webrtc
             && self.job_bytes >= settings.settings.federation.webrtc_min_job_bytes
             && !self.force_ws.contains(&root.id)
@@ -405,7 +438,14 @@ impl DataSessions {
                 },
                 None,
             );
-            ws = open_ws_session(&base, &token, grant).await;
+            ws = open_ws_session(
+                &base,
+                &token,
+                grant,
+                settings.settings.federation.allow_loopback,
+                settings.settings.federation.allow_plaintext_lan,
+            )
+            .await;
             if ws.is_none() {
                 tracing::warn!(mount = mount.id, "data websocket connect failed");
             }
@@ -470,25 +510,10 @@ impl DataSessions {
             return true;
         }
 
-        let (warmup, window) = probe_plan(self.job_bytes);
-        self.ctx.set_transport(Some("http"), "probe", None);
-        let relay_rates = measure_path(
-            &mut ws,
-            for_write,
-            warmup,
-            window,
-            for_write && probe_upload_rx,
-        )
-        .await;
-        let relay_rates = match relay_rates {
-            Ok(rates) => Some(rates),
-            Err(error) => {
-                tracing::warn!(mount = mount.id, %error, "relay probe failed");
-                self.stat(|stats| stats.probe_failed += 1);
-                None
-            }
-        };
-
+        // Connect WebRTC first: when it is unavailable there is no need to
+        // spend probe bandwidth on the relay. Once both paths exist, measure
+        // their windows concurrently so the decision costs one probe instead
+        // of two serial probes.
         self.ctx.set_transport(Some("webrtc"), "connect", None);
         let Some(mut rtc) = open_rtc_session(&self.state, &base, &token, grant, &prefix).await
         else {
@@ -503,16 +528,33 @@ impl DataSessions {
             settings.settings.federation.transfer_stall_seconds,
             settings.settings.federation.transfer_min_kbps,
         );
-        self.ctx.set_transport(Some("webrtc"), "probe", None);
-        let rtc_rates = match measure_path(
-            &mut rtc,
-            for_write,
-            warmup,
-            window,
-            for_write && probe_upload_rx,
-        )
-        .await
-        {
+        let (warmup, window) = probe_plan(self.job_bytes);
+        self.ctx.set_transport(Some("http"), "probe", None);
+        let (relay_probe, rtc_probe) = tokio::join!(
+            measure_path(
+                &mut ws,
+                for_write,
+                warmup,
+                window,
+                for_write && probe_upload_rx,
+            ),
+            measure_path(
+                &mut rtc,
+                for_write,
+                warmup,
+                window,
+                for_write && probe_upload_rx,
+            )
+        );
+        let relay_rates = match relay_probe {
+            Ok(rates) => Some(rates),
+            Err(error) => {
+                tracing::warn!(mount = mount.id, %error, "relay probe failed");
+                self.stat(|stats| stats.probe_failed += 1);
+                None
+            }
+        };
+        let rtc_rates = match rtc_probe {
             Ok(rates) => rates,
             Err(error) => {
                 tracing::warn!(mount = mount.id, %error, "webrtc probe failed");
@@ -837,53 +879,71 @@ async fn collect_remote(
         size: 0,
         modified,
     });
-    let mut cursor: Option<String> = None;
-    loop {
-        let page = client
-            .list(grant, path, cursor.as_deref(), 1000, "name", "asc")
-            .await
-            .map_err(|error| error.into_app())?;
-        let items = page
-            .get("entries")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for item in items {
-            let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
-            let child_relative = join(relative, name);
-            let child_path = join(path, name);
-            if item.get("is_dir").and_then(Value::as_bool) == Some(true) {
-                Box::pin(collect_remote(
-                    client,
-                    grant,
-                    &child_path,
-                    &child_relative,
-                    entries,
-                    depth + 1,
-                ))
-                .await?;
-            } else {
+    // Walk iteratively. Child directory metadata comes from the directory
+    // listing itself, so each directory costs one list request instead of an
+    // extra stat request per directory.
+    let mut stack = vec![(path.to_owned(), relative.to_owned(), depth)];
+    while let Some((directory, dir_relative, dir_depth)) = stack.pop() {
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = client
+                .list(grant, &directory, cursor.as_deref(), 1000, "name", "asc")
+                .await
+                .map_err(|error| error.into_app())?;
+            let items = page
+                .get("entries")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for item in items {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains('/')
+                    || name.contains('\\')
+                    || name.contains('\0')
+                {
+                    return Err(AppError::invalid_path("invalid remote entry name"));
+                }
                 if entries.len() >= MAX_ENTRIES {
                     return Err(AppError::too_large("transfer contains too many entries"));
                 }
-                entries.push(Entry {
-                    relative: child_relative,
-                    source: child_path,
-                    is_dir: false,
-                    size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
-                    modified: item
-                        .get("modified")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default(),
-                });
+                let child_relative = join(&dir_relative, name);
+                let child_path = join(&directory, name);
+                let child_modified = item
+                    .get("modified")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default();
+                if item.get("is_dir").and_then(Value::as_bool) == Some(true) {
+                    if dir_depth + 1 > MAX_DEPTH {
+                        return Err(AppError::bad_request("directory tree is too deep"));
+                    }
+                    entries.push(Entry {
+                        relative: child_relative.clone(),
+                        source: child_path.clone(),
+                        is_dir: true,
+                        size: 0,
+                        modified: child_modified,
+                    });
+                    stack.push((child_path, child_relative, dir_depth + 1));
+                } else {
+                    entries.push(Entry {
+                        relative: child_relative,
+                        source: child_path,
+                        is_dir: false,
+                        size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
+                        modified: child_modified,
+                    });
+                }
             }
-        }
-        cursor = page
-            .get("next_cursor")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if cursor.is_none() {
-            break;
+            cursor = page
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
         }
     }
     Ok(())
@@ -1028,6 +1088,37 @@ impl tokio::io::AsyncWrite for LocalWriter {
     }
 }
 
+async fn create_local_writer(
+    target: PathBuf,
+    modified: Option<i64>,
+) -> Result<LocalWriter, AppError> {
+    let target = if target.exists() {
+        crate::fsops::unique_target(&target)
+    } else {
+        target
+    };
+    let parent = target
+        .parent()
+        .ok_or_else(|| AppError::invalid_path("destination has no parent"))?;
+    let temp = parent.join(format!(
+        ".filehub-transfer-{}.part",
+        crate::auth::random_token(8)
+    ));
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .await
+        .map_err(crate::fsops::io_error)?;
+    Ok(LocalWriter {
+        file,
+        temp,
+        target,
+        written: 0,
+        modified,
+    })
+}
+
 impl LocalWriter {
     async fn write(&mut self, data: &[u8]) -> Result<(), AppError> {
         self.file
@@ -1039,20 +1130,32 @@ impl LocalWriter {
     }
 
     async fn finish(self) -> Result<u64, AppError> {
-        let written = self.written;
-        self.file.sync_all().await.map_err(crate::fsops::io_error)?;
-        drop(self.file);
-        if let Some(modified) = self.modified
-            && let Some(modified) = std::time::UNIX_EPOCH
-                .checked_add(std::time::Duration::from_secs(modified.max(0) as u64))
-        {
-            crate::fsops::set_mtime(&self.temp, modified)?;
+        let LocalWriter {
+            file,
+            temp,
+            target,
+            written,
+            modified,
+        } = self;
+        let result = async {
+            file.sync_all().await.map_err(crate::fsops::io_error)?;
+            drop(file);
+            if let Some(modified) = modified
+                && let Some(modified) = std::time::UNIX_EPOCH
+                    .checked_add(std::time::Duration::from_secs(modified.max(0) as u64))
+            {
+                crate::fsops::set_mtime(&temp, modified)?;
+            }
+            tokio::fs::rename(&temp, &target)
+                .await
+                .map_err(crate::fsops::io_error)?;
+            Ok::<(), AppError>(())
         }
-        let _ = tokio::fs::remove_file(&self.target).await;
-        tokio::fs::rename(&self.temp, &self.target)
-            .await
-            .map_err(crate::fsops::io_error)?;
-        Ok(written)
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&temp).await;
+        }
+        result.map(|_| written)
     }
 
     async fn abort(&self) {
@@ -1128,12 +1231,15 @@ async fn open_stream_source(
         if data_ws_enabled(state, &mount)
             && let Some(token) = client.token()
         {
+            let settings = state.settings();
             match crate::federation::data::download(
                 client.base_url(),
                 token,
                 mount.grant_id,
                 source_relative,
                 offset,
+                settings.settings.federation.allow_loopback,
+                settings.settings.federation.allow_plaintext_lan,
             )
             .await
             {
@@ -1234,6 +1340,7 @@ async fn stream_upload(
                         last_report = Instant::now();
                     }
                 };
+                let settings = state.settings();
                 match crate::federation::data::upload(
                     client.base_url(),
                     token,
@@ -1244,6 +1351,8 @@ async fn stream_upload(
                     preserve_mtime.then_some(modified),
                     reader,
                     &mut report,
+                    settings.settings.federation.allow_loopback,
+                    settings.settings.federation.allow_plaintext_lan,
                 )
                 .await
                 {
@@ -1387,7 +1496,7 @@ async fn copy_one_data(
             let download =
                 source_session.download_to(source_relative, 0, &mut writer, &cancel, &mut ignore);
             let mut report = |sent: u64| {
-                if sent.saturating_sub(last) >= 4 * 1024 * 1024 || sent == size {
+                if sent.saturating_sub(last) >= PROGRESS_REPORT_BYTES || sent == size {
                     last = sent;
                     ctx.report(done, total, base.saturating_add(sent), total_bytes);
                 }
@@ -1449,7 +1558,7 @@ async fn copy_one_data(
             let mut last = 0_u64;
             loop {
                 let mut report = |sent: u64| {
-                    if sent.saturating_sub(last) >= 4 * 1024 * 1024 || sent == size {
+                    if sent.saturating_sub(last) >= PROGRESS_REPORT_BYTES || sent == size {
                         last = sent;
                         ctx.report(done, total, base.saturating_add(sent), total_bytes);
                     }
@@ -1527,16 +1636,8 @@ async fn copy_one_data(
                 .await
                 .map_err(crate::fsops::io_error)?;
         }
-        let temp = resolved.absolute.with_extension("filehub-part");
-        let mut writer = LocalWriter {
-            file: tokio::fs::File::create(&temp)
-                .await
-                .map_err(crate::fsops::io_error)?,
-            temp,
-            target: resolved.absolute,
-            written: 0,
-            modified: preserve_mtime.then_some(modified),
-        };
+        let mut writer =
+            create_local_writer(resolved.absolute, preserve_mtime.then_some(modified)).await?;
         let base = *copied;
         let cancel = ctx.token();
         let mut offset = 0_u64;
@@ -1549,7 +1650,7 @@ async fn copy_one_data(
                     &mut writer,
                     &cancel,
                     &mut |bytes| {
-                        if bytes.saturating_sub(last) >= 4 * 1024 * 1024 || bytes == size {
+                        if bytes.saturating_sub(last) >= PROGRESS_REPORT_BYTES || bytes == size {
                             last = bytes;
                             ctx.report(done, total, base.saturating_add(bytes), total_bytes);
                         }
@@ -1637,7 +1738,7 @@ async fn copy_one(
     sessions: &mut DataSessions,
 ) -> Result<(), AppError> {
     ctx.check_cancelled()?;
-    if copy_one_data(
+    let copied_data = Box::pin(copy_one_data(
         state,
         user_id,
         source_root,
@@ -1653,10 +1754,8 @@ async fn copy_one(
         total,
         ctx,
         sessions,
-    )
-    .await?
-    .is_some()
-    {
+    ));
+    if copied_data.await?.is_some() {
         return Ok(());
     }
     if (source_root.is_remote() || dest_root.is_remote())
@@ -1746,16 +1845,9 @@ async fn copy_one(
                 .await
                 .map_err(crate::fsops::io_error)?;
         }
-        let temp = resolved.absolute.with_extension("filehub-part");
-        Writer::Local(LocalWriter {
-            file: tokio::fs::File::create(&temp)
-                .await
-                .map_err(crate::fsops::io_error)?,
-            temp,
-            target: resolved.absolute,
-            written: 0,
-            modified: preserve_mtime.then_some(modified),
-        })
+        Writer::Local(
+            create_local_writer(resolved.absolute, preserve_mtime.then_some(modified)).await?,
+        )
     };
 
     let mut buffer = vec![0_u8; COPY_BUFFER];

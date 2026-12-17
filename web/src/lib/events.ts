@@ -42,6 +42,7 @@ const eventTypes = [
   'edit.presence',
   'user.features_changed',
   'roots.changed',
+  'remote.unmounted',
   'settings.changed',
   'updates.changed',
   'share.updated',
@@ -56,6 +57,8 @@ let heartbeat: ReturnType<typeof setInterval> | null = null;
 let tabId = '';
 let leader = false;
 let started = false;
+let suspended = false;
+let authCheckInFlight = false;
 let storage: Storage | null = null;
 let leaseKey = LEASE_PREFIX;
 
@@ -180,7 +183,7 @@ let openedOnce = false;
 let reconnecting = false;
 
 function openSource(): void {
-  if (source || typeof EventSource === 'undefined') return;
+  if (source || suspended || typeof EventSource === 'undefined') return;
   source = new EventSource('/api/v1/events', { withCredentials: true });
   // Treat the stream as active immediately so image requests can use async
   // thumbnails. If the connection fails, `onerror` switches back to sync.
@@ -202,6 +205,26 @@ function openSource(): void {
     // EventSource reconnects on its own; ask the app to resync after it opens.
     realtimeActive.set(false);
     reconnecting = true;
+    // EventSource does not expose the HTTP status. Probe the session endpoint
+    // once so a 401 stops the automatic reconnect loop instead of hammering
+    // an expired session forever.
+    if (authCheckInFlight) return;
+    authCheckInFlight = true;
+    void fetch('/api/v1/me', { credentials: 'include' })
+      .then((response) => {
+        if (response.status !== 401) return;
+        suspended = true;
+        closeSource();
+        const event = { type: 'session.expired', data: {} };
+        deliver(event);
+        broadcast(event);
+      })
+      .catch(() => {
+        // Network errors are handled by EventSource reconnect/resync.
+      })
+      .finally(() => {
+        authCheckInFlight = false;
+      });
   };
 }
 
@@ -278,6 +301,8 @@ function onPageHide(): void {
 export function connectEvents(userId: number): void {
   if (typeof window === 'undefined' || started) return;
   started = true;
+  suspended = false;
+  authCheckInFlight = false;
   tabId = tabIdentity();
   storage = openStorage();
   leaseKey = `${LEASE_PREFIX}.${userId}`;
@@ -307,6 +332,8 @@ export function connectEvents(userId: number): void {
 
 export function disconnectEvents(): void {
   started = false;
+  suspended = false;
+  authCheckInFlight = false;
   if (heartbeat) clearInterval(heartbeat);
   heartbeat = null;
   window.removeEventListener('storage', onStorage);

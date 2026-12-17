@@ -145,50 +145,39 @@ async fn sync_mode(
     }
 }
 
-fn store_cache(state: &Arc<AppState>, key: crate::state::FederationCacheKey, value: Value) {
-    let max_entries = state.settings().settings.federation.cache_entries.max(100);
-    let entries = value
+fn cached_entry_count(value: &Value) -> usize {
+    value
         .get("entries")
         .and_then(Value::as_array)
         .map(Vec::len)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn store_cache(state: &Arc<AppState>, key: crate::state::FederationCacheKey, value: Value) {
+    let max_entries = state.settings().settings.federation.cache_entries.max(100);
+    let entries = cached_entry_count(&value);
     if entries > 2000 {
         return;
     }
     let mut cache = state.federation_cache.lock();
     cache.insert(key, (crate::db::unix_now(), value));
-    let mut total: usize = cache
-        .values()
-        .map(|(_, value)| {
-            value
-                .get("entries")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0)
-        })
-        .sum();
+    let mut counts: Vec<(crate::state::FederationCacheKey, i64, usize)> = cache
+        .iter()
+        .map(|(key, (at, value))| (key.clone(), *at, cached_entry_count(value)))
+        .collect();
+    let mut total: usize = counts.iter().map(|(_, _, count)| *count).sum();
     if total <= max_entries {
         return;
     }
-    let mut keys: Vec<(crate::state::FederationCacheKey, i64)> = cache
-        .iter()
-        .map(|(key, (at, _))| (key.clone(), *at))
-        .collect();
-    keys.sort_by_key(|(_, at)| *at);
-    for (key, _) in keys {
-        cache.remove(&key);
-        total = cache
-            .values()
-            .map(|(_, value)| {
-                value
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or(0)
-            })
-            .sum();
+    // Prune oldest first using the entry counts already computed above; the
+    // previous implementation re-summed the whole cache after every removal.
+    counts.sort_by_key(|(_, at, _)| *at);
+    for (key, _, count) in counts {
         if total <= max_entries {
             break;
+        }
+        if cache.remove(&key).is_some() {
+            total = total.saturating_sub(count);
         }
     }
 }
@@ -873,27 +862,36 @@ pub async fn upload_status(
         .map(|items| items.iter().filter_map(Value::as_i64).collect())
         .unwrap_or_default();
     let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
-    let mut bitmap = vec![0_u8; ((chunks + 7) / 8) as usize];
-    let mut received = 0_i64;
-    for index in &received_chunks {
-        if *index >= 0 && *index < chunks {
-            bitmap[(index / 8) as usize] |= 1_u8 << (index % 8);
-            received += upload
-                .chunk_size
-                .min(upload.total_size - index * upload.chunk_size);
+    let mut union = std::collections::BTreeSet::new();
+    for index in 0..chunks {
+        if upload
+            .chunk_bitmap
+            .get((index / 8) as usize)
+            .is_some_and(|value| value & (1_u8 << (index % 8)) != 0)
+        {
+            union.insert(index);
         }
     }
-    state
-        .db
-        .update_upload_progress(&upload.id, user_id, received, bitmap)
-        .await
-        .map_err(AppError::internal)?;
+    for index in &received_chunks {
+        if *index >= 0 && *index < chunks {
+            union.insert(*index);
+        }
+    }
+    let merged_chunks: Vec<i64> = union.iter().copied().collect();
+    let received = merged_chunks
+        .iter()
+        .map(|index| {
+            upload
+                .chunk_size
+                .min(upload.total_size - index * upload.chunk_size)
+        })
+        .sum::<i64>();
     Ok(Json(json!({
         "upload_id": upload.id,
         "total_size": upload.total_size,
         "chunk_size": upload.chunk_size,
         "received": received,
-        "received_chunks": received_chunks,
+        "received_chunks": merged_chunks,
         "expires_at": upload.expires_at,
     })))
 }
@@ -1388,7 +1386,13 @@ pub async fn zip_files(
     let (client, mount) = client_for_root(state, user_id, root.id).await?;
     let limit = state.settings().settings.federation.stream_concurrency;
     let semaphore = state.federation_stream_semaphore(mount.id, limit);
-    let _stream_permit = semaphore
+    let stream_permit = semaphore
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests)?;
+    // Reserve the archive slot before collecting or spooling anything so a
+    // saturated ZIP lane cannot trigger a full remote download first.
+    let permit = state
+        .zip_semaphore()
         .try_acquire_owned()
         .map_err(|_| AppError::TooManyRequests)?;
     let settings = state.settings();
@@ -1405,9 +1409,12 @@ pub async fn zip_files(
         .cache_dir
         .join("zip-spool")
         .join(crate::auth::random_token(8));
-    crate::platform::create_private_dir_all(&spool).map_err(crate::fsops::io_error)?;
+    if let Err(error) = crate::platform::create_private_dir_all(&spool) {
+        return Err(crate::fsops::io_error(error));
+    }
     let mut downloaded: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut directories: Vec<String> = Vec::new();
+    let mut spool_error = None;
     for entry in &entries {
         if entry.is_dir {
             directories.push(entry.name.clone());
@@ -1420,34 +1427,44 @@ pub async fn zip_files(
         if let Err(error) =
             spool_download(&client, mount.grant_id, remote, &destination, max_bytes).await
         {
-            let _ = tokio::fs::remove_dir_all(&spool).await;
-            return Err(error);
+            spool_error = Some(error);
+            break;
         }
         downloaded.push((entry.name.clone(), destination));
     }
+    if let Some(error) = spool_error {
+        let _ = tokio::fs::remove_dir_all(&spool).await;
+        return Err(error);
+    }
 
-    let permit = state
-        .zip_semaphore()
-        .try_acquire_owned()
-        .map_err(|_| AppError::TooManyRequests)?;
     let count = downloaded.len();
     let (reader, writer) = tokio::io::duplex(64 * 1024);
     let spool_cleanup = spool.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _stream_permit = stream_permit;
         let mut zip = zip::ZipWriter::new_stream(SyncIoBridge::new(writer));
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
         for name in directories {
-            let _ = zip.add_directory(format!("{name}/"), options);
+            if let Err(error) = zip.add_directory(format!("{name}/"), options) {
+                tracing::warn!(%error, "remote zip directory entry failed");
+                break;
+            }
         }
         for (name, path) in downloaded {
-            if zip.start_file(name, options).is_err() {
+            if let Err(error) = zip.start_file(name, options) {
+                tracing::warn!(%error, path = %path.display(), "remote zip entry failed");
+                let _ = std::fs::remove_file(&path);
                 continue;
             }
             match std::fs::File::open(&path) {
                 Ok(mut file) => {
-                    let _ = std::io::copy(&mut file, &mut zip);
+                    if let Err(error) = std::io::copy(&mut file, &mut zip) {
+                        tracing::warn!(%error, path = %path.display(), "remote zip write failed");
+                        let _ = std::fs::remove_file(&path);
+                        break;
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%error, "remote zip spool file disappeared");
@@ -1455,8 +1472,10 @@ pub async fn zip_files(
             }
             let _ = std::fs::remove_file(&path);
         }
-        let _ = zip.finish();
-        let _ = std::fs::remove_dir(&spool_cleanup);
+        if let Err(error) = zip.finish() {
+            tracing::warn!(%error, "remote zip finish failed");
+        }
+        let _ = std::fs::remove_dir_all(&spool_cleanup);
         tracing::debug!(
             files = count,
             bytes = total_bytes,

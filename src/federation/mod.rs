@@ -11,3 +11,4 @@ pub mod ssrf;
 
 pub mod transfer;
 pub mod webrtc;
+pub mod ws;

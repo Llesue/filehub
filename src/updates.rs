@@ -17,12 +17,14 @@ pub const API_URL: &str = "https://api.github.com/repos/Llesue/filehub/releases/
 pub const REPOSITORY: &str = "https://github.com/Llesue/filehub";
 pub const RELEASES: &str = "https://github.com/Llesue/filehub/releases";
 const MAX_BODY_BYTES: u64 = 256 * 1024;
+const FAILURE_COOLDOWN_SECS: u64 = 300;
 
 #[derive(Default)]
 struct UpdateState {
     latest: Option<String>,
     checked_at: Option<i64>,
     attempted_at: Option<i64>,
+    failed: bool,
     etag: Option<String>,
 }
 
@@ -81,9 +83,16 @@ impl UpdateChecker {
         let now = unix_now();
         let due = {
             let guard = self.state.lock();
-            guard
-                .attempted_at
-                .is_none_or(|at| now.saturating_sub(at) >= interval_hours.max(1) * 3600)
+            guard.attempted_at.is_none_or(|at| {
+                let elapsed = now.saturating_sub(at);
+                if guard.failed {
+                    // Back off after a failure without waiting the full check
+                    // interval, but never retry on every /version request.
+                    elapsed >= FAILURE_COOLDOWN_SECS as i64
+                } else {
+                    elapsed >= interval_hours.max(1) * 3600
+                }
+            })
         };
         if !due || self.inflight.swap(true, Ordering::SeqCst) {
             return;
@@ -137,18 +146,22 @@ impl UpdateChecker {
                     continue;
                 }
                 let current = env!("CARGO_PKG_VERSION");
-                if let Err(error) = checker.refresh_once(current).await {
+                let sleep_secs = if let Err(error) = checker.refresh_once(current).await {
                     tracing::debug!(error = %error, "background update check failed");
-                } else if checker.publish(&state.events, current) {
-                    break;
-                }
-                let interval = state
-                    .settings()
-                    .settings
-                    .updates
-                    .check_interval_hours
-                    .max(1) as u64;
-                tokio::time::sleep(Duration::from_secs(interval * 3600)).await;
+                    FAILURE_COOLDOWN_SECS
+                } else {
+                    if checker.publish(&state.events, current) {
+                        break;
+                    }
+                    state
+                        .settings()
+                        .settings
+                        .updates
+                        .check_interval_hours
+                        .max(1) as u64
+                        * 3600
+                };
+                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
             }
         });
     }
@@ -158,6 +171,14 @@ impl UpdateChecker {
     }
 
     async fn refresh_once(&self, _current: &str) -> anyhow::Result<()> {
+        let result = self.fetch_once().await;
+        if result.is_err() {
+            self.record_attempt();
+        }
+        result
+    }
+
+    async fn fetch_once(&self) -> anyhow::Result<()> {
         let etag = self.state.lock().etag.clone();
         let mut request = self
             .client
@@ -166,27 +187,19 @@ impl UpdateChecker {
         if let Some(etag) = etag {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                self.record_attempt();
-                return Err(error.into());
-            }
-        };
+        let mut response = request.send().await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_MODIFIED {
             self.record_success(None, None);
             return Ok(());
         }
         if !status.is_success() {
-            self.record_attempt();
             anyhow::bail!("github returned {status}");
         }
         if response
             .content_length()
             .is_some_and(|length| length > MAX_BODY_BYTES)
         {
-            self.record_attempt();
             anyhow::bail!("github response too large");
         }
         let etag = response
@@ -194,13 +207,21 @@ impl UpdateChecker {
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let body: Value = response.json().await?;
+        // Never trust Content-Length alone: chunked responses may stream
+        // without one, so enforce the cap while reading.
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body_bytes.len() as u64 + chunk.len() as u64 > MAX_BODY_BYTES {
+                anyhow::bail!("github response too large");
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
+        let body: Value = serde_json::from_slice(&body_bytes)?;
         let tag = body
             .get("tag_name")
             .and_then(Value::as_str)
             .unwrap_or_default();
         let Some(latest) = normalize_tag(tag) else {
-            self.record_attempt();
             anyhow::bail!("invalid tag name");
         };
         self.record_success(Some(latest), etag);
@@ -208,7 +229,9 @@ impl UpdateChecker {
     }
 
     fn record_attempt(&self) {
-        self.state.lock().attempted_at = Some(unix_now());
+        let mut guard = self.state.lock();
+        guard.attempted_at = Some(unix_now());
+        guard.failed = true;
     }
 
     fn record_success(&self, latest: Option<String>, etag: Option<String>) {
@@ -216,6 +239,7 @@ impl UpdateChecker {
         let mut guard = self.state.lock();
         guard.attempted_at = Some(now);
         guard.checked_at = Some(now);
+        guard.failed = false;
         if let Some(latest) = latest {
             guard.latest = Some(latest);
         }

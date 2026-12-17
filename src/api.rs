@@ -302,7 +302,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
 
     public
         .merge(protected)
-        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -393,6 +393,7 @@ async fn setup(
     payload: Result<Json<SetupRequest>, JsonRejection>,
 ) -> Result<Response, AppError> {
     let Json(request) = payload.map_err(json_rejection)?;
+    let _setup_guard = state.setup_lock.lock().await;
 
     if state.is_initialized() {
         return Err(AppError::conflict("setup is already complete"));
@@ -410,7 +411,7 @@ async fn setup(
         return Err(AppError::bad_request("language must be zh-CN or en"));
     }
 
-    let password_hash = auth::hash_password_async(request.password)
+    let password_hash = auth::hash_password_limited(&state, request.password)
         .await
         .map_err(AppError::internal)?;
     let settings = state.settings();
@@ -483,16 +484,9 @@ async fn verify_password_with_limit(
     password: String,
     hash: String,
 ) -> Result<bool, AppError> {
-    let permit = state
-        .password_semaphore
-        .acquire()
+    auth::verify_password_limited(state, password, hash)
         .await
-        .map_err(|_| AppError::internal(anyhow::anyhow!("password semaphore closed")))?;
-    let result = auth::verify_password_async(password, hash)
-        .await
-        .map_err(AppError::internal);
-    drop(permit);
-    result
+        .map_err(AppError::internal)
 }
 
 async fn login(
@@ -817,7 +811,7 @@ async fn create_user(
         return Err(AppError::bad_request("quota_bytes cannot be negative"));
     }
 
-    let password_hash = auth::hash_password_async(request.password)
+    let password_hash = auth::hash_password_limited(&state, request.password)
         .await
         .map_err(AppError::internal)?;
     let settings = state.settings();
@@ -914,6 +908,7 @@ async fn update_user(
     let current = auth::current_user(&state, &headers).await?;
     auth::require_admin(&current)?;
     auth::require_csrf(&current, &headers)?;
+    let _admin_guard = state.admin_lock.lock().await;
 
     let Json(request) = payload.map_err(json_rejection)?;
     let target = state
@@ -1011,7 +1006,7 @@ async fn update_user(
     }
 
     if let Some(password) = request.password {
-        let password_hash = auth::hash_password_async(password)
+        let password_hash = auth::hash_password_limited(&state, password)
             .await
             .map_err(AppError::internal)?;
         state
@@ -1120,6 +1115,7 @@ async fn delete_user(
     let current = auth::current_user(&state, &headers).await?;
     auth::require_admin(&current)?;
     auth::require_csrf(&current, &headers)?;
+    let _admin_guard = state.admin_lock.lock().await;
 
     if id == current.user.id {
         return Err(AppError::bad_request("you cannot disable your own account"));
@@ -1143,6 +1139,16 @@ async fn delete_user(
         }
     }
 
+    let upload_temps = state
+        .db
+        .user_upload_temps(id)
+        .await
+        .map_err(AppError::internal)?;
+    let share_temps = state
+        .db
+        .share_upload_temps_for_creator(id)
+        .await
+        .map_err(AppError::internal)?;
     if !state
         .db
         .soft_delete_user(id)
@@ -1150,6 +1156,9 @@ async fn delete_user(
         .map_err(AppError::internal)?
     {
         return Err(AppError::NotFound);
+    }
+    for temp in upload_temps.into_iter().chain(share_temps) {
+        crate::fsops::delete_temp(std::path::Path::new(&temp));
     }
 
     audit(
@@ -1206,14 +1215,20 @@ async fn check_stun(
         ));
     }
 
+    let servers: Vec<String> = servers
+        .into_iter()
+        .map(|server| server.trim().to_owned())
+        .filter(|server| !server.is_empty())
+        .collect();
+    let checks =
+        futures_util::future::join_all(servers.iter().map(|server| async move {
+            crate::stun::check(server, crate::stun::PROBE_TIMEOUT).await
+        }))
+        .await;
     let mut results = Vec::with_capacity(servers.len());
     let mut selected = None;
-    for server in servers {
-        let server = server.trim().to_owned();
-        if server.is_empty() {
-            continue;
-        }
-        match crate::stun::check(&server, crate::stun::PROBE_TIMEOUT).await {
+    for (server, outcome) in servers.into_iter().zip(checks) {
+        match outcome {
             Ok(latency) => {
                 results.push(json!({
                     "server": server,
@@ -1524,9 +1539,10 @@ async fn verify_admin_password(
     let current = auth::current_user(&state, &headers).await?;
     auth::require_admin(&current)?;
     auth::require_csrf(&current, &headers)?;
-    let valid = auth::verify_password_async(request.password, current.user.password_hash.clone())
-        .await
-        .map_err(AppError::internal)?;
+    let valid =
+        auth::verify_password_limited(&state, request.password, current.user.password_hash.clone())
+            .await
+            .map_err(AppError::internal)?;
     if valid {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -1860,15 +1876,18 @@ async fn change_password(
     let Json(request) = payload.map_err(json_rejection)?;
     validate_permanent_password(&request.new_password, &current.user.username)?;
 
-    let valid =
-        auth::verify_password_async(request.current_password, current.user.password_hash.clone())
-            .await
-            .map_err(AppError::internal)?;
+    let valid = auth::verify_password_limited(
+        &state,
+        request.current_password,
+        current.user.password_hash.clone(),
+    )
+    .await
+    .map_err(AppError::internal)?;
     if !valid {
         return Err(AppError::Unauthorized);
     }
 
-    let hash = auth::hash_password_async(request.new_password)
+    let hash = auth::hash_password_limited(&state, request.new_password)
         .await
         .map_err(AppError::internal)?;
     state
@@ -1880,6 +1899,11 @@ async fn change_password(
     state
         .db
         .delete_user_sessions_except(current.user.id, keep.as_deref())
+        .await
+        .map_err(AppError::internal)?;
+    state
+        .db
+        .delete_user_tokens(current.user.id)
         .await
         .map_err(AppError::internal)?;
     audit(
@@ -1915,7 +1939,7 @@ async fn change_password_forced(
     let Json(request) = payload.map_err(json_rejection)?;
     validate_permanent_password(&request.new_password, &current.user.username)?;
 
-    let hash = auth::hash_password_async(request.new_password)
+    let hash = auth::hash_password_limited(&state, request.new_password)
         .await
         .map_err(AppError::internal)?;
     state

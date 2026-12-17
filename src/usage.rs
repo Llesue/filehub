@@ -94,12 +94,22 @@ pub async fn admin_batch(
 }
 
 pub async fn cached_or_scan(state: &Arc<AppState>, user: &User) -> Result<u64, AppError> {
-    if let Some(snapshot) = state.usage_cache.lock().get(&user.id) {
+    let ttl = state.settings().settings.jobs.usage_cache_seconds as i64;
+    if let Some(snapshot) = state.usage_cache.lock().get(&user.id).cloned()
+        && snapshot.computed_at > 0
+        && unix_now().saturating_sub(snapshot.computed_at) <= ttl.max(1)
+    {
         return Ok(snapshot.used_bytes);
     }
-    let ttl = state.settings().settings.jobs.usage_cache_seconds as i64;
-    let snapshot = load_snapshot(state, user, ttl).await?;
-    Ok(snapshot.used_bytes)
+    let lock = usage_lock(state, user.id);
+    let _guard = lock.lock().await;
+    if let Some(snapshot) = state.usage_cache.lock().get(&user.id).cloned()
+        && snapshot.computed_at > 0
+        && unix_now().saturating_sub(snapshot.computed_at) <= ttl.max(1)
+    {
+        return Ok(snapshot.used_bytes);
+    }
+    Ok(compute_and_store(state, user).await?.used_bytes)
 }
 
 /// Reject new entries once the per-user entry budget is exhausted.
@@ -129,7 +139,9 @@ pub async fn load_snapshot(
     ttl_seconds: i64,
 ) -> Result<UsageSnapshot, AppError> {
     if let Some(snapshot) = state.usage_cache.lock().get(&user.id).cloned() {
-        if unix_now().saturating_sub(snapshot.computed_at) <= ttl_seconds.max(1) {
+        if snapshot.computed_at > 0
+            && unix_now().saturating_sub(snapshot.computed_at) <= ttl_seconds.max(1)
+        {
             return Ok(snapshot);
         }
         spawn_refresh(Arc::clone(state), user.clone());
@@ -139,27 +151,12 @@ pub async fn load_snapshot(
     let lock = usage_lock(state, user.id);
     let _guard = lock.lock().await;
     if let Some(snapshot) = state.usage_cache.lock().get(&user.id).cloned()
+        && snapshot.computed_at > 0
         && unix_now().saturating_sub(snapshot.computed_at) <= ttl_seconds.max(1)
     {
         return Ok(snapshot);
     }
-    let _permit = state
-        .usage_semaphore
-        .acquire()
-        .await
-        .map_err(|_| AppError::internal(anyhow::anyhow!("usage worker closed")))?;
-    let snapshot = compute_snapshot(state, user).await?;
-    state.usage_cache.lock().insert(user.id, snapshot.clone());
-    state.events.publish(
-        "usage.updated",
-        Some(user.id),
-        json!({
-            "used_bytes": snapshot.used_bytes,
-            "quota_bytes": snapshot.quota_bytes,
-            "computed_at": snapshot.computed_at,
-        }),
-    );
-    Ok(snapshot)
+    compute_and_store(state, user).await
 }
 
 fn usage_lock(state: &Arc<AppState>, user_id: i64) -> Arc<tokio::sync::Mutex<()>> {
@@ -171,34 +168,64 @@ fn usage_lock(state: &Arc<AppState>, user_id: i64) -> Arc<tokio::sync::Mutex<()>
         .clone()
 }
 
+async fn compute_and_store(state: &Arc<AppState>, user: &User) -> Result<UsageSnapshot, AppError> {
+    let mut last = None;
+    for _ in 0..2 {
+        let _permit = state
+            .usage_semaphore
+            .acquire()
+            .await
+            .map_err(|_| AppError::internal(anyhow::anyhow!("usage worker closed")))?;
+        let version = state.usage_version(user.id);
+        let snapshot = compute_snapshot(state, user).await?;
+        if state.usage_version(user.id) == version {
+            state.usage_cache.lock().insert(user.id, snapshot.clone());
+            state.events.publish(
+                "usage.updated",
+                Some(user.id),
+                json!({
+                    "used_bytes": snapshot.used_bytes,
+                    "quota_bytes": snapshot.quota_bytes,
+                    "computed_at": snapshot.computed_at,
+                }),
+            );
+            return Ok(snapshot);
+        }
+        last = Some(snapshot);
+    }
+    if let Some(snapshot) = last {
+        Ok(snapshot)
+    } else {
+        compute_snapshot(state, user).await
+    }
+}
+
 pub(crate) fn spawn_refresh(state: Arc<AppState>, user: User) {
+    {
+        let mut refreshing = state.usage_refreshing.lock();
+        if !refreshing.insert(user.id) {
+            return;
+        }
+    }
     tokio::spawn(async move {
-        let lock = usage_lock(&state, user.id);
-        let guard = lock.lock().await;
-        if let Some(snapshot) = state.usage_cache.lock().get(&user.id).cloned() {
-            let ttl = state.settings().settings.jobs.usage_cache_seconds as i64;
-            if unix_now().saturating_sub(snapshot.computed_at) <= ttl.max(1) {
-                return;
+        let outcome = async {
+            let lock = usage_lock(&state, user.id);
+            let _guard = lock.lock().await;
+            if let Some(snapshot) = state.usage_cache.lock().get(&user.id).cloned() {
+                let ttl = state.settings().settings.jobs.usage_cache_seconds as i64;
+                if snapshot.computed_at > 0
+                    && unix_now().saturating_sub(snapshot.computed_at) <= ttl.max(1)
+                {
+                    return Ok(());
+                }
             }
+            compute_and_store(&state, &user).await.map(|_| ())
         }
-        match compute_snapshot(&state, &user).await {
-            Ok(snapshot) => {
-                state.usage_cache.lock().insert(user.id, snapshot.clone());
-                state.events.publish(
-                    "usage.updated",
-                    Some(user.id),
-                    json!({
-                        "used_bytes": snapshot.used_bytes,
-                        "quota_bytes": snapshot.quota_bytes,
-                        "computed_at": snapshot.computed_at,
-                    }),
-                );
-            }
-            Err(error) => {
-                tracing::warn!(user_id = user.id, %error, "failed to refresh usage cache");
-            }
+        .await;
+        if let Err(error) = outcome {
+            tracing::warn!(user_id = user.id, %error, "failed to refresh usage cache");
         }
-        drop(guard);
+        state.usage_refreshing.lock().remove(&user.id);
     });
 }
 

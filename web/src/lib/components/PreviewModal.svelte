@@ -14,6 +14,7 @@
   import { createLoadTracker } from '../loading.svelte';
   import { language, t } from '../i18n';
   import { classifyFile } from '../fileKind';
+  import { focusTrap } from '../focusTrap';
   import type { AudioInfo } from '../api';
 
   let {
@@ -196,6 +197,14 @@
     stopTilePolling();
     disposeVirtualTiles();
     prepareToken += 1;
+    transcodeToken += 1;
+    audioInfoToken += 1;
+    transcodeAbort?.abort();
+    transcodeAbort = null;
+    if (tapTimer) {
+      window.clearTimeout(tapTimer);
+      tapTimer = null;
+    }
     clearSizeTimer();
     clearBlurTimers();
     clearSvg();
@@ -230,6 +239,8 @@
   );
   let audioInfo = $state<AudioInfo | null>(null);
   let audioInfoToken = 0;
+  let transcodeToken = 0;
+  let transcodeAbort: AbortController | null = null;
   let transcodeBusy = $state(false);
   let transcodeError = $state('');
   let transcodedUrl = $state('');
@@ -244,11 +255,15 @@
 
   $effect(() => {
     const entry = current;
+    transcodeToken += 1;
+    transcodeAbort?.abort();
+    transcodeAbort = null;
+    transcodeBusy = false;
     transcodedUrl = '';
     transcodeError = '';
     audioInfo = null;
-    if (!entry || !isVideo(entry.name) || !csrf) return;
     const token = ++audioInfoToken;
+    if (!entry || !isVideo(entry.name) || !csrf) return;
     void api
       .audioInfo(root, entryPath)
       .then((info) => {
@@ -261,30 +276,46 @@
 
   async function startTranscode(): Promise<void> {
     if (!current || !csrf || transcodeBusy) return;
+    const token = ++transcodeToken;
+    const controller = new AbortController();
+    transcodeAbort?.abort();
+    transcodeAbort = controller;
+    const requestRoot = root;
+    const requestPath = entryPath;
     transcodeBusy = true;
     transcodeError = '';
     const track = audioInfo?.default_track ?? warningTrack?.index ?? 0;
     try {
-      const result = await api.transcodeAudio(root, entryPath, track, csrf);
+      const result = await api.transcodeAudio(requestRoot, requestPath, track, csrf);
+      if (token !== transcodeToken) return;
       if (result.ready) {
-        transcodedUrl = api.transcodedUrl(root, entryPath, track);
+        transcodedUrl = api.transcodedUrl(requestRoot, requestPath, track);
         return;
       }
       if (!result.job_id) throw new Error(t($language, '转码失败'));
-      for (;;) {
-        const job = await api.job(result.job_id);
+      for (let attempt = 0; attempt < 600; attempt += 1) {
+        if (token !== transcodeToken || controller.signal.aborted) return;
+        if (document.visibilityState === 'hidden') {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          continue;
+        }
+        const job = await api.job(result.job_id, controller.signal);
+        if (token !== transcodeToken) return;
         if (job.status === 'completed') {
-          transcodedUrl = api.transcodedUrl(root, entryPath, track);
+          transcodedUrl = api.transcodedUrl(requestRoot, requestPath, track);
           return;
         }
         if (job.status === 'failed') throw new Error(job.error ?? t($language, '转码失败'));
         if (job.status === 'cancelled') throw new Error(t($language, '操作已取消'));
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await new Promise((resolve) => setTimeout(resolve, 750));
       }
+      if (token === transcodeToken) throw new Error(t($language, '转码失败'));
     } catch (error) {
+      if (token !== transcodeToken || controller.signal.aborted) return;
       transcodeError = error instanceof Error ? error.message : t($language, '转码失败');
     } finally {
-      transcodeBusy = false;
+      if (transcodeAbort === controller) transcodeAbort = null;
+      if (token === transcodeToken) transcodeBusy = false;
     }
   }
   let lowResUrl = $derived(
@@ -963,6 +994,8 @@
   }
 
   function resetView(): void {
+    stopTilePolling();
+    tileNotice = '';
     loadTracker.reset();
     disposeVirtualTiles();
     panoramaActive = false;
@@ -1417,8 +1450,20 @@
     const requestRoot = root;
     const requestPath = entryPath;
     const requestPage = page;
+    let attempts = 0;
     const tick = async (): Promise<void> => {
       if (token !== tilePollToken) return;
+      if (document.visibilityState === 'hidden') {
+        tilePollTimer = setTimeout(() => void tick(), 2000);
+        return;
+      }
+      attempts += 1;
+      if (attempts > 90) {
+        tilePolling = false;
+        tilePollDone = true;
+        tileNotice = '';
+        return;
+      }
       try {
         const state = await api.tileStatus(requestRoot, requestPath, requestPage, true);
         if (token !== tilePollToken) return;
@@ -1633,6 +1678,7 @@
   data-load-phase={loadTracker.phase}
   data-load-visible={loadTracker.visible}
   role="presentation"
+  use:focusTrap
   onclick={onClose}
 >
   {#if tileNotice === 'building' || tileNotice === 'deferred' || tileNotice === 'failed'}

@@ -55,25 +55,50 @@ struct MftRecord {
     is_reparse: bool,
 }
 
-pub fn scan(base: &Path, recursive: bool) -> Result<Vec<ScannedDir>, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn scan(
+    base: &Path,
+    recursive: bool,
+    ignore: &[String],
+    cancel: &tokio_util::sync::CancellationToken,
+    max_records: usize,
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<Vec<ScannedDir>, String> {
     if !recursive {
         return Err("MFT scan is only used for recursive indexing".to_owned());
     }
     let volume_path = volume_path(base)?;
     let volume = volume_device(&volume_path)?;
-    let records = enumerate_mft(&volume)?;
+    let records = enumerate_mft(&volume, max_records)?;
     let root_ref = file_reference(base)?;
+    let ignore_rules: Vec<globset::GlobMatcher> = ignore
+        .iter()
+        .filter_map(|pattern| {
+            globset::GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .ok()
+                .map(|glob| glob.compile_matcher())
+        })
+        .collect();
 
     let mut by_parent: HashMap<u64, Vec<MftRecord>> = HashMap::new();
     for record in records {
         by_parent.entry(record.parent_ref).or_default().push(record);
     }
 
-    let mut queue = VecDeque::from([(root_ref, base.to_path_buf())]);
+    let mut queue = VecDeque::from([(root_ref, base.to_path_buf(), 0_usize)]);
     let mut visited = HashSet::new();
     let mut scans = Vec::new();
 
-    while let Some((parent, directory)) = queue.pop_front() {
+    while let Some((parent, directory, depth)) = queue.pop_front() {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        if max_depth > 0 && depth > max_depth {
+            continue;
+        }
         if !visited.insert(parent) {
             continue;
         }
@@ -82,6 +107,16 @@ pub fn scan(base: &Path, recursive: bool) -> Result<Vec<ScannedDir>, String> {
             for child in children {
                 if child.name.starts_with(".filehub-upload-") || child.is_reparse {
                     continue;
+                }
+                if child.is_dir
+                    && ignore_rules
+                        .iter()
+                        .any(|matcher| matcher.is_match(&child.name))
+                {
+                    continue;
+                }
+                if max_entries > 0 && entries.len() >= max_entries {
+                    break;
                 }
                 let path = directory.join(&child.name);
                 let Ok(metadata) = std::fs::metadata(&path) else {
@@ -119,7 +154,7 @@ pub fn scan(base: &Path, recursive: bool) -> Result<Vec<ScannedDir>, String> {
                     rank: 0,
                 });
                 if child.is_dir {
-                    queue.push_back((child.file_ref, path));
+                    queue.push_back((child.file_ref, path, depth + 1));
                 }
             }
         }
@@ -197,7 +232,7 @@ fn open_handle(path: &Path, access: u32, flags: u32) -> Result<HANDLE, String> {
     Ok(handle)
 }
 
-fn enumerate_mft(volume: &Path) -> Result<Vec<MftRecord>, String> {
+fn enumerate_mft(volume: &Path, max_records: usize) -> Result<Vec<MftRecord>, String> {
     let volume_wide: Vec<u16> = volume.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: the volume path is NUL-terminated; all other arguments are constants.
     let handle = unsafe {
@@ -269,6 +304,13 @@ fn enumerate_mft(volume: &Path) -> Result<Vec<MftRecord>, String> {
             let name_offset = record.FileNameOffset as usize;
             let name_bytes = record.FileNameLength as usize;
             if name_offset + name_bytes <= record_len {
+                if records.len() >= max_records {
+                    // SAFETY: handle was opened above and is not used afterwards.
+                    unsafe { CloseHandle(handle) };
+                    return Err(format!(
+                        "volume contains more than {max_records} records; falling back to directory scan"
+                    ));
+                }
                 let name_wide = unsafe {
                     std::slice::from_raw_parts(
                         buffer.as_ptr().add(offset + name_offset) as *const u16,
@@ -301,7 +343,14 @@ pub fn journal_state(base: &Path) -> Result<UsnState, String> {
     let volume_path = volume_path(base)?;
     let volume = volume_path.to_string_lossy().to_string();
     let handle = open_volume(&volume_path)?;
-    let journal = query_journal(handle)?;
+    let journal = match query_journal(handle) {
+        Ok(journal) => journal,
+        Err(error) => {
+            // SAFETY: handle was opened by open_volume and is not used afterwards.
+            unsafe { CloseHandle(handle) };
+            return Err(error);
+        }
+    };
     // SAFETY: handle was opened by open_volume and is not used afterwards.
     unsafe { CloseHandle(handle) };
     Ok(UsnState {
@@ -371,8 +420,6 @@ pub fn incremental(
         };
         if ok == 0 {
             let error = std::io::Error::last_os_error();
-            // SAFETY: handle was opened above and is not used afterwards.
-            unsafe { CloseHandle(handle) };
             if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
                 break;
             }

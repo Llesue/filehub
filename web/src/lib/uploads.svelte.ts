@@ -3,6 +3,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { ApiError, api, type UploadStatus } from './api';
 import { language, t } from './i18n';
 import type { TransferPhase, TransportKind } from './progress';
+import { storageGet, storageSet } from './storage';
 import { uploadViaWebRtc } from './webrtcDownload';
 import {
   disposeUploadPreview,
@@ -55,6 +56,7 @@ interface PersistedUpload {
 }
 
 interface UploadCallbacks {
+  onBatchStart?: () => void;
   onUploaded?: (rootId: number, directory: string, size: number) => void;
   onNotice?: (message: string, kind?: 'info' | 'warning' | 'error') => void;
   onAllDone?: () => void;
@@ -114,6 +116,7 @@ class UploadManager {
   private persisted = new Map<string, PersistedUpload>();
   private sequence = 0;
   private suppressPump = false;
+  private batchActive = false;
   private previewQueue: Array<{ id: string; file: File }> = [];
   private previewActive = 0;
 
@@ -149,6 +152,8 @@ class UploadManager {
     this.persisted.clear();
     this.pendingCount = 0;
     this.userId = 0;
+    this.batchActive = false;
+    this.suppressPump = false;
   }
 
   enqueue(candidates: UploadCandidate[], rootId: number, basePath: string): void {
@@ -290,6 +295,7 @@ class UploadManager {
     this.controllers.clear();
     this.items = [];
     this.savePersisted();
+    this.pump();
   }
 
   private schedulePreview(id: string, file: File): void {
@@ -329,6 +335,13 @@ class UploadManager {
 
   private pump(): void {
     if (this.suppressPump) return;
+    if (this.items.length > 0 && !this.batchActive) {
+      this.batchActive = true;
+      this.callbacks.onBatchStart?.();
+    } else if (this.items.length === 0 && this.batchActive) {
+      this.batchActive = false;
+      this.callbacks.onAllDone?.();
+    }
     for (const item of this.items) {
       if (item.status === 'paused' && item.preemptedBy) {
         item.status = 'queued';
@@ -353,6 +366,8 @@ class UploadManager {
   private async run(item: UploadItem): Promise<void> {
     const controller = new AbortController();
     this.controllers.set(item.id, controller);
+    const isCurrent = (): boolean =>
+      this.controllers.get(item.id) === controller && item.status === 'uploading';
     item.status = 'uploading';
     item.error = '';
     item.preemptedBy = '';
@@ -365,7 +380,7 @@ class UploadManager {
           await this.transfer(item, controller.signal);
           return;
         } catch (error) {
-          if (isAbort(error) || item.status !== 'uploading') return;
+          if (isAbort(error) || !isCurrent()) return;
           if (!isRetryable(error) || attempt === MAX_RETRIES - 1) throw error;
           item.error = errorText(error);
           item.currentBytes = 0;
@@ -373,8 +388,9 @@ class UploadManager {
         }
       }
     } catch (error) {
-      if (isAbort(error) || item.status !== 'uploading') return;
-      if (isRetryable(error) && (await this.tryRtcFallback(item))) return;
+      if (isAbort(error) || !isCurrent()) return;
+      if (isRetryable(error) && (await this.tryRtcFallback(item, controller.signal))) return;
+      if (isAbort(error) || !isCurrent()) return;
       item.status = 'error';
       item.error = errorText(error);
       item.currentBytes = 0;
@@ -388,8 +404,10 @@ class UploadManager {
         'error',
       );
     } finally {
-      this.controllers.delete(item.id);
-      this.pump();
+      if (this.controllers.get(item.id) === controller) {
+        this.controllers.delete(item.id);
+        this.pump();
+      }
     }
   }
 
@@ -535,7 +553,8 @@ class UploadManager {
     return parent;
   }
 
-  private async tryRtcFallback(item: UploadItem): Promise<boolean> {
+  private async tryRtcFallback(item: UploadItem, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted || item.status !== 'uploading') return false;
     if (typeof RTCPeerConnection !== 'function') return false;
     if (item.size < 16 * 1024 * 1024 || item.transport === 'webrtc') return false;
     const file = this.fileOf.get(item.fingerprint);
@@ -551,16 +570,19 @@ class UploadManager {
         csrf: this.getCsrf(),
         title: t(get(language), '上传文件'),
         uploadId: item.uploadId ?? undefined,
+        signal,
       });
-      if (used) {
+      if (this.isCurrentUpload(item, signal) && used) {
         this.complete(item);
         return true;
       }
     } catch (error) {
       console.warn('webrtc upload fallback failed', error);
     }
-    item.transport = 'http';
-    item.phase = 'error';
+    if (this.isCurrentUpload(item, signal)) {
+      item.transport = 'http';
+      item.phase = 'error';
+    }
     return false;
   }
 
@@ -574,6 +596,10 @@ class UploadManager {
     return total;
   }
 
+  private isCurrentUpload(item: UploadItem, signal: AbortSignal): boolean {
+    return !signal.aborted && item.status === 'uploading' && this.controllers.has(item.id);
+  }
+
   private complete(item: UploadItem): void {
     this.controllers.delete(item.id);
     this.persisted.delete(item.fingerprint);
@@ -582,7 +608,7 @@ class UploadManager {
     this.items = this.items.filter((candidate) => candidate.id !== item.id);
     this.savePersisted();
     this.callbacks.onUploaded?.(item.rootId, joinPath(item.basePath, item.directory), item.size);
-    if (this.items.length === 0) this.callbacks.onAllDone?.();
+    this.pump();
   }
 
   private sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -610,7 +636,7 @@ class UploadManager {
   private loadPersisted(): void {
     this.persisted.clear();
     try {
-      const raw = localStorage.getItem(this.storageKey());
+      const raw = storageGet(this.storageKey());
       if (!raw) {
         this.pendingCount = 0;
         return;
@@ -653,7 +679,7 @@ class UploadManager {
     try {
       const value: Record<string, PersistedUpload> = {};
       for (const [key, entry] of this.persisted) value[key] = entry;
-      localStorage.setItem(this.storageKey(), JSON.stringify(value));
+      storageSet(this.storageKey(), JSON.stringify(value));
     } catch (error) {
       console.warn('failed to save pending uploads', error);
     }

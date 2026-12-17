@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
@@ -54,26 +55,28 @@ fn ffprobe_path(ffmpeg: &Path) -> PathBuf {
 }
 
 pub(crate) async fn probe_tracks(ffmpeg: &Path, source: &Path) -> Result<Vec<Value>, AppError> {
-    let source = source.to_path_buf();
     let ffprobe = ffprobe_path(ffmpeg);
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(&ffprobe)
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "a",
-                "-show_entries",
-                "stream=index,codec_name,channels,channel_layout:stream_tags=language:stream_disposition=default",
-                "-of",
-                "json",
-            ])
-            .arg(&source)
-            .output()
-    })
-    .await
-    .map_err(|err| AppError::internal(anyhow::anyhow!("ffprobe task failed: {err}")))?
-    .map_err(|err| AppError::UnsupportedMedia(format!("ffprobe is unavailable: {err}")))?;
+    let mut command = tokio::process::Command::new(&ffprobe);
+    command
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index,codec_name,channels,channel_layout:stream_tags=language:stream_disposition=default",
+            "-of",
+            "json",
+        ])
+        .arg(source)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| AppError::UnsupportedMedia("ffprobe timed out".to_owned()))?
+        .map_err(|err| AppError::UnsupportedMedia(format!("ffprobe is unavailable: {err}")))?;
     if !output.status.success() {
         return Err(AppError::UnsupportedMedia(
             "ffprobe could not read this file".to_owned(),
@@ -465,14 +468,21 @@ async fn run_transcode_job(
                 if !line.trim().is_empty() {
                     tail = line.clone();
                     if tail.len() > 400 {
-                        tail = tail[tail.len() - 400..].to_owned();
+                        let mut start = tail.len() - 400;
+                        while start < tail.len() && !tail.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        tail = tail[start..].to_owned();
                     }
                 }
                 line.clear();
             }
         }
     }
-    std::fs::rename(&temp, &target).map_err(crate::fsops::io_error)?;
+    if let Err(error) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(crate::fsops::io_error(error));
+    }
     let size = std::fs::metadata(&target)
         .map(|metadata| metadata.len())
         .unwrap_or(0);

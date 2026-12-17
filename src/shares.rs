@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::Json;
@@ -136,7 +136,7 @@ pub async fn create(
             .filter(|value| !value.is_empty())
         {
             Some(password) => Some(
-                auth::hash_password_async(password.to_owned())
+                auth::hash_password_limited(&state, password.to_owned())
                     .await
                     .map_err(AppError::internal)?,
             ),
@@ -223,7 +223,7 @@ pub async fn create(
         .filter(|value| !value.is_empty())
     {
         Some(password) => Some(
-            auth::hash_password_async(password.to_owned())
+            auth::hash_password_limited(&state, password.to_owned())
                 .await
                 .map_err(AppError::internal)?,
         ),
@@ -239,7 +239,7 @@ pub async fn create(
     let token_hash = auth::sha256_hex(&format!("pending-{}", auth::random_token(16)));
 
     let (id, audit_path, item_count) = if collection {
-        let entries: Vec<(String, String, bool)> = items
+        let entries: Vec<(String, String, bool, Option<i64>, String)> = items
             .iter()
             .map(|item| {
                 let absolute = item.absolute.to_string_lossy().to_string();
@@ -249,7 +249,13 @@ pub async fn create(
                     .and_then(|name| name.to_str())
                     .unwrap_or("file")
                     .to_owned();
-                (absolute, name, false)
+                (
+                    absolute,
+                    name,
+                    false,
+                    Some(item.root.id),
+                    item.relative.clone(),
+                )
             })
             .collect();
         let id = state
@@ -279,6 +285,11 @@ pub async fn create(
                 request.expires_at,
                 request.read_only.unwrap_or(true) || item.access_read_only,
             )
+            .await
+            .map_err(AppError::internal)?;
+        state
+            .db
+            .set_share_remote_source(id, item.root.id, &item.relative)
             .await
             .map_err(AppError::internal)?;
         (id, real_path, 1)
@@ -393,26 +404,36 @@ pub async fn update(
             "share would still be expired; set a new expiry or clear it",
         ));
     }
-    if request.read_only == Some(false)
-        && let Some((root_id, _)) = state
+    if request.read_only == Some(false) {
+        if share.kind == "collection" {
+            return Err(AppError::Forbidden);
+        }
+        if let Some((root, base)) = local_share_source(&state, &share).await? {
+            crate::authz::resolve(&state, current.user.id, root.id, &base, true)
+                .await
+                .map_err(|_| AppError::Forbidden)?;
+        } else if let Some((root_id, _)) = state
             .db
             .share_remote_source(share.id)
             .await
             .map_err(AppError::internal)?
-    {
-        let mount = state
-            .db
-            .federation_mount_by_root(root_id, current.user.id)
-            .await
-            .map_err(AppError::internal)?
-            .ok_or(AppError::GrantRevoked)?;
-        let root = state
-            .db
-            .find_root(root_id, current.user.id)
-            .await
-            .map_err(AppError::internal)?
-            .ok_or(AppError::GrantRevoked)?;
-        if mount.mode != "rw" || root.read_only {
+        {
+            let mount = state
+                .db
+                .federation_mount_by_root(root_id, current.user.id)
+                .await
+                .map_err(AppError::internal)?
+                .ok_or(AppError::GrantRevoked)?;
+            let root = state
+                .db
+                .find_root(root_id, current.user.id)
+                .await
+                .map_err(AppError::internal)?
+                .ok_or(AppError::GrantRevoked)?;
+            if mount.mode != "rw" || root.read_only {
+                return Err(AppError::Forbidden);
+            }
+        } else {
             return Err(AppError::Forbidden);
         }
     }
@@ -437,6 +458,7 @@ pub async fn update(
             .await
             .map_err(AppError::internal)?;
     }
+    let password_changed = request.clear_password.unwrap_or(false) || request.password.is_some();
     if request.clear_password.unwrap_or(false) {
         changed |= state
             .db
@@ -448,7 +470,7 @@ pub async fn update(
             None
         } else {
             Some(
-                auth::hash_password_async(password)
+                auth::hash_password_limited(&state, password)
                     .await
                     .map_err(AppError::internal)?,
             )
@@ -465,6 +487,18 @@ pub async fn update(
             .update_share_revoked(id, current.user.id, revoked)
             .await
             .map_err(AppError::internal)?;
+        if revoked && changed {
+            state
+                .share_tickets
+                .lock()
+                .retain(|_, value| value.share_id != id);
+        }
+    }
+    if password_changed {
+        state
+            .share_tickets
+            .lock()
+            .retain(|_, value| value.share_id != id);
     }
     if !changed {
         return Err(AppError::NotFound);
@@ -539,6 +573,10 @@ pub async fn rotate(
         .update_share_token_hash(id, current.user.id, &token_hash)
         .await
         .map_err(AppError::internal)?;
+    state
+        .share_tickets
+        .lock()
+        .retain(|_, value| value.share_id != id);
     Ok(Json(json!({
         "token": token,
         "url": format!("/s/{token}"),
@@ -567,7 +605,7 @@ pub async fn upload(
     }
     let path = query.path.unwrap_or_default();
     ensure_public_path(&share, &path)?;
-    let resolved = resolve_share_path(&share, &path).await?;
+    let resolved = resolve_share_path(&state, &share, &path).await?;
     if !resolved.absolute.is_dir() {
         return Err(AppError::bad_request("upload target is not a directory"));
     }
@@ -603,7 +641,17 @@ pub async fn upload(
         return Err(AppError::invalid_path("invalid Windows filename"));
     }
     let base_target = resolved.absolute.join(filename);
+    let upload_size = body.len() as i64;
+    crate::files::validate_upload_size(&state, upload_size)?;
     crate::usage::ensure_entry_capacity(&state, &creator, 1).await?;
+    if let Some(quota_bytes) = creator.quota_bytes
+        && crate::platform::path_within(&resolved.absolute, std::path::Path::new(&creator.home_dir))
+    {
+        let used = crate::usage::cached_or_scan(&state, &creator).await?;
+        if used.saturating_add(upload_size.max(0) as u64) > quota_bytes.max(0) as u64 {
+            return Err(AppError::QuotaExceeded);
+        }
+    }
     let data = body.to_vec();
     let existed = std::fs::symlink_metadata(&base_target).is_ok();
     let target = tokio::task::spawn_blocking(move || {
@@ -625,6 +673,9 @@ pub async fn upload(
     .map_err(|err| AppError::internal(anyhow::anyhow!("upload task failed: {err}")))??;
     if !existed || target != resolved.absolute.join(filename) {
         state.adjust_entries(share.creator_id, 1);
+    }
+    if crate::platform::path_within(&target, std::path::Path::new(&creator.home_dir)) {
+        state.adjust_usage(share.creator_id, upload_size);
     }
     state
         .invalidate_path_caches(&target, Some(share.creator_id), false)
@@ -758,7 +809,7 @@ pub async fn create_upload(
         })));
     }
 
-    let resolved = resolve_share_path(&share, &path).await?;
+    let resolved = resolve_share_path(&state, &share, &path).await?;
     if !resolved.absolute.is_dir() {
         return Err(AppError::bad_request("upload target is not a directory"));
     }
@@ -769,6 +820,14 @@ pub async fn create_upload(
         .map_err(AppError::internal)?
         .ok_or(AppError::Forbidden)?;
     crate::usage::ensure_entry_capacity(&state, &creator, 1).await?;
+    if let Some(quota_bytes) = creator.quota_bytes
+        && crate::platform::path_within(&resolved.absolute, std::path::Path::new(&creator.home_dir))
+    {
+        let used = crate::usage::cached_or_scan(&state, &creator).await?;
+        if used.saturating_add(size.max(0) as u64) > quota_bytes.max(0) as u64 {
+            return Err(AppError::QuotaExceeded);
+        }
+    }
     let upload_id = format!("su_{}", auth::random_token(16));
     let temp = fsops::create_upload_temp(&resolved.absolute, &upload_id)?;
     let now = unix_now();
@@ -776,7 +835,7 @@ pub async fn create_upload(
     let upload = crate::db::ShareUploadSession {
         id: upload_id.clone(),
         share_id: share.id,
-        dir_path: resolved.relative.clone(),
+        dir_path: path,
         filename,
         total_size: size,
         chunk_size,
@@ -870,6 +929,8 @@ pub async fn upload_chunk(
     if !share.is_dir || share.read_only {
         return Err(AppError::Forbidden);
     }
+    let upload_lock = state.upload_lock(&format!("share:{}", id));
+    let _upload_guard = upload_lock.lock().await;
     let upload = load_share_upload(&state, &share, &id).await?;
     let chunks = (upload.total_size + upload.chunk_size - 1) / upload.chunk_size;
     if index < 0 || index >= chunks {
@@ -901,22 +962,9 @@ pub async fn upload_chunk(
         .map_err(|error| AppError::internal(anyhow::anyhow!("chunk task failed: {error}")))??;
     }
 
-    let byte = (index / 8) as usize;
-    let bit = 1_u8 << (index % 8);
-    let mut bitmap = upload.chunk_bitmap.clone();
-    let was_set = bitmap.get(byte).is_some_and(|value| value & bit != 0);
-    if bitmap.len() <= byte {
-        bitmap.resize(byte + 1, 0);
-    }
-    bitmap[byte] |= bit;
-    let received = if was_set {
-        upload.received
-    } else {
-        upload.received + expected as i64
-    };
-    state
+    let (received, _bitmap) = state
         .db
-        .update_share_upload_progress(&id, share.id, received, bitmap)
+        .mark_share_upload_chunk(&id, share.id, index)
         .await
         .map_err(AppError::internal)?;
     Ok(Json(json!({ "received": received, "chunk": index })))
@@ -934,6 +982,8 @@ pub async fn complete_upload(
     if !share.is_dir || share.read_only {
         return Err(AppError::Forbidden);
     }
+    let upload_lock = state.upload_lock(&format!("share:{}", id));
+    let _upload_guard = upload_lock.lock().await;
     let upload = load_share_upload(&state, &share, &id).await?;
     if let Some(peer_id) = upload.remote_upload_id.as_deref() {
         let (root, _) = remote_share_source(&state, &share)
@@ -964,7 +1014,7 @@ pub async fn complete_upload(
     if share_received_chunks(&upload).len() as i64 != chunks {
         return Err(AppError::bad_request("upload is incomplete"));
     }
-    let resolved = resolve_share_path(&share, &upload.dir_path).await?;
+    let resolved = resolve_share_path(&state, &share, &upload.dir_path).await?;
     if !resolved.absolute.is_dir() {
         return Err(AppError::NotFound);
     }
@@ -981,6 +1031,12 @@ pub async fn complete_upload(
         .await;
     let _ = state.db.delete_share_upload(&id, share.id).await;
     state.adjust_entries(share.creator_id, 1);
+    if let Ok(creator) = state.db.find_user_by_id(share.creator_id).await
+        && let Some(creator) = creator
+        && crate::platform::path_within(&target, std::path::Path::new(&creator.home_dir))
+    {
+        state.adjust_usage(share.creator_id, upload.total_size);
+    }
     let name = target
         .file_name()
         .and_then(|name| name.to_str())
@@ -1033,6 +1089,18 @@ pub async fn purge(
 ) -> Result<StatusCode, AppError> {
     let current = auth::current_user(&state, &headers).await?;
     auth::require_csrf(&current, &headers)?;
+    let share = state
+        .db
+        .find_share_by_id(id)
+        .await
+        .map_err(AppError::internal)?
+        .filter(|share| share.creator_id == current.user.id)
+        .ok_or(AppError::NotFound)?;
+    let temps = state
+        .db
+        .share_upload_temps_for_share(share.id)
+        .await
+        .map_err(AppError::internal)?;
     let deleted = state
         .db
         .purge_share(id, current.user.id)
@@ -1040,6 +1108,13 @@ pub async fn purge(
         .map_err(AppError::internal)?;
     if !deleted {
         return Err(AppError::NotFound);
+    }
+    state
+        .share_tickets
+        .lock()
+        .retain(|_, value| value.share_id != id);
+    for temp in temps {
+        crate::fsops::delete_temp(std::path::Path::new(&temp));
     }
     audit(
         &state,
@@ -1070,6 +1145,10 @@ pub async fn revoke(
     if !revoked {
         return Err(AppError::NotFound);
     }
+    state
+        .share_tickets
+        .lock()
+        .retain(|_, value| value.share_id != id);
     audit(
         &state,
         current.user.id,
@@ -1187,6 +1266,17 @@ pub async fn public_meta(
             false,
         )
         .await?;
+        let mut entries = value.get("entries").cloned().unwrap_or_else(|| json!([]));
+        if !share_root_is_hidden(&share)
+            && let Some(array) = entries.as_array_mut()
+        {
+            array.retain(|entry| {
+                !entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.starts_with('.'))
+            });
+        }
         return Ok(Json(json!({
             "name": display_name.clone(),
             "path": path,
@@ -1194,7 +1284,7 @@ pub async fn public_meta(
             "remote": true,
             "read_only": effective_read_only,
             "zip_allowed": remote_zip_allowed,
-            "entries": value.get("entries").cloned().unwrap_or_else(|| json!([])),
+            "entries": entries,
             "next_cursor": value.get("next_cursor").cloned().unwrap_or(Value::Null),
         })));
     }
@@ -1213,7 +1303,10 @@ pub async fn public_meta(
             if item.is_dir {
                 continue;
             }
-            let item_path = PathBuf::from(&item.real_path);
+            let Ok(resolved) = resolve_share_item(&state, &share, &item).await else {
+                continue;
+            };
+            let item_path = resolved.absolute.clone();
             let info = tokio::task::spawn_blocking(move || fsops::file_info(&item_path)).await;
             let Ok(Ok(info)) = info else {
                 continue;
@@ -1225,7 +1318,7 @@ pub async fn public_meta(
                 "is_symlink": false,
                 "size": info.size,
                 "modified": info.modified,
-                "mime_type": mime_guess::from_path(&item.real_path).first_or_octet_stream().to_string(),
+                "mime_type": mime_guess::from_path(&resolved.absolute).first_or_octet_stream().to_string(),
                 "has_preview": crate::thumbs::can_preview(&item.display_name, video_enabled),
             }));
         }
@@ -1244,7 +1337,8 @@ pub async fn public_meta(
         if !path.is_empty() {
             return Err(AppError::NotFound);
         }
-        let file_path = PathBuf::from(&share.real_path);
+        let resolved = resolve_local_share_file(&state, &share).await?;
+        let file_path = resolved.absolute.clone();
         let info = tokio::task::spawn_blocking(move || fsops::file_info(&file_path))
             .await
             .map_err(|err| {
@@ -1259,12 +1353,12 @@ pub async fn public_meta(
             "zip_allowed": zip_allowed,
             "size": info.size,
             "modified": info.modified,
-            "mime_type": mime_guess::from_path(&share.real_path).first_or_octet_stream().to_string(),
+            "mime_type": mime_guess::from_path(&resolved.absolute).first_or_octet_stream().to_string(),
             "has_preview": crate::thumbs::can_preview(&name, video_enabled),
         })));
     }
 
-    let resolved = resolve_share_path(&share, &path).await?;
+    let resolved = resolve_share_path(&state, &share, &path).await?;
 
     if resolved.absolute.is_file() {
         let info = tokio::task::spawn_blocking({
@@ -1294,15 +1388,13 @@ pub async fn public_meta(
         })));
     }
 
-    let mut entries = tokio::task::spawn_blocking({
+    let entries = tokio::task::spawn_blocking({
         let resolved = resolved.clone();
         move || fsops::list_dir(&resolved, "name", "asc")
     })
     .await
     .map_err(|err| AppError::internal(anyhow::anyhow!("share list task failed: {err}")))??;
-    if !share_root_is_hidden(&share) {
-        entries.retain(|entry| !entry.name.starts_with('.'));
-    }
+    let entries = filter_public_share_entries(&state, &share, &resolved, entries).await;
     let limit = query.limit.unwrap_or(200).clamp(1, 1000) as usize;
     let offset = query
         .cursor
@@ -1362,6 +1454,7 @@ pub async fn unlock(
     Json(request): Json<UnlockRequest>,
 ) -> Result<Json<Value>, AppError> {
     let share = load_public_share(&state, &token).await?;
+    check_public_rate(&state, &share, &headers)?;
     let Some(password_hash) = share.password_hash.as_deref() else {
         return Err(AppError::bad_request("share does not require a password"));
     };
@@ -1371,15 +1464,9 @@ pub async fn unlock(
         return Err(AppError::TooManyRequests);
     }
 
-    let permit = state
-        .password_semaphore
-        .acquire()
-        .await
-        .map_err(|_| AppError::internal(anyhow::anyhow!("password semaphore closed")))?;
-    let valid = auth::verify_password_async(request.password, password_hash.to_owned())
+    let valid = auth::verify_password_limited(&state, request.password, password_hash.to_owned())
         .await
         .map_err(AppError::internal)?;
-    drop(permit);
     if !valid {
         state.rate_limiter.record_failure(&key);
         return Err(AppError::Unauthorized);
@@ -1390,6 +1477,13 @@ pub async fn unlock(
     let expires_at = (unix_now() + 3600).min(share.expires_at.unwrap_or(i64::MAX));
     let mut tickets = state.share_tickets.lock();
     tickets.retain(|_, value| value.expires_at > unix_now());
+    let share_ticket_count = tickets
+        .values()
+        .filter(|value| value.share_id == share.id)
+        .count();
+    if share_ticket_count >= 64 || tickets.len() >= 4096 {
+        return Err(AppError::TooManyRequests);
+    }
     tickets.insert(
         ticket.clone(),
         ShareTicket {
@@ -1423,6 +1517,7 @@ pub async fn download(
         if item.is_dir {
             return Err(AppError::NotFound);
         }
+        let resolved = resolve_share_item(&state, &share, &item).await?;
         let activity = json!({
             "id": share.id,
             "item": item.id,
@@ -1439,7 +1534,7 @@ pub async fn download(
         }
         return crate::files::serve_file(
             &headers,
-            Path::new(&item.real_path),
+            &resolved.absolute,
             query.inline.unwrap_or(false),
         )
         .await;
@@ -1473,26 +1568,12 @@ pub async fn download(
         .await;
     }
     let resolved = if share.is_dir {
-        resolve_share_path(&share, &path).await?
+        resolve_share_path(&state, &share, &path).await?
     } else {
         if !path.is_empty() {
             return Err(AppError::NotFound);
         }
-        pathresolver::ResolvedPath {
-            root: Root {
-                id: 0,
-                user_id: 0,
-                real_path: share.real_path.clone(),
-                alias: "share".to_owned(),
-                read_only: share.read_only,
-                sort_order: 0,
-                kind: "local".to_owned(),
-                mount_id: None,
-            },
-            relative: String::new(),
-            absolute: PathBuf::from(&share.real_path),
-            access_read_only: share.read_only,
-        }
+        resolve_local_share_file(&state, &share).await?
     };
     if resolved.absolute.is_dir() {
         return Err(AppError::NotFound);
@@ -1619,7 +1700,17 @@ async fn share_rtc_session(state: Arc<AppState>, share: Share, path: String, soc
                 }
             };
         let peer_instance = format!("share-{}", auth::random_token(12));
-        let direct = match client.direct_session(mount.grant_id, &peer_instance).await {
+        // A public share viewer may only reach the shared file/directory,
+        // never the rest of the mount grant, and never with write access.
+        let direct = match client
+            .direct_session(
+                mount.grant_id,
+                &peer_instance,
+                Some(remote_path.as_str()),
+                Some("ro"),
+            )
+            .await
+        {
             Ok(value) => value,
             Err(error) => {
                 crate::browser_rtc::fail(&mut signal, &error.into_app()).await;
@@ -1642,7 +1733,7 @@ async fn share_rtc_session(state: Arc<AppState>, share: Share, path: String, soc
                 "size": size,
                 "stun": stun,
                 "grant": grant,
-                "path": remote_path,
+                "path": "",
                 "transport": "webrtc",
             }),
         )
@@ -1659,7 +1750,17 @@ async fn share_rtc_session(state: Arc<AppState>, share: Share, path: String, soc
             return;
         }
         let sdp = offer.get("sdp").cloned().unwrap_or(Value::Null);
-        match crate::federation::webrtc::relay_offer(url, token, grant, &sdp).await {
+        let settings = state.settings();
+        match crate::federation::webrtc::relay_offer(
+            url,
+            token,
+            grant,
+            &sdp,
+            settings.settings.federation.allow_loopback,
+            settings.settings.federation.allow_plaintext_lan,
+        )
+        .await
+        {
             Ok(answer) => {
                 let _ = crate::browser_rtc::send(
                     &mut signal,
@@ -1679,7 +1780,7 @@ async fn share_rtc_session(state: Arc<AppState>, share: Share, path: String, soc
         return;
     }
     let resolved = if share.is_dir {
-        match resolve_share_path(&share, &path).await {
+        match resolve_share_path(&state, &share, &path).await {
             Ok(value) => value,
             Err(error) => {
                 crate::browser_rtc::fail(&mut signal, &error).await;
@@ -1687,20 +1788,12 @@ async fn share_rtc_session(state: Arc<AppState>, share: Share, path: String, soc
             }
         }
     } else if path.is_empty() {
-        pathresolver::ResolvedPath {
-            root: Root {
-                id: 0,
-                user_id: 0,
-                real_path: share.real_path.clone(),
-                alias: "share".to_owned(),
-                read_only: share.read_only,
-                sort_order: 0,
-                kind: "local".to_owned(),
-                mount_id: None,
-            },
-            relative: String::new(),
-            absolute: PathBuf::from(&share.real_path),
-            access_read_only: share.read_only,
+        match resolve_local_share_file(&state, &share).await {
+            Ok(value) => value,
+            Err(error) => {
+                crate::browser_rtc::fail(&mut signal, &error).await;
+                return;
+            }
         }
     } else {
         crate::browser_rtc::fail(&mut signal, &AppError::NotFound).await;
@@ -1834,6 +1927,7 @@ pub async fn thumb(
         if item.is_dir {
             return Err(AppError::NotFound);
         }
+        let resolved = resolve_share_item(&state, &share, &item).await?;
         let fit = crate::thumbs::Fit::from_query(query.fit.as_deref());
         let edge = query
             .edge
@@ -1841,7 +1935,7 @@ pub async fn thumb(
             .clamp(16, 2048);
         return crate::thumbs::thumbnail_response(
             &state,
-            PathBuf::from(&item.real_path),
+            resolved.absolute,
             edge,
             edge,
             fit,
@@ -1879,26 +1973,12 @@ pub async fn thumb(
         .await;
     }
     let resolved = if share.is_dir {
-        resolve_share_path(&share, &path).await?
+        resolve_share_path(&state, &share, &path).await?
     } else {
         if !path.is_empty() {
             return Err(AppError::NotFound);
         }
-        pathresolver::ResolvedPath {
-            root: Root {
-                id: 0,
-                user_id: 0,
-                real_path: share.real_path.clone(),
-                alias: "share".to_owned(),
-                read_only: share.read_only,
-                sort_order: 0,
-                kind: "local".to_owned(),
-                mount_id: None,
-            },
-            relative: String::new(),
-            absolute: PathBuf::from(&share.real_path),
-            access_read_only: share.read_only,
-        }
+        resolve_local_share_file(&state, &share).await?
     };
     if resolved.absolute.is_dir() {
         return Err(AppError::NotFound);
@@ -1947,25 +2027,7 @@ pub struct PublicZipForm {
     ticket: Option<String>,
 }
 
-fn share_root_resolved(share: &Share) -> pathresolver::ResolvedPath {
-    pathresolver::ResolvedPath {
-        root: Root {
-            id: 0,
-            user_id: 0,
-            real_path: share.real_path.clone(),
-            alias: "share".to_owned(),
-            read_only: share.read_only,
-            sort_order: 0,
-            kind: "local".to_owned(),
-            mount_id: None,
-        },
-        relative: String::new(),
-        absolute: PathBuf::from(&share.real_path),
-        access_read_only: share.read_only,
-    }
-}
-
-async fn remote_share_source(
+async fn share_source(
     state: &Arc<AppState>,
     share: &Share,
 ) -> Result<Option<(Root, String)>, AppError> {
@@ -1984,6 +2046,54 @@ async fn remote_share_source(
         .map_err(AppError::internal)?
         .ok_or(AppError::GrantRevoked)?;
     Ok(Some((root, base)))
+}
+
+async fn remote_share_source(
+    state: &Arc<AppState>,
+    share: &Share,
+) -> Result<Option<(Root, String)>, AppError> {
+    let Some((root, base)) = share_source(state, share).await? else {
+        return Ok(None);
+    };
+    if root.is_remote() {
+        Ok(Some((root, base)))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn local_share_source(
+    state: &Arc<AppState>,
+    share: &Share,
+) -> Result<Option<(Root, String)>, AppError> {
+    if let Some((root, base)) = share_source(state, share).await?
+        && !root.is_remote()
+    {
+        return Ok(Some((root, base)));
+    }
+    if share.real_path.is_empty() {
+        return Ok(None);
+    }
+    let roots = state
+        .db
+        .list_roots(share.creator_id)
+        .await
+        .map_err(AppError::internal)?;
+    let path = Path::new(&share.real_path);
+    let Some(root) = roots
+        .into_iter()
+        .filter(|root| !root.is_remote())
+        .filter(|root| crate::platform::path_within(path, Path::new(&root.real_path)))
+        .max_by_key(|root| root.real_path.len())
+    else {
+        return Ok(None);
+    };
+    let relative = path
+        .strip_prefix(&root.real_path)
+        .ok()
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    Ok(Some((root, relative)))
 }
 
 fn share_remote_path(base: &str, path: &str) -> Result<String, AppError> {
@@ -2045,28 +2155,16 @@ async fn resolve_zip_selection(
             }
             selected
         };
-        let root = Root {
-            id: 0,
-            user_id: 0,
-            real_path: String::new(),
-            alias: "share".to_owned(),
-            read_only: true,
-            sort_order: 0,
-            kind: "local".to_owned(),
-            mount_id: None,
-        };
         let mut selected = Vec::new();
         for item in items {
-            if item.is_dir || !Path::new(&item.real_path).exists() {
+            if item.is_dir {
                 continue;
             }
+            let Ok(resolved) = resolve_share_item(state, share, &item).await else {
+                continue;
+            };
             selected.push(ZipTarget {
-                resolved: pathresolver::ResolvedPath {
-                    root: root.clone(),
-                    relative: item.display_name.clone(),
-                    absolute: PathBuf::from(&item.real_path),
-                    access_read_only: true,
-                },
+                resolved,
                 name: Some(item.display_name),
             });
         }
@@ -2079,7 +2177,7 @@ async fn resolve_zip_selection(
     if !share.is_dir {
         return Ok((
             vec![ZipTarget {
-                resolved: share_root_resolved(share),
+                resolved: resolve_local_share_file(state, share).await?,
                 name: None,
             }],
             resolved_filename(share, ""),
@@ -2101,7 +2199,7 @@ async fn resolve_zip_selection(
     let mut selected = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         ensure_public_path(share, &candidate)?;
-        let resolved = resolve_share_path(share, &candidate).await?;
+        let resolved = resolve_share_path(state, share, &candidate).await?;
         if !resolved.absolute.exists() {
             return Err(AppError::NotFound);
         }
@@ -2189,8 +2287,12 @@ async fn public_zip_response(
         } else {
             paths
         };
+        if candidates.len() > 1000 {
+            return Err(AppError::bad_request("select at most 1000 paths"));
+        }
         let mut mapped = Vec::with_capacity(candidates.len());
         for candidate in candidates {
+            ensure_public_path(&share, &candidate)?;
             mapped.push(share_remote_path(&base, &candidate)?);
         }
         return crate::federation::proxy::zip_stream(
@@ -2574,21 +2676,128 @@ fn ensure_public_path(share: &Share, path: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+fn join_share_path(base: &str, path: &str) -> String {
+    let base = base.trim_matches('/');
+    let path = path.trim_matches('/');
+    match (base.is_empty(), path.is_empty()) {
+        (true, _) => path.to_owned(),
+        (false, true) => base.to_owned(),
+        (false, false) => format!("{base}/{path}"),
+    }
+}
+
 async fn resolve_share_path(
+    state: &Arc<AppState>,
     share: &Share,
     path: &str,
 ) -> Result<pathresolver::ResolvedPath, AppError> {
-    let root = Root {
-        id: 0,
-        user_id: 0,
-        real_path: share.real_path.clone(),
-        alias: "share".to_owned(),
-        read_only: share.read_only,
-        sort_order: 0,
-        kind: "local".to_owned(),
-        mount_id: None,
+    let (root, base) = local_share_source(state, share)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let combined = join_share_path(&base, path);
+    let resolved =
+        crate::authz::resolve(state, share.creator_id, root.id, &combined, false).await?;
+    let share_root = std::fs::canonicalize(&share.real_path).map_err(crate::fsops::io_error)?;
+    if !crate::platform::path_within(&resolved.absolute, &share_root) {
+        return Err(AppError::invalid_path("path escapes the shared directory"));
+    }
+    Ok(resolved)
+}
+
+async fn resolve_local_share_file(
+    state: &Arc<AppState>,
+    share: &Share,
+) -> Result<pathresolver::ResolvedPath, AppError> {
+    let (root, base) = local_share_source(state, share)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let resolved = crate::authz::resolve(state, share.creator_id, root.id, &base, false).await?;
+    if resolved.absolute.is_dir() {
+        return Err(AppError::NotFound);
+    }
+    Ok(resolved)
+}
+
+async fn resolve_share_item(
+    state: &Arc<AppState>,
+    share: &Share,
+    item: &crate::db::ShareItem,
+) -> Result<pathresolver::ResolvedPath, AppError> {
+    let (root_id, relative) = if let Some(root_id) = item.root_id {
+        (root_id, item.relative_path.clone())
+    } else {
+        let roots = state
+            .db
+            .list_roots(share.creator_id)
+            .await
+            .map_err(AppError::internal)?;
+        let path = Path::new(&item.real_path);
+        let root = roots
+            .into_iter()
+            .filter(|root| !root.is_remote())
+            .filter(|root| crate::platform::path_within(path, Path::new(&root.real_path)))
+            .max_by_key(|root| root.real_path.len())
+            .ok_or(AppError::NotFound)?;
+        let relative = path
+            .strip_prefix(&root.real_path)
+            .ok()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        (root.id, relative)
     };
-    pathresolver::resolve(root, path, false).await
+    let resolved =
+        crate::authz::resolve(state, share.creator_id, root_id, &relative, false).await?;
+    if resolved.absolute.is_dir() {
+        return Err(AppError::NotFound);
+    }
+    Ok(resolved)
+}
+
+async fn filter_public_share_entries(
+    state: &Arc<AppState>,
+    share: &Share,
+    dir: &pathresolver::ResolvedPath,
+    entries: Vec<fsops::Entry>,
+) -> Vec<fsops::Entry> {
+    let hidden_root = share_root_is_hidden(share);
+    let share_root = match std::fs::canonicalize(&share.real_path) {
+        Ok(path) => path,
+        Err(_) => return Vec::new(),
+    };
+    let mut kept = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        if !hidden_root && entry.name.starts_with('.') {
+            continue;
+        }
+        if entry.is_symlink {
+            let child = join_share_path(&dir.relative, &entry.name);
+            let Ok(resolved) =
+                crate::authz::resolve(state, share.creator_id, dir.root.id, &child, false).await
+            else {
+                continue;
+            };
+            if !crate::platform::path_within(&resolved.absolute, &share_root) {
+                continue;
+            }
+            if !hidden_root {
+                let hidden_target = resolved
+                    .absolute
+                    .strip_prefix(&share_root)
+                    .ok()
+                    .is_some_and(|relative| {
+                        relative.components().any(|component| {
+                            component.as_os_str().to_string_lossy().starts_with('.')
+                        })
+                    });
+                if hidden_target {
+                    continue;
+                }
+            }
+            entry.symlink_target = None;
+        }
+        kept.push(entry);
+    }
+    kept
 }
 
 fn share_json(share: &Share, name: &str, remote: bool, upstream_writable: bool) -> Value {

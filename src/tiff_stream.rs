@@ -92,11 +92,21 @@ pub(crate) fn decode_scaled(
         crate::thumbs::Fit::Short => width.min(height),
         crate::thumbs::Fit::Long => width.max(height),
     };
-    let factor = (basis / target.max(1)).max(1);
+    let factor = basis.div_ceil(target.max(1)).max(1);
     let out_width = width.div_ceil(factor);
     let out_height = height.div_ceil(factor);
-    let pixel_count = out_width as usize * out_height as usize;
-    let mut sums = vec![0u32; pixel_count * channels];
+    let pixel_count_u64 = u64::from(out_width)
+        .checked_mul(u64::from(out_height))
+        .ok_or_else(|| "TIFF output dimensions overflow".to_owned())?;
+    if pixel_count_u64 > 32_000_000 {
+        return Err("TIFF preview output is too large".to_owned());
+    }
+    let pixel_count = usize::try_from(pixel_count_u64)
+        .map_err(|_| "TIFF output dimensions overflow".to_owned())?;
+    let sums_len = pixel_count
+        .checked_mul(channels)
+        .ok_or_else(|| "TIFF accumulator overflow".to_owned())?;
+    let mut sums = vec![0u32; sums_len];
     let mut counts = vec![0u32; pixel_count];
     let chunk_count = match decoder.get_chunk_type() {
         ChunkType::Strip => decoder.strip_count(),

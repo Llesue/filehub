@@ -3,6 +3,7 @@
 //! 只读 TIFF/CR2 容器里已经存在的 JPEG 预览，不解 RAW、不去马赛克。
 //! 预览段可能很大（例如 5472×3648 的 1.6 MB JPEG），所以只 seek 读需要的区间。
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -223,8 +224,17 @@ fn consider(tiff: &mut Tiff, offset: u64, count: u64, out: &mut Vec<Candidate>) 
 }
 
 /// 解析 IFD 并收集 JPEG 候选。递归 SubIFD / ExifIFD。
-fn walk(tiff: &mut Tiff, ifd: u64, depth: u32, out: &mut Vec<Candidate>) {
+fn walk(
+    tiff: &mut Tiff,
+    ifd: u64,
+    depth: u32,
+    visited: &mut HashSet<u64>,
+    out: &mut Vec<Candidate>,
+) {
     if depth > 6 || ifd == 0 || ifd + 2 > tiff.len {
+        return;
+    }
+    if visited.len() >= 4096 || !visited.insert(ifd) {
         return;
     }
     let mut count_b = [0u8; 2];
@@ -305,11 +315,11 @@ fn walk(tiff: &mut Tiff, ifd: u64, depth: u32, out: &mut Vec<Candidate>) {
         consider(tiff, off as u64, len as u64, out);
     }
 
-    for sub in sub_ifds {
-        walk(tiff, sub as u64, depth + 1, out);
+    for sub in sub_ifds.into_iter().take(256) {
+        walk(tiff, sub as u64, depth + 1, visited, out);
     }
     if exif_ifd > 0 {
-        walk(tiff, exif_ifd as u64, depth + 1, out);
+        walk(tiff, exif_ifd as u64, depth + 1, visited, out);
     }
 }
 
@@ -365,6 +375,40 @@ fn tiff_orientation(path: &Path) -> Option<u16> {
 
 /// 内嵌 JPEG 的尺寸。属性面板/详情面板用；没有预览时返回 None。
 pub fn preview_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let ext = ext_lower(path);
+    if ext == "raf" {
+        let mut f = File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        let mut head = [0u8; 0x60];
+        f.read_exact(&mut head).ok()?;
+        if &head[0..16] != b"FUJIFILMCCD-RAW " {
+            return None;
+        }
+        let off = u32::from_be_bytes([head[0x54], head[0x55], head[0x56], head[0x57]]) as u64;
+        let size = u32::from_be_bytes([head[0x58], head[0x59], head[0x5A], head[0x5B]]) as u64;
+        if off.checked_add(size)? > len || size < 1024 {
+            return None;
+        }
+        let take = size.min(64 * 1024) as usize;
+        let mut prefix = vec![0u8; take];
+        f.seek(SeekFrom::Start(off)).ok()?;
+        f.read_exact(&mut prefix).ok()?;
+        return jpeg_dims(&prefix);
+    }
+    if Tiff::open(path).is_some() {
+        let mut tiff = Tiff::open(path)?;
+        let ifd = tiff.first_ifd()?;
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        walk(&mut tiff, ifd, 0, &mut visited, &mut out);
+        let best = out
+            .into_iter()
+            .max_by_key(|candidate| candidate.long_side)?;
+        let mut prefix = vec![0u8; best.count.min(64 * 1024) as usize];
+        tiff.seek(best.offset).ok()?;
+        tiff.file.read_exact(&mut prefix).ok()?;
+        return jpeg_dims(&prefix);
+    }
     let data = preview_jpeg(path)?;
     jpeg_dims(&data)
 }
@@ -373,7 +417,8 @@ fn tiff_preview(path: &Path) -> Option<Vec<u8>> {
     let mut tiff = Tiff::open(path)?;
     let ifd = tiff.first_ifd()?;
     let mut out = Vec::new();
-    walk(&mut tiff, ifd, 0, &mut out);
+    let mut visited = HashSet::new();
+    walk(&mut tiff, ifd, 0, &mut visited, &mut out);
     let best = out.into_iter().max_by_key(|c| c.long_side)?;
     let data = tiff.bytes(best.offset, best.count)?;
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
@@ -396,7 +441,7 @@ fn raf_preview(path: &Path) -> Option<Vec<u8>> {
     }
     let off = u32::from_be_bytes([head[0x54], head[0x55], head[0x56], head[0x57]]) as u64;
     let size = u32::from_be_bytes([head[0x58], head[0x59], head[0x5A], head[0x5B]]) as u64;
-    if off.checked_add(size)? > len || size < 1024 {
+    if off.checked_add(size)? > len || !(1024..=128 * 1024 * 1024).contains(&size) {
         return None;
     }
     let mut data = vec![0u8; size as usize];
@@ -466,10 +511,15 @@ fn largest_jpeg(data: &[u8]) -> Option<Vec<u8>> {
     let mut best: Option<(u64, Vec<u8>)> = None;
     let mut i = 0usize;
     let mut tried = 0;
-    while i + 3 < data.len() && tried < 256 {
+    let mut scanned = 0usize;
+    while i + 3 < data.len() && tried < 64 {
         if data[i] == 0xFF && data[i + 1] == 0xD8 && data[i + 2] == 0xFF {
             tried += 1;
             let rest = &data[i..];
+            if scanned.saturating_add(rest.len()) > 64 * 1024 * 1024 {
+                break;
+            }
+            scanned = scanned.saturating_add(rest.len());
             if let Some(pos) = rest.windows(2).position(|w| w == [0xFF, 0xD9]) {
                 let end = i + pos + 2;
                 if let Some((w, h)) = jpeg_dims(&data[i..end.min(i + 64 * 1024)]) {

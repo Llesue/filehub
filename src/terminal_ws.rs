@@ -137,6 +137,31 @@ async fn session(
                 confirm,
                 confirm_code,
             } => {
+                // A WebSocket outlives password changes, logout and account
+                // disabling. Revalidate the original credentials before every
+                // command instead of trusting the handshake forever.
+                match auth::current_user(&state, &headers).await {
+                    Ok(latest) if latest.user.id == current.user.id => {}
+                    Ok(_) => {
+                        let _ = send(
+                            &mut sender,
+                            &ServerMessage::Error {
+                                message: "session is no longer valid".to_owned(),
+                            },
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = send_error(&mut sender, error).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            sender.send(axum::extract::ws::Message::Close(None)),
+                        )
+                        .await;
+                        break;
+                    }
+                }
                 match crate::capabilities::load_by_id(&state, current.user.id).await {
                     Ok(capabilities) if capabilities.terminal => {}
                     Ok(_) => {

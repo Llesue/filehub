@@ -439,6 +439,95 @@ impl Db {
         .await
     }
 
+    /// Atomically merge one received share-upload chunk into its bitmap.
+    pub async fn mark_share_upload_chunk(
+        &self,
+        id: &str,
+        share_id: i64,
+        chunk_index: i64,
+    ) -> anyhow::Result<(i64, Vec<u8>)> {
+        let id = id.to_owned();
+        self.call_serialized(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (total_size, chunk_size, mut bitmap): (i64, i64, Vec<u8>) = transaction.query_row(
+                "SELECT total_size, chunk_size, chunk_bitmap FROM share_upload_sessions \
+                 WHERE id = ?1 AND share_id = ?2",
+                params![id, share_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            if chunk_size <= 0 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let chunks = (total_size + chunk_size - 1) / chunk_size;
+            if chunk_index < 0 || chunk_index >= chunks {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let byte_index = (chunk_index / 8) as usize;
+            let bit = 1_u8 << (chunk_index % 8);
+            let byte = bitmap
+                .get_mut(byte_index)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            *byte |= bit;
+            let received = (0..chunks)
+                .filter(|chunk| {
+                    bitmap
+                        .get((chunk / 8) as usize)
+                        .is_some_and(|value| value & (1_u8 << (chunk % 8)) != 0)
+                })
+                .map(|chunk| {
+                    if chunk == chunks - 1 {
+                        total_size - chunk * chunk_size
+                    } else {
+                        chunk_size
+                    }
+                })
+                .sum::<i64>();
+            transaction.execute(
+                "UPDATE share_upload_sessions SET received = ?1, chunk_bitmap = ?2, updated_at = ?3 \
+                 WHERE id = ?4 AND share_id = ?5",
+                params![received, bitmap, unix_now(), id, share_id],
+            )?;
+            transaction.commit()?;
+            Ok((received, bitmap))
+        })
+        .await
+    }
+
+    pub async fn user_upload_temps(&self, user_id: i64) -> anyhow::Result<Vec<String>> {
+        self.call(move |connection| {
+            let mut statement =
+                connection.prepare("SELECT temp_path FROM upload_sessions WHERE user_id = ?1")?;
+            let rows = statement.query_map(params![user_id], |row| row.get(0))?;
+            rows.collect()
+        })
+        .await
+    }
+
+    pub async fn share_upload_temps_for_creator(
+        &self,
+        user_id: i64,
+    ) -> anyhow::Result<Vec<String>> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT s.temp_path FROM share_upload_sessions s                  JOIN shares sh ON sh.id = s.share_id WHERE sh.creator_id = ?1",
+            )?;
+            let rows = statement.query_map(params![user_id], |row| row.get(0))?;
+            rows.collect()
+        })
+        .await
+    }
+
+    pub async fn share_upload_temps_for_share(&self, share_id: i64) -> anyhow::Result<Vec<String>> {
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare("SELECT temp_path FROM share_upload_sessions WHERE share_id = ?1")?;
+            let rows = statement.query_map(params![share_id], |row| row.get(0))?;
+            rows.collect()
+        })
+        .await
+    }
+
     pub async fn delete_share_upload(&self, id: &str, share_id: i64) -> anyhow::Result<()> {
         let id = id.to_owned();
         self.call(move |connection| {

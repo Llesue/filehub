@@ -535,11 +535,19 @@ pub async fn list_tokens(
     Ok(Json(json!({ "tokens": items })))
 }
 
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateTokenRequest {
     name: Option<String>,
     grant_ids: Option<Vec<i64>>,
     /// Missing = leave unchanged, null = permanent, number = Unix expiry.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     expires_at: Option<Option<i64>>,
 }
 
@@ -565,6 +573,11 @@ pub async fn update_token(
         && (grant_ids.is_empty() || grant_ids.len() > 100)
     {
         return Err(AppError::bad_request("select 1-100 grants"));
+    }
+    if let Some(Some(expires_at)) = request.expires_at
+        && expires_at <= unix_now()
+    {
+        return Err(AppError::bad_request("expires_at must be in the future"));
     }
     if let Some(name) = name.as_deref() {
         validate_label(name)?;
@@ -603,6 +616,14 @@ pub async fn update_token(
             id,
             "token.updated",
             json!({ "token": id, "token_name": name }),
+        );
+    }
+    if request.expires_at.is_some() {
+        crate::federation::presence::notify_token(
+            &state,
+            id,
+            "token.updated",
+            json!({ "token": id }),
         );
     }
     Ok(Json(json!({

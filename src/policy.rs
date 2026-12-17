@@ -62,6 +62,9 @@ impl IndexPolicy {
 }
 
 pub async fn all_policies(state: &Arc<AppState>) -> Result<Vec<IndexPolicyRecord>, AppError> {
+    let version = state
+        .policy_cache_version
+        .load(std::sync::atomic::Ordering::Relaxed);
     {
         let cache = state.policy_cache.lock();
         if let Some(records) = cache.as_ref() {
@@ -73,11 +76,20 @@ pub async fn all_policies(state: &Arc<AppState>) -> Result<Vec<IndexPolicyRecord
         .index_policies()
         .await
         .map_err(AppError::internal)?;
-    *state.policy_cache.lock() = Some(records.clone());
+    if state
+        .policy_cache_version
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == version
+    {
+        *state.policy_cache.lock() = Some(records.clone());
+    }
     Ok(records)
 }
 
 pub fn invalidate_cache(state: &Arc<AppState>) {
+    state
+        .policy_cache_version
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *state.policy_cache.lock() = None;
 }
 

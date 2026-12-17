@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -157,11 +157,19 @@ pub struct TransportStats {
     pub reused_sessions: u64,
 }
 
+type ProbeLockMap = Mutex<HashMap<(i64, bool), Arc<tokio::sync::Mutex<()>>>>;
+
 pub struct AppState {
     pub db: Db,
     pub config: ConfigFile,
     snapshot: ArcSwap<Snapshot>,
     pub setup: SetupState,
+    /// Serializes first-run setup so concurrent setup requests cannot create
+    /// multiple administrators.
+    pub setup_lock: tokio::sync::Mutex<()>,
+    /// Serializes admin role/disabled mutations so concurrent requests cannot
+    /// remove the last active administrator.
+    pub admin_lock: tokio::sync::Mutex<()>,
     pub rate_limiter: RateLimiter,
     pub ip_limiter: RateLimiter,
     pub password_semaphore: Arc<tokio::sync::Semaphore>,
@@ -179,6 +187,8 @@ pub struct AppState {
     pub audit_tx: tokio::sync::mpsc::Sender<AuditMessage>,
     pub usage_cache: Mutex<HashMap<i64, UsageSnapshot>>,
     pub usage_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    pub usage_refreshing: Mutex<HashSet<i64>>,
+    pub usage_versions: Mutex<HashMap<i64, u64>>,
     pub usage_semaphore: Arc<Semaphore>,
     directory_size_counts: Mutex<Option<DirectorySizeCountsCache>>,
     directory_size_counts_refreshing: AtomicBool,
@@ -196,7 +206,12 @@ pub struct AppState {
     /// Upload ids with an in-flight streaming PATCH; a second concurrent PATCH
     /// would write at the same offset and corrupt the temp file.
     pub upload_patch_locks: Mutex<HashSet<String>>,
+    /// Per-upload async mutexes serialize chunk/finalize operations for the
+    /// same local or public share upload session.
+    pub upload_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub federation_streams: Mutex<HashMap<i64, Arc<Semaphore>>>,
+    /// Bounds concurrent inbound federation data/WebRTC sessions.
+    pub federation_inbound_semaphore: Arc<Semaphore>,
     pub federation_read_counts: Mutex<HashMap<(i64, i64, i64, String), i64>>,
     pub presence_tasks: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
     pub presence_unsupported: Mutex<std::collections::HashSet<i64>>,
@@ -208,9 +223,12 @@ pub struct AppState {
     /// Successful and slow measurements share the same short TTL so a job
     /// does not repeat an expensive probe on every file.
     pub data_path_cache: Mutex<HashMap<(i64, bool), DirectPathDecision>>,
+    /// Single-flight gates for direct-path probes keyed by (root_id, for_write).
+    pub data_probe_locks: ProbeLockMap,
     pub transport_stats: Mutex<TransportStats>,
     /// Cached explicit index policies; invalidated on every policy mutation.
     pub policy_cache: Mutex<Option<Vec<crate::db::IndexPolicyRecord>>>,
+    pub policy_cache_version: AtomicU64,
     /// Cancelled once the process starts shutting down. Long-lived streams and
     /// sockets watch this so graceful shutdown does not wait on them forever.
     pub shutdown: CancellationToken,
@@ -359,6 +377,8 @@ impl AppState {
                 initialized: AtomicBool::new(initialized),
                 token,
             },
+            setup_lock: tokio::sync::Mutex::new(()),
+            admin_lock: tokio::sync::Mutex::new(()),
             rate_limiter: RateLimiter::new(),
             ip_limiter: RateLimiter::with(30, Duration::from_secs(60), 4096),
             password_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -376,6 +396,8 @@ impl AppState {
             audit_tx,
             usage_cache: Mutex::new(HashMap::new()),
             usage_locks: Mutex::new(HashMap::new()),
+            usage_refreshing: Mutex::new(HashSet::new()),
+            usage_versions: Mutex::new(HashMap::new()),
             usage_semaphore: Arc::new(Semaphore::new(1)),
             directory_size_counts: Mutex::new(None),
             directory_size_counts_refreshing: AtomicBool::new(false),
@@ -388,15 +410,19 @@ impl AppState {
             federation_cache: Mutex::new(HashMap::new()),
             federation_dir_sizes: Mutex::new(HashMap::new()),
             upload_patch_locks: Mutex::new(HashSet::new()),
+            upload_locks: Mutex::new(HashMap::new()),
             federation_streams: Mutex::new(HashMap::new()),
+            federation_inbound_semaphore: Arc::new(Semaphore::new(64)),
             federation_read_counts: Mutex::new(HashMap::new()),
             presence_tasks: Mutex::new(HashMap::new()),
             presence_unsupported: Mutex::new(std::collections::HashSet::new()),
             presence_peers: Mutex::new(HashMap::new()),
             data_pool: Mutex::new(HashMap::new()),
             data_path_cache: Mutex::new(HashMap::new()),
+            data_probe_locks: Mutex::new(HashMap::new()),
             transport_stats: Mutex::new(TransportStats::default()),
             policy_cache: Mutex::new(None),
+            policy_cache_version: AtomicU64::new(0),
             shutdown,
         });
         tokio::spawn(crate::federation::mounts::health_loop(Arc::clone(&state)));
@@ -408,6 +434,14 @@ impl AppState {
         state.schedule_bigram_backfill();
         crate::media::warm_cache(&state).await;
         Ok(state)
+    }
+
+    pub fn upload_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.upload_locks
+            .lock()
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn federation_stream_semaphore(&self, mount_id: i64, limit: usize) -> Arc<Semaphore> {
@@ -426,6 +460,17 @@ impl AppState {
     /// paths; the next job must probe again instead of trusting stale results.
     pub fn clear_data_path_cache(&self) {
         self.data_path_cache.lock().clear();
+    }
+
+    pub fn data_probe_lock(&self, root_id: i64, for_write: bool) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.data_probe_locks.lock();
+        if locks.len() > 256 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        locks
+            .entry((root_id, for_write))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// Directory-size status counts are informational. Scanning 200k rows on
@@ -549,9 +594,27 @@ impl AppState {
         }
     }
 
+    pub fn usage_version(&self, user_id: i64) -> u64 {
+        self.usage_versions
+            .lock()
+            .get(&user_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_usage_version(&self, user_id: i64) {
+        let mut versions = self.usage_versions.lock();
+        let entry = versions.entry(user_id).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        if versions.len() > 65_536 {
+            versions.retain(|_, value| *value > 0);
+        }
+    }
+
     pub fn invalidate_usage(&self, user_id: i64) {
-        // Keep the last value and let the next reader refresh it in the
-        // background. Dropping it forces a slow full walk on the next request.
+        // Keep the last value for stale display, but bump the generation so an
+        // in-flight refresh cannot overwrite a concurrent mutation.
+        self.bump_usage_version(user_id);
         if let Some(snapshot) = self.usage_cache.lock().get_mut(&user_id) {
             snapshot.computed_at = 0;
         }
@@ -675,6 +738,7 @@ impl AppState {
         if delta == 0 {
             return;
         }
+        self.bump_usage_version(user_id);
         let mut cache = self.usage_cache.lock();
         if let Some(snapshot) = cache.get_mut(&user_id) {
             let adjusted = (snapshot.used_bytes as i64).saturating_add(delta).max(0);
@@ -686,6 +750,7 @@ impl AppState {
         if delta == 0 {
             return;
         }
+        self.bump_usage_version(user_id);
         let mut cache = self.usage_cache.lock();
         if let Some(snapshot) = cache.get_mut(&user_id) {
             let adjusted = (snapshot.entry_count as i64).saturating_add(delta).max(0);

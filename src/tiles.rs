@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -894,7 +894,11 @@ fn write_tiles(
     let tile = tile.max(1);
     let columns = width.div_ceil(tile);
     let rows = height.div_ceil(tile);
-    let mut specs = Vec::with_capacity((columns * rows) as usize);
+    let count = u64::from(columns)
+        .checked_mul(u64::from(rows))
+        .filter(|count| *count <= 1_000_000)
+        .ok_or_else(|| "tile grid is too large".to_owned())?;
+    let mut specs = Vec::with_capacity(count as usize);
     for ty in 0..rows {
         for tx in 0..columns {
             let x = tx * tile;
@@ -910,13 +914,30 @@ fn write_tiles(
         .min(8)
         .min(specs.len().max(1));
     let chunk = specs.len().div_ceil(threads);
-    let mut total = 0u64;
+    let total = AtomicU64::new(0);
+    let exceeded = AtomicBool::new(false);
+    let limit_message = || format!("tile cache for this image exceeds {max_file_bytes} bytes");
     std::thread::scope(|scope| -> Result<(), String> {
         let mut handles = Vec::new();
         for chunk_specs in specs.chunks(chunk) {
-            handles.push(scope.spawn(move || -> Result<u64, String> {
-                let mut bytes_written = 0u64;
+            let total = &total;
+            let exceeded = &exceeded;
+            let limit_message = &limit_message;
+            handles.push(scope.spawn(move || -> Result<(), String> {
+                let reserve = |bytes: u64| -> Result<(), String> {
+                    let new_total = total
+                        .fetch_add(bytes, Ordering::Relaxed)
+                        .saturating_add(bytes);
+                    if new_total > max_file_bytes {
+                        exceeded.store(true, Ordering::Relaxed);
+                        return Err(limit_message());
+                    }
+                    Ok(())
+                };
                 for &(tx, ty, x, y, w, h) in chunk_specs {
+                    if exceeded.load(Ordering::Relaxed) {
+                        return Err(limit_message());
+                    }
                     let path = dir.join(format!(
                         "{tx}_{ty}.{}",
                         if matches!(pixels, Pixels::Rgba(_)) {
@@ -934,11 +955,13 @@ fn write_tiles(
                                 // than the pure-Rust encoder for tile batches.
                                 if crate::wic::encode_jpeg_file(&path, w, h, crop.as_raw()).is_ok()
                                 {
-                                    bytes_written = bytes_written.saturating_add(
-                                        std::fs::metadata(&path)
-                                            .map(|value| value.len())
-                                            .unwrap_or(0),
-                                    );
+                                    let bytes = std::fs::metadata(&path)
+                                        .map(|value| value.len())
+                                        .unwrap_or(0);
+                                    if let Err(error) = reserve(bytes) {
+                                        let _ = std::fs::remove_file(&path);
+                                        return Err(error);
+                                    }
                                     continue;
                                 }
                             }
@@ -946,7 +969,7 @@ fn write_tiles(
                             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92)
                                 .encode_image(&crop)
                                 .map_err(|error| format!("tile JPEG encode: {error}"))?;
-                            bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+                            reserve(bytes.len() as u64)?;
                             crate::platform::write_private_file(&path, &bytes)
                                 .map_err(|error| format!("tile write: {error}"))?;
                         }
@@ -963,30 +986,23 @@ fn write_tiles(
                             image::codecs::png::PngEncoder::new(&mut bytes)
                                 .write_image(crop.as_raw(), w, h, image::ExtendedColorType::Rgba8)
                                 .map_err(|error| format!("tile PNG encode: {error}"))?;
-                            bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+                            reserve(bytes.len() as u64)?;
                             crate::platform::write_private_file(&path, &bytes)
                                 .map_err(|error| format!("tile write: {error}"))?;
                         }
                     }
                 }
-                Ok(bytes_written)
+                Ok(())
             }));
         }
         for handle in handles {
-            let bytes = handle
+            handle
                 .join()
                 .map_err(|_| "tile worker panicked".to_owned())??;
-            total = total.saturating_add(bytes);
         }
         Ok(())
     })?;
-    if total > max_file_bytes {
-        return Err(format!(
-            "tile cache for this image exceeds {} bytes",
-            max_file_bytes
-        ));
-    }
-    Ok(total)
+    Ok(total.load(Ordering::Relaxed))
 }
 
 fn decode_for_tiles(

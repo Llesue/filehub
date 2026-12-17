@@ -96,6 +96,112 @@ async fn client_for_mount(
 /// Refresh the cached grant metadata (mode, label, chain flags) from the peer.
 /// Mounts are created with a snapshot of the grant; the source can change its
 /// permissions later, so every health pass updates the local cache.
+async fn apply_grant_metadata(
+    state: &Arc<AppState>,
+    mount: &FederationMount,
+    grant: &Value,
+) -> Result<bool, AppError> {
+    let mut changed = false;
+    let label = grant.get("label").and_then(Value::as_str);
+    if let Some(label) = label
+        && label != mount.grant_label
+    {
+        state
+            .db
+            .federation_update_mount_grant(mount.id, mount.user_id, Some(label))
+            .await
+            .map_err(AppError::internal)?;
+        changed = true;
+    }
+    if let Some(capabilities) = grant.get("capabilities") {
+        let encoded = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".to_owned());
+        if encoded != mount.capabilities {
+            state
+                .db
+                .federation_update_mount_capabilities(mount.id, mount.user_id, &encoded)
+                .await
+                .map_err(AppError::internal)?;
+            changed = true;
+        }
+    }
+    let owner_name = grant
+        .get("owner_name")
+        .and_then(Value::as_str)
+        .unwrap_or(&mount.owner_name);
+    let avatar_version = grant
+        .get("avatar_version")
+        .and_then(Value::as_i64)
+        .unwrap_or(mount.avatar_version);
+    if owner_name != mount.owner_name || avatar_version != mount.avatar_version {
+        state
+            .db
+            .federation_update_mount_owner(mount.id, owner_name, avatar_version)
+            .await
+            .map_err(AppError::internal)?;
+        clear_avatar_cache(state);
+        changed = true;
+    }
+    let mode = grant.get("mode").and_then(Value::as_str).unwrap_or("ro");
+    if let Some(change) = state
+        .db
+        .federation_apply_upstream_mode(mount.id, mount.user_id, mode)
+        .await
+        .map_err(AppError::internal)?
+    {
+        notify_mode_downgrades(state, mount.user_id, &change);
+        if change.mode_changed
+            || !change.downgraded_grants.is_empty()
+            || !change.downgraded_shares.is_empty()
+        {
+            crate::federation::proxy::invalidate_root(state, mount.root_id);
+            changed = true;
+        }
+    }
+    let (allow_public_share, allow_chain_grant) = grant_permissions(grant);
+    let chain_depth = grant
+        .get("chain_depth")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let chain_path = serde_json::to_string(
+        grant
+            .get("chain_path")
+            .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+            .unwrap_or(&json!([mount.peer_instance_id])),
+    )
+    .unwrap_or_else(|_| "[]".to_owned());
+    let allow_chain_share = allow_public_share || allow_chain_grant;
+    if mount.allow_public_share != allow_public_share
+        || mount.allow_chain_grant != allow_chain_grant
+        || mount.allow_chain_share != allow_chain_share
+        || mount.chain_depth != chain_depth
+        || mount.chain_path != chain_path
+    {
+        state
+            .db
+            .federation_update_mount_chain(
+                mount.id,
+                mount.user_id,
+                allow_public_share,
+                allow_chain_grant,
+                chain_depth,
+                &chain_path,
+            )
+            .await
+            .map_err(AppError::internal)?;
+        changed = true;
+    }
+    if !allow_public_share {
+        revoke_mount_shares(state, mount.user_id, mount.root_id).await?;
+    }
+    if !allow_chain_grant {
+        revoke_mount_grants(state, mount.user_id, mount.root_id).await?;
+    }
+    Ok(changed)
+}
+
+/// Refresh the cached grant metadata (mode, label, chain flags) from the peer.
+/// Mounts are created with a snapshot of the grant; the source can change its
+/// permissions later, so every health pass updates the local cache.
 pub(crate) async fn refresh_mount_grant(
     state: &Arc<AppState>,
     mount: &FederationMount,
@@ -113,89 +219,12 @@ pub(crate) async fn refresh_mount_grant(
     else {
         return Err(AppError::NotFound);
     };
-    let label = grant.get("label").and_then(Value::as_str);
-    let mode = grant.get("mode").and_then(Value::as_str).unwrap_or("ro");
-    let (allow_public_share, allow_chain_grant) = grant_permissions(grant);
-    let chain_depth = grant
-        .get("chain_depth")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let chain_path = serde_json::to_string(
-        grant
-            .get("chain_path")
-            .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
-            .unwrap_or(&json!([mount.peer_instance_id])),
-    )
-    .unwrap_or_else(|_| "[]".to_owned());
-    if label.is_some() {
-        let _ = state
-            .db
-            .federation_update_mount_grant(mount.id, mount.user_id, label)
-            .await;
-    }
-    if let Some(capabilities) = grant.get("capabilities") {
-        let encoded = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".to_owned());
-        let _ = state
-            .db
-            .federation_update_mount_capabilities(mount.id, mount.user_id, &encoded)
-            .await;
-    }
-    let owner_name = grant
-        .get("owner_name")
-        .and_then(Value::as_str)
-        .unwrap_or(&mount.owner_name);
-    let avatar_version = grant
-        .get("avatar_version")
-        .and_then(Value::as_i64)
-        .unwrap_or(mount.avatar_version);
-    if owner_name != mount.owner_name || avatar_version != mount.avatar_version {
-        let _ = state
-            .db
-            .federation_update_mount_owner(mount.id, owner_name, avatar_version)
-            .await;
-        clear_avatar_cache(state);
+    if apply_grant_metadata(state, mount, grant).await? {
         state.events.publish(
             "roots.changed",
             Some(mount.user_id),
             json!({ "user_id": mount.user_id, "root_id": mount.root_id }),
         );
-    }
-    if let Some(change) = state
-        .db
-        .federation_apply_upstream_mode(mount.id, mount.user_id, mode)
-        .await
-        .map_err(AppError::internal)?
-    {
-        notify_mode_downgrades(state, mount.user_id, &change);
-        if change.mode_changed
-            || !change.downgraded_grants.is_empty()
-            || !change.downgraded_shares.is_empty()
-        {
-            crate::federation::proxy::invalidate_root(state, mount.root_id);
-            state.events.publish(
-                "roots.changed",
-                Some(mount.user_id),
-                json!({ "user_id": mount.user_id, "root_id": mount.root_id }),
-            );
-        }
-    }
-    state
-        .db
-        .federation_update_mount_chain(
-            mount.id,
-            mount.user_id,
-            allow_public_share,
-            allow_chain_grant,
-            chain_depth,
-            &chain_path,
-        )
-        .await
-        .map_err(AppError::internal)?;
-    if !allow_public_share {
-        revoke_mount_shares(state, mount.user_id, mount.root_id).await?;
-    }
-    if !allow_chain_grant {
-        revoke_mount_grants(state, mount.user_id, mount.root_id).await?;
     }
     Ok(())
 }
@@ -1088,6 +1117,7 @@ pub(crate) async fn health_loop(state: Arc<AppState>) {
             Ok(mounts) => mounts,
             Err(error) => {
                 tracing::warn!(%error, "federation health check could not list mounts");
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
                 continue;
             }
         };
@@ -1360,7 +1390,7 @@ async fn refresh_mount_health(
         }
         let mut active_url = mount.base_url.clone();
         let mut active_changed = false;
-        let mut owner_changed = false;
+        let mut grant_changed = false;
         for check in &checks {
             if check.grants.is_some() {
                 state
@@ -1407,48 +1437,21 @@ async fn refresh_mount_health(
                 .federation_set_mount_peer_instance(mount.id, instance)
                 .await;
         }
+        // The health pass already fetched the grant; apply mode, label,
+        // owner, capability and chain-permission changes from the same snapshot
+        // so downgrades and revocations propagate within one 20-second pass.
         if let Some(grants) = &active.grants
             && let Some(grant) = grant_for(grants, mount.grant_id)
         {
-            let name = grant
-                .get("owner_name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let version = grant
-                .get("avatar_version")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            if name != mount.owner_name || version != mount.avatar_version {
-                owner_changed = true;
-                let _ = state
-                    .db
-                    .federation_update_mount_owner(mount.id, name, version)
-                    .await;
-                clear_avatar_cache(state);
-            }
-        }
-        // The health pass already fetched this grant; refresh the capability
-        // cache here so a peer upgrade is visible within one 20-second pass
-        // instead of waiting for the throttled roots-page refresh.
-        if let Some(grants) = &active.grants
-            && let Some(grant) = grant_for(grants, mount.grant_id)
-            && let Some(capabilities) = grant.get("capabilities")
-        {
-            let encoded = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".to_owned());
-            if encoded != mount.capabilities {
-                let _ = state
-                    .db
-                    .federation_update_mount_capabilities(mount.id, mount.user_id, &encoded)
-                    .await;
-                state.events.publish(
-                    "roots.changed",
-                    Some(mount.user_id),
-                    json!({
-                        "user_id": mount.user_id,
-                        "root_id": mount.root_id,
-                        "capabilities_changed": true,
-                    }),
-                );
+            match apply_grant_metadata(state, mount, grant).await {
+                Ok(changed) => grant_changed = changed,
+                Err(error) => {
+                    tracing::warn!(
+                        mount = mount.id,
+                        %error,
+                        "failed to apply refreshed grant metadata"
+                    );
+                }
             }
         }
         state
@@ -1460,7 +1463,7 @@ async fn refresh_mount_health(
         if recovered {
             notify_downstream_root_state(state, mount, true, None, None).await;
         }
-        if active_changed || owner_changed || recovered {
+        if active_changed || grant_changed || recovered {
             state.events.publish(
                 "roots.changed",
                 Some(mount.user_id),
@@ -1561,18 +1564,26 @@ pub(crate) fn clear_avatar_cache(state: &Arc<AppState>) {
 }
 
 fn directory_size(path: &std::path::Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
     let mut total = 0_u64;
-    for entry in entries.flatten() {
-        let Ok(metadata) = entry.metadata() else {
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited = 0_usize;
+    while let Some(dir) = stack.pop() {
+        visited += 1;
+        if visited > 100_000 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        if metadata.is_dir() {
-            total = total.saturating_add(directory_size(&entry.path()));
-        } else {
-            total = total.saturating_add(metadata.len());
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(metadata.len());
+            }
         }
     }
     total
@@ -1679,26 +1690,11 @@ pub(crate) fn refresh_capabilities_now(state: &Arc<AppState>, mount: &Federation
     });
 }
 
-async fn mount_token_meta(
-    state: &Arc<AppState>,
-    mount: &FederationMount,
-) -> Result<FederationMountToken, AppError> {
-    if let Some(meta) = state
-        .db
-        .federation_mount_token(mount.id)
-        .await
-        .map_err(AppError::internal)?
-    {
-        return Ok(meta);
-    }
-    let key = crypto::mount_key(&state.db)
-        .await
-        .map_err(AppError::internal)?;
-    let raw = crypto::decrypt(&key, &mount.token_ciphertext).unwrap_or_default();
+fn build_mount_token_meta(mount: &FederationMount, raw: &str) -> FederationMountToken {
     let token_key = if raw.is_empty() {
         format!("mount-{}", mount.id)
     } else {
-        auth::sha256_hex(&raw)
+        auth::sha256_hex(raw)
     };
     let token_prefix: String = raw.chars().take(10).collect();
     let token_name = if token_prefix.is_empty() {
@@ -1706,24 +1702,13 @@ async fn mount_token_meta(
     } else {
         token_prefix.clone()
     };
-    let meta = FederationMountToken {
+    FederationMountToken {
         mount_id: mount.id,
         token_key,
         token_name,
         token_prefix,
         expires_at: None,
-    };
-    let _ = state
-        .db
-        .federation_upsert_mount_token(
-            mount.id,
-            &meta.token_key,
-            &meta.token_name,
-            &meta.token_prefix,
-            meta.expires_at,
-        )
-        .await;
-    Ok(meta)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1747,22 +1732,76 @@ pub async fn list(
             schedule_grant_refresh(&state, mount);
         }
     }
-    let mut items = Vec::new();
-    for mount in mounts {
-        schedule_capability_refresh(&state, &mount);
-        let root = state
-            .db
-            .find_root(mount.root_id, current.user.id)
+    let roots: std::collections::HashMap<i64, crate::db::Root> = state
+        .db
+        .list_roots(current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(|root| (root.id, root))
+        .collect();
+    let mut tokens = state
+        .db
+        .federation_list_mount_tokens(current.user.id)
+        .await
+        .map_err(AppError::internal)?;
+    let missing: Vec<FederationMount> = mounts
+        .iter()
+        .filter(|mount| !tokens.contains_key(&mount.id))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        let key = crypto::mount_key(&state.db)
             .await
             .map_err(AppError::internal)?;
-        let thumb_dir = state
-            .settings()
-            .settings
-            .cache_dir
-            .join("federation-thumbs")
-            .join(mount.id.to_string());
-        let thumb_cache_bytes = directory_size(&thumb_dir);
-        let token_meta = mount_token_meta(&state, &mount).await?;
+        for mount in missing {
+            let raw = crypto::decrypt(&key, &mount.token_ciphertext).unwrap_or_default();
+            let meta = build_mount_token_meta(&mount, &raw);
+            let _ = state
+                .db
+                .federation_upsert_mount_token(
+                    mount.id,
+                    &meta.token_key,
+                    &meta.token_name,
+                    &meta.token_prefix,
+                    meta.expires_at,
+                )
+                .await;
+            tokens.insert(mount.id, meta);
+        }
+    }
+    let endpoints_by_mount = state
+        .db
+        .federation_list_endpoints_for_user(current.user.id)
+        .await
+        .map_err(AppError::internal)?;
+    let cache_dir = state.settings().settings.cache_dir.clone();
+    let thumb_dirs: Vec<std::path::PathBuf> = mounts
+        .iter()
+        .map(|mount| {
+            cache_dir
+                .join("federation-thumbs")
+                .join(mount.id.to_string())
+        })
+        .collect();
+    let thumb_sizes = tokio::task::spawn_blocking(move || {
+        thumb_dirs
+            .into_iter()
+            .map(|dir| directory_size(&dir))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|error| {
+        AppError::internal(anyhow::anyhow!("thumbnail cache scan task failed: {error}"))
+    })?;
+    let mut items = Vec::with_capacity(mounts.len());
+    for (mount, thumb_cache_bytes) in mounts.into_iter().zip(thumb_sizes) {
+        schedule_capability_refresh(&state, &mount);
+        let root = roots.get(&mount.root_id);
+        let token_meta = tokens
+            .get(&mount.id)
+            .cloned()
+            .unwrap_or_else(|| build_mount_token_meta(&mount, ""));
         let state_name = match mount.last_error_code.as_deref() {
             Some("TOKEN_REVOKED" | "TOKEN_EXPIRED") => "token_invalid",
             Some("GRANT_REVOKED") => "grant_revoked",
@@ -1772,11 +1811,10 @@ pub async fn list(
             None if mount.last_error.is_some() => "offline",
             None => "online",
         };
-        let endpoints = state
-            .db
-            .federation_list_endpoints(mount.id)
-            .await
-            .map_err(AppError::internal)?;
+        let endpoints = endpoints_by_mount
+            .get(&mount.id)
+            .cloned()
+            .unwrap_or_default();
         let addresses: Vec<Value> = endpoints
             .iter()
             .map(|endpoint| {
@@ -1793,7 +1831,7 @@ pub async fn list(
         items.push(json!({
             "id": mount.id,
             "root_id": mount.root_id,
-            "alias": root.as_ref().map(|root| root.alias.clone()).unwrap_or_default(),
+            "alias": root.map(|root| root.alias.clone()).unwrap_or_default(),
             "base_url": mount.base_url,
             "addresses": addresses,
             "grant_id": mount.grant_id,

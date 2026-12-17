@@ -5,6 +5,7 @@ import {
   startProgress,
   updateProgress,
 } from './progress';
+import { storageGet, storageRemove, storageSet } from './storage';
 
 interface SaveFilePickerOptions {
   suggestedName?: string;
@@ -86,13 +87,28 @@ function toJson(value: unknown): JsonObject {
   return value;
 }
 
-function waitSocketOpen(socket: WebSocket, timeoutMs: number): Promise<void> {
+function abortError(): DOMException {
+  return new DOMException('aborted', 'AbortError');
+}
+
+function waitSocketOpen(
+  socket: WebSocket,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
     if (socket.readyState === WebSocket.OPEN) {
       resolve();
       return;
     }
+    let settled = false;
     const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error('websocket timeout'));
     }, timeoutMs);
@@ -101,28 +117,48 @@ function waitSocketOpen(socket: WebSocket, timeoutMs: number): Promise<void> {
       socket.removeEventListener('open', onOpen);
       socket.removeEventListener('error', onError);
       socket.removeEventListener('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
+    }
+    function finish(error?: unknown): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error !== undefined) reject(error);
+      else resolve();
     }
     function onOpen(): void {
-      cleanup();
-      resolve();
+      finish();
     }
     function onError(): void {
-      cleanup();
-      reject(new Error('websocket failed'));
+      finish(new Error('websocket failed'));
     }
     function onClose(): void {
-      cleanup();
-      reject(new Error('websocket closed'));
+      finish(new Error('websocket closed'));
+    }
+    function onAbort(): void {
+      finish(abortError());
     }
     socket.addEventListener('open', onOpen);
     socket.addEventListener('error', onError);
     socket.addEventListener('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
-function nextSocketJson(socket: WebSocket, timeoutMs: number): Promise<JsonObject> {
+function nextSocketJson(
+  socket: WebSocket,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<JsonObject> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    let settled = false;
     const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error('signaling timeout'));
     }, timeoutMs);
@@ -131,8 +167,11 @@ function nextSocketJson(socket: WebSocket, timeoutMs: number): Promise<JsonObjec
       socket.removeEventListener('message', onMessage);
       socket.removeEventListener('error', onError);
       socket.removeEventListener('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
     }
     function onMessage(event: MessageEvent<string>): void {
+      if (settled) return;
+      settled = true;
       cleanup();
       try {
         resolve(toJson(JSON.parse(event.data)));
@@ -141,16 +180,27 @@ function nextSocketJson(socket: WebSocket, timeoutMs: number): Promise<JsonObjec
       }
     }
     function onError(): void {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error('signaling failed'));
     }
     function onClose(): void {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error('signaling closed'));
+    }
+    function onAbort(): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(abortError());
     }
     socket.addEventListener('message', onMessage);
     socket.addEventListener('error', onError);
     socket.addEventListener('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -175,20 +225,44 @@ class ChannelQueue {
     }
   }
 
-  async next(timeoutMs: number): Promise<string | ArrayBuffer> {
+  async next(timeoutMs: number, signal?: AbortSignal): Promise<string | ArrayBuffer> {
     if (this.items.length > 0) return this.items.shift()!;
     if (this.closed) throw new Error('data channel closed');
+    if (signal?.aborted) throw abortError();
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onValue = (value: string | ArrayBuffer): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (value === '') reject(new Error('data channel closed'));
+        else resolve(value);
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const index = this.waiters.indexOf(onValue);
+        if (index >= 0) this.waiters.splice(index, 1);
+        reject(abortError());
+      };
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         const index = this.waiters.indexOf(onValue);
         if (index >= 0) this.waiters.splice(index, 1);
         reject(new Error('data channel timeout'));
       }, timeoutMs);
-      const onValue = (value: string | ArrayBuffer): void => {
-        clearTimeout(timer);
-        if (value === '') reject(new Error('data channel closed'));
-        else resolve(value);
-      };
+      signal?.addEventListener('abort', onAbort, { once: true });
       this.waiters.push(onValue);
     });
   }
@@ -210,10 +284,18 @@ function waitIceGathering(peer: RTCPeerConnection, timeoutMs: number): Promise<v
   });
 }
 
-function waitChannelOpen(channel: RTCDataChannel, timeoutMs: number): Promise<void> {
+function waitChannelOpen(
+  channel: RTCDataChannel,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError());
   if (channel.readyState === 'open') return Promise.resolve();
   return new Promise((resolve, reject) => {
+    let settled = false;
     const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error('data channel timeout'));
     }, timeoutMs);
@@ -222,22 +304,31 @@ function waitChannelOpen(channel: RTCDataChannel, timeoutMs: number): Promise<vo
       channel.removeEventListener('open', onOpen);
       channel.removeEventListener('close', onClose);
       channel.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    }
+    function finish(error?: unknown): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error !== undefined) reject(error);
+      else resolve();
     }
     function onOpen(): void {
-      cleanup();
-      resolve();
+      finish();
     }
     function onClose(): void {
-      cleanup();
-      reject(new Error('data channel closed'));
+      finish(new Error('data channel closed'));
     }
     function onError(): void {
-      cleanup();
-      reject(new Error('data channel failed'));
+      finish(new Error('data channel failed'));
+    }
+    function onAbort(): void {
+      finish(abortError());
     }
     channel.addEventListener('open', onOpen);
     channel.addEventListener('close', onClose);
     channel.addEventListener('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -253,15 +344,24 @@ async function writeFallback(
 ): Promise<void> {
   const response = await fetch(url);
   if (!response.ok || !response.body) throw new Error('download failed');
+  const contentLength = response.headers.get('content-length');
+  if (contentLength !== null && size > 0 && Number(contentLength) !== size) {
+    throw new Error('download size mismatch');
+  }
   const reader = response.body.getReader();
   let received = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (size > 0 && received + value.byteLength > size) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('download size mismatch');
+    }
     await writable.write(value);
     received += value.byteLength;
     updateProgress(0, detail, 1, received, size);
   }
+  if (size > 0 && received !== size) throw new Error('download size mismatch');
   await writable.close();
   finishProgress();
 }
@@ -398,13 +498,51 @@ export interface WebRtcUploadOptions {
   csrf: string;
   title: string;
   uploadId?: string;
+  signal?: AbortSignal;
   onFallback?: () => void;
 }
 
-function waitForChannelBuffer(channel: RTCDataChannel): Promise<void> {
+function waitForChannelBuffer(
+  channel: RTCDataChannel,
+  timeoutMs = 30_000,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError());
+  if (channel.readyState !== 'open') return Promise.reject(new Error('data channel closed'));
   if (channel.bufferedAmount < 2 * 1024 * 1024) return Promise.resolve();
-  return new Promise((resolve) => {
-    channel.addEventListener('bufferedamountlow', () => resolve(), { once: true });
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => finish(new Error('data channel buffer timeout')), timeoutMs);
+    function cleanup(): void {
+      clearTimeout(timer);
+      channel.removeEventListener('bufferedamountlow', onLow);
+      channel.removeEventListener('close', onClose);
+      channel.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    }
+    function finish(error?: unknown): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error !== undefined) reject(error);
+      else resolve();
+    }
+    function onLow(): void {
+      finish();
+    }
+    function onClose(): void {
+      finish(new Error('data channel closed'));
+    }
+    function onError(): void {
+      finish(new Error('data channel failed'));
+    }
+    function onAbort(): void {
+      finish(abortError());
+    }
+    channel.addEventListener('bufferedamountlow', onLow, { once: true });
+    channel.addEventListener('close', onClose);
+    channel.addEventListener('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -426,8 +564,10 @@ function uploadResumeKey(options: WebRtcUploadOptions): string {
 
 export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boolean> {
   if (typeof RTCPeerConnection !== 'function') return false;
+  const signal = options.signal;
+  if (signal?.aborted) return false;
   const resumeKey = uploadResumeKey(options);
-  const previousUpload = options.uploadId ?? localStorage.getItem(resumeKey);
+  const previousUpload = options.uploadId ?? storageGet(resumeKey);
   startProgress(options.title, 1, options.file.name, 'webrtc', 'connect');
   updateProgress(0, options.file.name, 1, 0, options.file.size);
 
@@ -438,7 +578,7 @@ export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boo
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
     socket = new WebSocket(`${scheme}//${location.host}/api/v1/rtc`);
     socket.binaryType = 'arraybuffer';
-    await waitSocketOpen(socket, 8000);
+    await waitSocketOpen(socket, 8000, signal);
     socket.send(
       JSON.stringify({
         type: 'init',
@@ -452,9 +592,10 @@ export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boo
         upload_id: previousUpload ?? undefined,
       }),
     );
-    const ready = await nextSocketJson(socket, 8000);
+    const ready = await nextSocketJson(socket, 8000, signal);
     if (ready.type === 'error') {
-      if (previousUpload) localStorage.removeItem(resumeKey);
+      if (previousUpload) storageRemove(resumeKey);
+      hideProgress();
       return false;
     }
     if (ready.type !== 'ready') throw new Error('rtc upload rejected');
@@ -476,21 +617,22 @@ export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boo
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
     await waitIceGathering(peer, 4000);
+    if (signal?.aborted) throw abortError();
     if (!peer.localDescription) throw new Error('no local description');
     socket.send(JSON.stringify({ type: 'offer', sdp: peer.localDescription }));
-    const answer = await nextSocketJson(socket, 10000);
+    const answer = await nextSocketJson(socket, 10000, signal);
     if (answer.type !== 'answer' || !isObject(answer.sdp)) throw new Error('rtc rejected');
     await peer.setRemoteDescription(answer.sdp as unknown as RTCSessionDescriptionInit);
-    await waitChannelOpen(channel, 10000);
+    await waitChannelOpen(channel, 10000, signal);
     setProgressTransport('webrtc', 'selected');
 
-    const readyUpload = await queue.next(15000);
+    const readyUpload = await queue.next(15000, signal);
     if (typeof readyUpload !== 'string') throw new Error('invalid upload ready');
     const readyValue = toJson(JSON.parse(readyUpload));
     if (readyValue.type !== 'ready_upload') throw new Error('upload not ready');
     const uploadId =
       typeof readyValue.upload_id === 'string' ? readyValue.upload_id : '';
-    if (uploadId) localStorage.setItem(resumeKey, uploadId);
+    if (uploadId) storageSet(resumeKey, uploadId);
     let offset =
       typeof readyValue.offset === 'number' && readyValue.offset >= 0
         ? Math.min(readyValue.offset, options.file.size)
@@ -499,8 +641,10 @@ export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boo
 
     const chunk = 64 * 1024;
     while (offset < options.file.size) {
+      if (signal?.aborted) throw abortError();
       const buffer = await options.file.slice(offset, offset + chunk).arrayBuffer();
-      await waitForChannelBuffer(channel);
+      await waitForChannelBuffer(channel, 30_000, signal);
+      if (signal?.aborted) throw abortError();
       channel.send(buffer);
       offset = Math.min(options.file.size, offset + buffer.byteLength);
       updateProgress(0, options.file.name, 1, offset, options.file.size);
@@ -508,20 +652,25 @@ export async function uploadViaWebRtc(options: WebRtcUploadOptions): Promise<boo
     channel.send(JSON.stringify({ type: 'end' }));
 
     for (;;) {
-      const message = await queue.next(120000);
+      const message = await queue.next(120000, signal);
       if (typeof message !== 'string') continue;
       const value = toJson(JSON.parse(message));
       if (value.type === 'complete') {
         finished = true;
-        localStorage.removeItem(resumeKey);
+        storageRemove(resumeKey);
         finishProgress();
         return true;
       }
       if (value.type === 'error') throw new Error('upload rejected');
     }
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) {
+      hideProgress();
+      return false;
+    }
     options.onFallback?.();
     if (!finished) hideProgress();
+    void error;
     return false;
   } finally {
     peer?.close();
@@ -566,40 +715,41 @@ async function openRtcDownload(options: BestDownloadOptions, offset: number): Pr
   }
   const socket = new WebSocket(url);
   socket.binaryType = 'arraybuffer';
-  await waitSocketOpen(socket, 8000);
-  if (!options.shareToken) {
-    socket.send(
-      JSON.stringify({
-        type: 'init',
-        csrf: options.csrf,
-        root: options.rootId,
-        path: options.path,
-      }),
-    );
-  } else {
-    socket.send(JSON.stringify({ type: 'init' }));
-  }
-  const ready = await nextSocketJson(socket, 10000);
-  if (ready.type === 'error') throw new Error('rtc init rejected');
-  if (ready.type !== 'ready') throw new Error('rtc init failed');
-  const stun = Array.isArray(ready.stun)
-    ? ready.stun.filter((value): value is string => typeof value === 'string')
-    : [];
-  const mode = ready.mode === 'remote' ? 'remote' : 'local';
-  const grant = typeof ready.grant === 'number' ? ready.grant : undefined;
-  const remotePath = typeof ready.path === 'string' ? ready.path : undefined;
-
-  const peer = new RTCPeerConnection({ iceServers: iceServers(stun) });
-  const channel = peer.createDataChannel('filehub-browser', { ordered: true });
-  channel.binaryType = 'arraybuffer';
-  const queue = new ChannelQueue();
-  channel.addEventListener('message', (event: MessageEvent<string | ArrayBuffer>) => {
-    queue.push(event.data);
-  });
-  channel.addEventListener('close', () => queue.close());
-  channel.addEventListener('error', () => queue.close());
-
+  let peer: RTCPeerConnection | null = null;
   try {
+    await waitSocketOpen(socket, 8000);
+    if (!options.shareToken) {
+      socket.send(
+        JSON.stringify({
+          type: 'init',
+          csrf: options.csrf,
+          root: options.rootId,
+          path: options.path,
+        }),
+      );
+    } else {
+      socket.send(JSON.stringify({ type: 'init' }));
+    }
+    const ready = await nextSocketJson(socket, 10000);
+    if (ready.type === 'error') throw new Error('rtc init rejected');
+    if (ready.type !== 'ready') throw new Error('rtc init failed');
+    const stun = Array.isArray(ready.stun)
+      ? ready.stun.filter((value): value is string => typeof value === 'string')
+      : [];
+    const mode = ready.mode === 'remote' ? 'remote' : 'local';
+    const grant = typeof ready.grant === 'number' ? ready.grant : undefined;
+    const remotePath = typeof ready.path === 'string' ? ready.path : undefined;
+
+    peer = new RTCPeerConnection({ iceServers: iceServers(stun) });
+    const channel = peer.createDataChannel('filehub-browser', { ordered: true });
+    channel.binaryType = 'arraybuffer';
+    const queue = new ChannelQueue();
+    channel.addEventListener('message', (event: MessageEvent<string | ArrayBuffer>) => {
+      queue.push(event.data);
+    });
+    channel.addEventListener('close', () => queue.close());
+    channel.addEventListener('error', () => queue.close());
+
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
     await waitIceGathering(peer, 4000);
@@ -625,7 +775,7 @@ async function openRtcDownload(options: BestDownloadOptions, offset: number): Pr
       typeof openValue.size === 'number' ? openValue.size : Math.max(0, options.size - offset);
     return { peer, socket, channel, queue, expected, mode, grant, remotePath };
   } catch (error) {
-    peer.close();
+    peer?.close();
     socket.close();
     throw error;
   }

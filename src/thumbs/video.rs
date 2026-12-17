@@ -44,10 +44,10 @@ fn probe_duration(
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let mut stderr = child.stderr.take()?;
+    let stderr = child.stderr.take()?;
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
+        let _ = stderr.take(1024 * 1024).read_to_end(&mut bytes);
         bytes
     });
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
@@ -120,10 +120,13 @@ pub(super) fn extract_video_frame(
     timeout_secs: u64,
     cancel: &CancellationToken,
 ) -> Result<image::DynamicImage, ThumbError> {
-    let filter = format!("scale={width}:-2");
+    let filter = format!(
+        "scale=w='min(iw,{width})':h='min(ih,{width})':force_original_aspect_ratio=decrease"
+    );
     extract_frame(
         ffmpeg,
         source,
+        width,
         &filter,
         seek_seconds,
         true,
@@ -136,6 +139,7 @@ pub(super) fn extract_video_frame(
 fn extract_frame(
     ffmpeg: &Path,
     source: &Path,
+    width: u32,
     filter: &str,
     seek_seconds: f64,
     autorotate: bool,
@@ -169,20 +173,20 @@ fn extract_frame(
         .map_err(|error| {
             ThumbError::failed("ffmpeg", format!("failed to start ffmpeg: {error}"))
         })?;
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| ThumbError::failed("ffmpeg", "ffmpeg stdout is unavailable"))?;
     let mut stderr = child.stderr.take();
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
+        let _ = stdout.take(64 * 1024 * 1024).read_to_end(&mut bytes);
         bytes
     });
     let stderr_reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(stderr) = stderr.as_mut() {
-            let _ = stderr.read_to_end(&mut bytes);
+            let _ = stderr.take(1024 * 1024).read_to_end(&mut bytes);
         }
         bytes
     });
@@ -210,7 +214,18 @@ fn extract_frame(
                         format!("ffmpeg exited with {status}"),
                     ));
                 }
-                return image::load_from_memory(&bytes).map_err(|error| {
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(width);
+                limits.max_image_height = Some(width);
+                limits.max_alloc = Some(256 * 1024 * 1024);
+                let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                    .with_guessed_format()
+                    .map_err(|error| {
+                        ThumbError::failed("decode", format!("invalid frame: {error}"))
+                    })?;
+                let mut reader = reader;
+                reader.limits(limits);
+                return reader.decode().map_err(|error| {
                     ThumbError::failed(
                         "decode",
                         format!("ffmpeg produced an invalid frame: {error}"),

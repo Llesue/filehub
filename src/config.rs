@@ -578,8 +578,8 @@ impl Settings {
         if !(0.0..=100.0).contains(&self.thumbnails.tile_cpu_max_percent) {
             bail!("thumbnails.tile_cpu_max_percent must be between 0 and 100");
         }
-        if self.uploads.chunk_size == 0 {
-            bail!("uploads.chunk_size must be greater than zero");
+        if self.uploads.chunk_size == 0 || self.uploads.chunk_size > 64 * 1024 * 1024 {
+            bail!("uploads.chunk_size must be between 1 byte and 64 MiB");
         }
         if self.uploads.session_ttl_hours == 0 {
             bail!("uploads.session_ttl_hours must be greater than zero");
@@ -804,11 +804,32 @@ pub fn build_snapshot(
         .filter(|key| !is_bootstrap_key(key))
         .collect();
     let sources = compute_sources(&defaults, &config.keys, &db_keys);
-    let restart_required = if db_keys.contains("listen") {
-        vec!["listen".to_owned()]
-    } else {
-        Vec::new()
-    };
+    let restart_keys = [
+        "listen",
+        "thumbnails.workers",
+        "thumbnails.preview_workers",
+        "thumbnails.video",
+        "thumbnails.avif",
+        "media.audio_transcode",
+        "jobs.io_workers",
+        "jobs.interactive_workers",
+        "jobs.transfer_workers",
+        "jobs.dir_size_workers",
+        "jobs.index_workers",
+        "jobs.archive_workers",
+        "jobs.media_workers",
+        "jobs.queue_max",
+        "jobs.thumbnail_queue_max",
+        "hash.workers",
+        "hash.queue_max",
+        "hash.per_user_queue",
+        "federation.stream_concurrency",
+    ];
+    let restart_required = restart_keys
+        .iter()
+        .filter(|key| db_keys.contains(**key))
+        .map(|key| (*key).to_owned())
+        .collect();
 
     Ok(Snapshot {
         settings,

@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::extract::{Query, State};
@@ -29,6 +30,8 @@ use cache::{
 };
 pub(crate) use video::detect_ffmpeg;
 use video::{extract_video_frame, extract_video_frame_with_fallback, video_seek_seconds_for};
+
+const FAILURE_TTL_SECS: i64 = 10 * 60;
 
 /// Identifies the source image in `thumbnail.ready` / `thumbnail.failed`
 /// events so the browser can reload only the affected thumbnail.
@@ -90,7 +93,13 @@ pub async fn tile_status(
     let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
     let page = query.page.unwrap_or(0);
     let allow_tiles = query.tiles != Some(0);
-    let status = crate::tiles::status(&state, &resolved.absolute, page, allow_tiles);
+    let tile_state = Arc::clone(&state);
+    let source = resolved.absolute.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        crate::tiles::status(&tile_state, &source, page, allow_tiles)
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("tile status task failed: {error}")))?;
     let value =
         serde_json::to_value(status).map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
     Ok(axum::Json(value))
@@ -137,10 +146,22 @@ pub async fn tile_manifest(
     }
     let page = query.page.unwrap_or(0);
     let allow_tiles = query.tiles != Some(0);
-    let status = crate::tiles::status(&state, &resolved.absolute, page, allow_tiles);
+    let tile_state = Arc::clone(&state);
+    let tile_source = resolved.absolute.clone();
+    let (status, ready) = tokio::task::spawn_blocking(move || {
+        let status = crate::tiles::status(&tile_state, &tile_source, page, allow_tiles);
+        let ready = if status.state == "ready" {
+            crate::tiles::ready_tiles(&tile_state, &tile_source, page)
+                .map(|(manifest, _dir, key)| (manifest, key))
+        } else {
+            None
+        };
+        (status, ready)
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("tile manifest task failed: {error}")))?;
     if status.state == "ready"
-        && let Some((manifest, _dir, key)) =
-            crate::tiles::ready_tiles(&state, &resolved.absolute, page)
+        && let Some((manifest, key)) = ready
     {
         let tile = manifest.tile.max(1);
         let cols = manifest.width.div_ceil(tile);
@@ -212,7 +233,13 @@ pub async fn tile(
         return Err(AppError::NotFound);
     }
     let page = query.page.unwrap_or(0);
-    let Some((manifest, dir, key)) = crate::tiles::ready_tiles(&state, &resolved.absolute, page)
+    let tile_state = Arc::clone(&state);
+    let tile_source = resolved.absolute.clone();
+    let Some((manifest, dir, key)) = tokio::task::spawn_blocking(move || {
+        crate::tiles::ready_tiles(&tile_state, &tile_source, page)
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("tile lookup task failed: {error}")))?
     else {
         return Err(AppError::NotFound);
     };
@@ -339,7 +366,15 @@ pub async fn crop(
         .acquire()
         .await
         .map_err(|_| AppError::internal(anyhow::anyhow!("crop worker closed")))?;
-    let header = inspect_image(&source);
+    // Another request with the same crop key may have filled the cache while
+    // this one waited for the preview permit.
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        return image_response(bytes, &key);
+    }
+    let header_source = source.clone();
+    let header = tokio::task::spawn_blocking(move || inspect_image(&header_source))
+        .await
+        .map_err(|error| AppError::internal(anyhow::anyhow!("crop header task failed: {error}")))?;
     let max_pixels = settings.settings.thumbnails.max_pixels;
     let lossless = matches!(
         guessed_format,
@@ -436,7 +471,12 @@ pub async fn crop(
             }
         }
         if allow_tiles {
-            crate::tiles::maybe_start(&state, source.clone(), page);
+            let tile_state = Arc::clone(&state);
+            let tile_source = source.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::tiles::maybe_start(&tile_state, tile_source, page);
+            })
+            .await;
         }
         // JPEG/TIFF (and small PNG/BMP/ICO) can fall through to a direct
         // original crop. Large PNG/BMP/ICO cannot be decoded by the image
@@ -695,23 +735,47 @@ pub(crate) fn wants_wait(value: Option<&str>) -> bool {
     value.is_some_and(|value| matches!(value, "1" | "true" | "yes" | "on"))
 }
 
+fn cached_thumbnail_long(bytes: &[u8]) -> Option<u64> {
+    let (cached_width, cached_height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    Some(u64::from(cached_width.max(cached_height)))
+}
+
+#[cfg(test)]
 fn cached_thumbnail_matches(bytes: &[u8], width: u32, header: Option<ImageHeader>) -> bool {
     if width < 1024 {
+        return true;
+    }
+    let Some(cached_long) = cached_thumbnail_long(bytes) else {
+        return false;
+    };
+    if cached_long >= u64::from(width) {
         return true;
     }
     let Some(header) = header else {
         return true;
     };
-    let Some((cached_width, cached_height)) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
-    else {
-        return false;
-    };
     let source_long = u64::from(header.width.max(header.height));
     let expected_long = u64::from(width).min(source_long);
-    u64::from(cached_width.max(cached_height)).saturating_add(1) >= expected_long
+    cached_long.saturating_add(1) >= expected_long
+}
+
+fn failure_record_is_stale(value: &serde_json::Value) -> bool {
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if version < 4 {
+        return true;
+    }
+    let at = value
+        .get("at")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    at <= 0 || crate::db::unix_now().saturating_sub(at) > FAILURE_TTL_SECS
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,23 +806,39 @@ pub(crate) async fn thumbnail_response(
         return not_modified(&cache_key);
     }
 
-    let source_header = inspect_image(&source);
     if let Ok(bytes) = tokio::fs::read(&cache_path).await {
-        if cached_thumbnail_matches(&bytes, width, source_header) {
+        let valid = if width < 1024 {
+            true
+        } else {
+            match cached_thumbnail_long(&bytes) {
+                Some(cached_long) if cached_long >= u64::from(width) => true,
+                Some(cached_long) => {
+                    // Only inspect the source header when a stale small cache
+                    // file could matter. Most cache hits skip the 2 MiB JPEG
+                    // prefix read entirely.
+                    let header_source = source.clone();
+                    let header = tokio::task::spawn_blocking(move || inspect_image(&header_source))
+                        .await
+                        .ok()
+                        .flatten();
+                    header.is_none_or(|header| {
+                        let source_long = u64::from(header.width.max(header.height));
+                        let expected_long = u64::from(width).min(source_long);
+                        cached_long.saturating_add(1) >= expected_long
+                    })
+                }
+                None => false,
+            }
+        };
+        if valid {
             touch_cache_file_async(cache_path.clone()).await;
             return image_response(bytes, &cache_key);
         }
         let _ = tokio::fs::remove_file(&cache_path).await;
     }
-    if tokio::fs::metadata(&failure_path).await.is_ok() {
-        let stale = tokio::fs::read(&failure_path)
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64))
-            .map(|version| version < 4)
-            .unwrap_or(true);
-        if stale {
+    if let Ok(bytes) = tokio::fs::read(&failure_path).await {
+        let record = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+        if failure_record_is_stale(&record) {
             let _ = tokio::fs::remove_file(&failure_path).await;
         } else {
             return Err(AppError::NotFound);
@@ -782,6 +862,11 @@ pub(crate) async fn thumbnail_response(
         let job_cache_max_bytes = settings.settings.thumbnails.cache_max_bytes;
         let job_prune_dir = job_cache_dir.clone();
         let job_ffmpeg = state.ffmpeg.clone();
+        let header_source = source.clone();
+        let source_header = tokio::task::spawn_blocking(move || inspect_image(&header_source))
+            .await
+            .ok()
+            .flatten();
         // Only the full 2048 preview reserves the single large-image slot.
         // Grid and 1024 loading thumbnails must not block it; they use the
         // list lane and usually decode from the embedded thumbnail.
@@ -980,6 +1065,11 @@ pub(crate) async fn thumbnail_response(
     }
 }
 
+fn thumb_notifier_seen() -> &'static Mutex<HashSet<String>> {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn spawn_thumb_notifier(
     state: Arc<AppState>,
     job_id: String,
@@ -990,16 +1080,48 @@ fn spawn_thumb_notifier(
     let Some(scope) = scope else {
         return;
     };
+    let key = format!(
+        "{job_id}:{}:{}:{}:{}:{width}",
+        scope.root_id.unwrap_or(0),
+        scope.share_id.unwrap_or(0),
+        scope.item_id.unwrap_or(0),
+        scope.path
+    );
+    {
+        let mut seen = thumb_notifier_seen()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if seen.len() > 4096 {
+            seen.clear();
+        }
+        if !seen.insert(key.clone()) {
+            return;
+        }
+    }
     tokio::spawn(async move {
         let Some(finished) = state.jobs.wait_for(&job_id).await else {
+            thumb_notifier_seen()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&key);
             return;
         };
         let event = match finished.status.as_str() {
             "completed" => "thumbnail.ready",
             "failed" | "cancelled" => "thumbnail.failed",
-            _ => return,
+            _ => {
+                thumb_notifier_seen()
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(&key);
+                return;
+            }
         };
         publish_thumb_event(&state, event, user_id, &Some(scope), width);
+        thumb_notifier_seen()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&key);
     });
 }
 
@@ -1978,11 +2100,15 @@ pub async fn status(
     }
     if let Ok(bytes) = tokio::fs::read(&failure_path).await {
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        return Ok(axum::Json(json!({
-            "state": "failed",
-            "reason": value.get("reason").and_then(serde_json::Value::as_str),
-            "message": value.get("message").and_then(serde_json::Value::as_str),
-        })));
+        if failure_record_is_stale(&value) {
+            let _ = tokio::fs::remove_file(&failure_path).await;
+        } else {
+            return Ok(axum::Json(json!({
+                "state": "failed",
+                "reason": value.get("reason").and_then(serde_json::Value::as_str),
+                "message": value.get("message").and_then(serde_json::Value::as_str),
+            })));
+        }
     }
     Ok(axum::Json(json!({ "state": "missing" })))
 }

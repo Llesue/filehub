@@ -326,7 +326,7 @@ pub async fn update_root(
     let read_only = if root.is_remote() {
         root.read_only
     } else {
-        request.read_only.unwrap_or(false)
+        request.read_only.unwrap_or(root.read_only)
     };
     let updated = state
         .db
@@ -335,7 +335,7 @@ pub async fn update_root(
             user_id,
             request.alias.trim(),
             read_only,
-            request.sort_order.unwrap_or(0),
+            request.sort_order.unwrap_or(root.sort_order),
         )
         .await
         .map_err(AppError::internal)?;
@@ -371,17 +371,28 @@ pub async fn delete_root(
         .find_root(root_id, user_id)
         .await
         .map_err(AppError::internal)?;
+    let mut removed_by_mount = false;
     if let Some(root) = &root
         && root.is_remote()
-        && let Ok(Some(mount)) = state.db.federation_mount_by_root(root_id, user_id).await
+        && let Some(mount) = state
+            .db
+            .federation_mount_by_root(root_id, user_id)
+            .await
+            .map_err(AppError::internal)?
     {
-        let _ = crate::federation::mounts::remove_mount(&state, user_id, &mount, None).await;
+        removed_by_mount = crate::federation::mounts::remove_mount(&state, user_id, &mount, None)
+            .await
+            .map_err(AppError::internal)?;
     }
-    let deleted = state
-        .db
-        .delete_root(root_id, user_id)
-        .await
-        .map_err(AppError::internal)?;
+    let deleted = if removed_by_mount {
+        true
+    } else {
+        state
+            .db
+            .delete_root(root_id, user_id)
+            .await
+            .map_err(AppError::internal)?
+    };
     if !deleted {
         return Err(AppError::NotFound);
     }

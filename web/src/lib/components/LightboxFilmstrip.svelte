@@ -41,6 +41,8 @@
   let thumbLoading: Record<string, true> = {};
   let thumbQueue: Array<{ index: number; entry: Entry; key: string }> = [];
   let thumbActive = 0;
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const activeThumbs = new Map<string, () => void>();
   let windowFrom = $state(0);
   let windowTo = $state(-1);
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -82,10 +84,16 @@
     if (expanded) clearHideTimer();
   }
 
+  function cancelThumbs(): void {
+    for (const cancel of [...activeThumbs.values()]) cancel();
+    activeThumbs.clear();
+  }
+
   function collapse(restoreFocus = false): void {
     const hadFocus = panelEl?.contains(document.activeElement) ?? false;
     expanded = false;
     thumbQueue = [];
+    cancelThumbs();
     clearHideTimer();
     clearSettleTimer();
     if (restoreFocus && hadFocus) {
@@ -135,6 +143,7 @@
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      activeThumbs.delete(key);
       delete thumbLoading[key];
       thumbActive = Math.max(0, thumbActive - 1);
       if (ok) {
@@ -150,12 +159,21 @@
       pumpThumbs();
     };
     const timer = setTimeout(() => {
+      image.onload = null;
+      image.onerror = null;
       image.src = '';
       // A slow decode is not a permanent failure; allow a later refresh to retry.
       finish(false, false);
     }, THUMB_TIMEOUT_MS);
     image.onload = () => finish(true);
     image.onerror = () => finish(false);
+    activeThumbs.set(key, () => {
+      clearTimeout(timer);
+      image.onload = null;
+      image.onerror = null;
+      image.src = '';
+      finish(false, false);
+    });
     image.src = api.thumbUrl(root, entryPath(entry), THUMB_WIDTH, undefined, true);
   }
 
@@ -342,6 +360,8 @@
   $effect(() => {
     if (!visible) {
       expanded = false;
+      thumbQueue = [];
+      cancelThumbs();
       clearHideTimer();
       clearSettleTimer();
     }
@@ -390,6 +410,7 @@
     clearHideTimer();
     clearSettleTimer();
     thumbQueue = [];
+    cancelThumbs();
   });
 </script>
 

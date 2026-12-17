@@ -934,6 +934,39 @@ impl Db {
         .await
     }
 
+    pub async fn federation_list_mount_tokens(
+        &self,
+        user_id: i64,
+    ) -> anyhow::Result<std::collections::HashMap<i64, FederationMountToken>> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT mt.mount_id, mt.token_key, mt.token_name, mt.token_prefix, mt.expires_at \
+                 FROM federation_mount_tokens mt \
+                 JOIN federation_mounts m ON m.id = mt.mount_id \
+                 WHERE m.user_id = ?1",
+            )?;
+            let rows = statement.query_map(params![user_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    FederationMountToken {
+                        mount_id: row.get(0)?,
+                        token_key: row.get(1)?,
+                        token_name: row.get(2)?,
+                        token_prefix: row.get(3)?,
+                        expires_at: row.get(4)?,
+                    },
+                ))
+            })?;
+            let mut tokens = std::collections::HashMap::new();
+            for row in rows {
+                let (id, token) = row?;
+                tokens.insert(id, token);
+            }
+            Ok(tokens)
+        })
+        .await
+    }
+
     pub async fn federation_upsert_mount_token(
         &self,
         mount_id: i64,
@@ -1145,6 +1178,44 @@ impl Db {
                 })
             })?;
             rows.collect()
+        })
+        .await
+    }
+
+    pub async fn federation_list_endpoints_for_user(
+        &self,
+        user_id: i64,
+    ) -> anyhow::Result<std::collections::HashMap<i64, Vec<FederationMountEndpoint>>> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT e.id, e.mount_id, e.url, e.sort_order, e.state, e.last_ok_at, \
+                        e.last_error, e.last_error_code \
+                 FROM federation_mount_endpoints e \
+                 JOIN federation_mounts m ON m.id = e.mount_id \
+                 WHERE m.user_id = ?1 ORDER BY e.mount_id, e.sort_order, e.id",
+            )?;
+            let rows = statement.query_map(params![user_id], |row| {
+                Ok(FederationMountEndpoint {
+                    id: row.get(0)?,
+                    mount_id: row.get(1)?,
+                    url: row.get(2)?,
+                    sort_order: row.get(3)?,
+                    state: row.get(4)?,
+                    last_ok_at: row.get(5)?,
+                    last_error: row.get(6)?,
+                    last_error_code: row.get(7)?,
+                })
+            })?;
+            let mut endpoints: std::collections::HashMap<i64, Vec<FederationMountEndpoint>> =
+                std::collections::HashMap::new();
+            for row in rows {
+                let endpoint = row?;
+                endpoints
+                    .entry(endpoint.mount_id)
+                    .or_default()
+                    .push(endpoint);
+            }
+            Ok(endpoints)
         })
         .await
     }

@@ -5,8 +5,9 @@
 //! first one that answers, so an unreachable IPv6-only server cannot delay
 //! ICE gathering on an IPv4-only host.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rand_core::{OsRng, RngCore};
@@ -17,7 +18,7 @@ const BINDING_REQUEST: u16 = 0x0001;
 const BINDING_SUCCESS: u16 = 0x0101;
 const XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const MAPPED_ADDRESS: u16 = 0x0001;
-/// One short probe per candidate keeps a two-server list under three seconds.
+/// Total probe budget for the ordered STUN server list.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 const SELECTED_TTL: Duration = Duration::from_secs(300);
 const FAILED_TTL: Duration = Duration::from_secs(30);
@@ -114,23 +115,41 @@ async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     Ok(addresses)
 }
 
-/// Send one STUN binding request and return the round-trip time.
+/// Send one STUN binding request and return the round-trip time. `timeout` is
+/// a single deadline covering DNS resolution and every candidate address.
 pub async fn check(server: &str, timeout: Duration) -> Result<Duration, String> {
+    let deadline = Instant::now() + timeout;
     let (host, port) = parse_url(server)?;
-    let addresses = resolve(&host, port).await?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("timeout".to_owned());
+    }
+    let addresses = match tokio::time::timeout(remaining, resolve(&host, port)).await {
+        Ok(result) => result?,
+        Err(_) => return Err("timeout".to_owned()),
+    };
     let mut last_error = "unreachable".to_owned();
 
     for address in addresses {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last_error = "timeout".to_owned();
+            break;
+        }
         let bind = if address.is_ipv4() {
             "0.0.0.0:0"
         } else {
             "[::]:0"
         };
-        let socket = match UdpSocket::bind(bind).await {
-            Ok(socket) => socket,
-            Err(error) => {
+        let socket = match tokio::time::timeout(remaining, UdpSocket::bind(bind)).await {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(error)) => {
                 last_error = format!("bind: {error}");
                 continue;
+            }
+            Err(_) => {
+                last_error = "timeout".to_owned();
+                break;
             }
         };
         if let Err(error) = socket.connect(address).await {
@@ -142,12 +161,24 @@ pub async fn check(server: &str, timeout: Duration) -> Result<Duration, String> 
         OsRng.fill_bytes(&mut transaction);
         let request = binding_request(&transaction);
         let started = Instant::now();
-        if let Err(error) = socket.send(&request).await {
-            last_error = format!("send: {error}");
-            continue;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last_error = "timeout".to_owned();
+            break;
+        }
+        let sent = tokio::time::timeout(remaining, socket.send(&request)).await;
+        match sent {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                last_error = format!("send: {error}");
+                continue;
+            }
+            Err(_) => {
+                last_error = "timeout".to_owned();
+                break;
+            }
         }
 
-        let deadline = started + timeout;
         let mut buffer = [0_u8; 1500];
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -176,14 +207,20 @@ pub async fn check(server: &str, timeout: Duration) -> Result<Duration, String> 
     Err(last_error)
 }
 
-/// Return the first server in list order that answers a binding request.
+/// Return the first server in list order that answers a binding request. The
+/// timeout is shared across the whole ordered list.
 pub async fn first_working(servers: &[String], timeout: Duration) -> Option<(String, Duration)> {
+    let deadline = Instant::now() + timeout;
     for server in servers {
         let server = server.trim();
         if server.is_empty() {
             continue;
         }
-        match check(server, timeout).await {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match check(server, remaining).await {
             Ok(latency) => return Some((server.to_owned(), latency)),
             Err(error) => tracing::debug!(server, %error, "STUN probe failed"),
         }
@@ -206,26 +243,52 @@ fn lock_cache() -> std::sync::MutexGuard<'static, Option<CacheEntry>> {
     }
 }
 
+fn cached_selection(key: &str) -> Option<Option<String>> {
+    let cache = lock_cache();
+    let entry = cache.as_ref()?;
+    if entry.key != key {
+        return None;
+    }
+    let ttl = if entry.selected.is_some() {
+        SELECTED_TTL
+    } else {
+        FAILED_TTL
+    };
+    (entry.checked_at.elapsed() < ttl).then(|| entry.selected.clone())
+}
+
+fn inflight_locks() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn selection_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = inflight_locks()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if locks.len() > 64 {
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    locks
+        .entry(key.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Cached runtime selection used by federation RTC setup. The key is the
 /// ordered server list, so changing the setting invalidates the entry.
 pub async fn select_first_cached(servers: &[String], timeout: Duration) -> Option<String> {
     let key = servers.join("\n");
-    {
-        let cache = lock_cache();
-        if let Some(entry) = cache.as_ref()
-            && entry.key == key
-        {
-            let ttl = if entry.selected.is_some() {
-                SELECTED_TTL
-            } else {
-                FAILED_TTL
-            };
-            if entry.checked_at.elapsed() < ttl {
-                return entry.selected.clone();
-            }
-        }
+    if let Some(selected) = cached_selection(&key) {
+        return selected;
     }
-
+    // Single-flight: concurrent ICE setups for the same server list share one
+    // probe instead of each spending the full timeout.
+    let lock = selection_lock(&key);
+    let _guard = lock.lock().await;
+    if let Some(selected) = cached_selection(&key) {
+        return selected;
+    }
     let selected = first_working(servers, timeout)
         .await
         .map(|(server, _)| server);

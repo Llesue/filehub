@@ -9,6 +9,7 @@
   import { branding, brandMark } from '../branding';
   import { playAudio, type AudioTrack } from '../audio';
   import { downloadWithBestTransport } from '../webrtcDownload';
+  import { storageGet, storageSet } from '../storage';
 
   let { token }: { token: string } = $props();
 
@@ -32,6 +33,7 @@
   let needsPassword = $state(false);
   let loading = $state(true);
   let loadingMore = $state(false);
+  let loadToken = 0;
   let error = $state('');
   let view = $state<'grid' | 'list'>('grid');
   let selected = $state<string[]>([]);
@@ -63,7 +65,7 @@
   let selectedCount = $derived(selected.length);
 
   onMount(() => {
-    const stored = localStorage.getItem('filehub.share.view');
+    const stored = storageGet('filehub.share.view');
     if (stored === 'list' || stored === 'grid') view = stored;
     void load();
   });
@@ -76,7 +78,7 @@
     }
     if (!data?.remote) return;
     remotePoll = setInterval(() => {
-      if (document.visibilityState === 'visible' && !uploadBusy) {
+      if (document.visibilityState === 'visible' && !uploadBusy && !loading && !loadingMore) {
         void load(undefined, true);
       }
     }, 10_000);
@@ -96,11 +98,18 @@
   });
 
   async function load(cursor?: string, silent = false): Promise<void> {
+    const requestToken = cursor ? loadToken : ++loadToken;
+    const requestPath = path;
+    const requestTicket = ticket;
     if (cursor) loadingMore = true;
-    else if (!silent) loading = true;
+    else {
+      loadingMore = false;
+      if (!silent) loading = true;
+    }
     error = '';
     try {
-      const result = await api.publicShare(token, path, ticket, cursor);
+      const result = await api.publicShare(token, requestPath, requestTicket, cursor);
+      if (requestToken !== loadToken || requestPath !== path || requestTicket !== ticket) return;
       if (cursor && data) {
         data = {
           ...result,
@@ -109,11 +118,12 @@
       } else {
         data = result;
         if (!silent) selected = [];
-        void refreshZipInfo();
+        void refreshZipInfo(requestToken, requestPath, requestTicket);
       }
       needsPassword = false;
       connectShareEvents();
     } catch (err) {
+      if (requestToken !== loadToken || requestPath !== path || requestTicket !== ticket) return;
       if (err instanceof ApiError && err.status === 401) {
         needsPassword = true;
       } else if (err instanceof ApiError && err.code === 'SHARE_REVOKED') {
@@ -129,8 +139,10 @@
         error = err instanceof Error ? err.message : t($language, '无法打开分享');
       }
     } finally {
-      loading = false;
-      loadingMore = false;
+      if (requestToken === loadToken) {
+        loading = false;
+        loadingMore = false;
+      }
     }
   }
 
@@ -152,6 +164,8 @@
     preview = null;
     thumbFailures = {};
     zipInfo = { checked: false, allowed: false, files: 0, bytes: 0, message: '' };
+    for (const timer of Object.values(clickTimers)) clearTimeout(timer);
+    for (const key of Object.keys(clickTimers)) delete clickTimers[key];
     void load();
   }
 
@@ -293,6 +307,7 @@
       'share.downloaded',
       'share.uploaded',
       'share.revoked',
+      'share.updated',
       'thumbnail.ready',
       'thumbnail.failed',
     ]) {
@@ -316,17 +331,30 @@
     shareEventsTicket = undefined;
   }
 
-  async function refreshZipInfo(): Promise<void> {
+  async function refreshZipInfo(
+    requestToken: number,
+    requestPath: string,
+    requestTicket: string | undefined,
+  ): Promise<void> {
     if (!data?.is_dir) return;
     if (data.zip_allowed === false) {
       zipInfo = { checked: true, allowed: false, files: 0, bytes: 0, message: '' };
       return;
     }
+    const collection = data.collection;
     try {
       const result = await api.publicZipPreflight(
         token,
-        data.collection ? { ticket } : { path, ticket },
+        collection ? { ticket: requestTicket } : { path: requestPath, ticket: requestTicket },
       );
+      if (
+        requestToken !== loadToken ||
+        requestPath !== path ||
+        requestTicket !== ticket ||
+        collection !== data?.collection
+      ) {
+        return;
+      }
       zipInfo = {
         checked: true,
         allowed: result.allowed,
@@ -336,13 +364,19 @@
       };
     } catch (err) {
       console.warn('share zip preflight failed', err);
-      zipInfo = { checked: true, allowed: false, files: 0, bytes: 0, message: '' };
+      if (
+        requestToken === loadToken &&
+        requestPath === path &&
+        requestTicket === ticket
+      ) {
+        zipInfo = { checked: true, allowed: false, files: 0, bytes: 0, message: '' };
+      }
     }
   }
 
   function setView(next: 'grid' | 'list'): void {
     view = next;
-    localStorage.setItem('filehub.share.view', next);
+    storageSet('filehub.share.view', next);
   }
 
   function toggleSelection(key: string): void {

@@ -13,11 +13,18 @@
 
 <svelte:window
   onkeydown={(event) => {
-    if ($notice && event.key === 'Enter') {
-      event.preventDefault();
-      if ($notice.action) runAction();
-      else clearNotice();
+    if (!$notice || event.defaultPrevented || event.isComposing || event.repeat) return;
+    if (event.key !== 'Enter') return;
+    const target = event.target;
+    if (
+      target instanceof HTMLElement &&
+      target.closest('button, a, input, textarea, select, [contenteditable="true"]')
+    ) {
+      return;
     }
+    event.preventDefault();
+    if ($notice.action) runAction();
+    else clearNotice();
   }}
 />
 

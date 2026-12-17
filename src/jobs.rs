@@ -287,6 +287,7 @@ fn index_scope_relation(
 pub struct JobManager {
     db: Db,
     inner: Mutex<Inner>,
+    submit_lock: tokio::sync::Mutex<()>,
     io: Arc<Semaphore>,
     interactive_io: Arc<Semaphore>,
     dir_size_io: Arc<Semaphore>,
@@ -332,6 +333,7 @@ impl JobManager {
             queue_limit: queue_limit.max(1),
             thumbnail_queue_limit: thumbnail_queue_limit.max(1),
             events,
+            submit_lock: tokio::sync::Mutex::new(()),
             shutting_down: AtomicBool::new(false),
         })
     }
@@ -361,6 +363,26 @@ impl JobManager {
     {
         if self.shutting_down.load(Ordering::Relaxed) {
             return Err(AppError::Cancelled);
+        }
+        let _submit_guard = self.submit_lock.lock().await;
+        // Deduplicate against an active in-memory job before creating a DB row
+        // or queueing work. Thumbnail jobs are never persisted, so without this
+        // check concurrent requests for the same cache key could start several
+        // decoders and overwrite the active-key map entry.
+        let existing = {
+            let inner = self.inner.lock();
+            inner
+                .active
+                .get(&(kind.as_str().to_owned(), key.clone()))
+                .and_then(|id| inner.jobs.get(id))
+                .filter(|job| !job.is_finished())
+                .cloned()
+        };
+        if let Some(job) = existing {
+            return Ok(SubmitOutcome {
+                job,
+                created: false,
+            });
         }
         {
             let inner = self.inner.lock();
@@ -494,10 +516,42 @@ impl JobManager {
         let (record, created) = if kind == JobKind::Thumbnail {
             (record, true)
         } else {
-            self.db
+            let retry_record = record.clone();
+            let first = self
+                .db
                 .create_job(record)
                 .await
-                .map_err(AppError::internal)?
+                .map_err(AppError::internal)?;
+            if !first.1 {
+                let active_in_memory = {
+                    let inner = self.inner.lock();
+                    inner
+                        .active
+                        .values()
+                        .any(|active_id| active_id == &first.0.id)
+                };
+                if !active_in_memory {
+                    let _ = self
+                        .db
+                        .finish_job(
+                            &first.0.id,
+                            "failed",
+                            None,
+                            Some("stale active job replaced"),
+                            None,
+                            None,
+                        )
+                        .await;
+                    self.db
+                        .create_job(retry_record)
+                        .await
+                        .map_err(AppError::internal)?
+                } else {
+                    first
+                }
+            } else {
+                first
+            }
         };
         let job = Job::from_record(record);
         if !created {
@@ -625,8 +679,10 @@ impl JobManager {
         };
         let mut cancelled_by_user = false;
         let outcome = {
-            let job = run(context);
-            tokio::pin!(job);
+            // Job futures are large in debug builds (nested transfer, index and
+            // archive state machines). Keep the state on the heap so polling a
+            // deep job tree cannot exhaust a small thread stack.
+            let mut job = Box::pin(run(context));
             tokio::select! {
                 biased;
                 () = token.cancelled() => {
@@ -634,12 +690,12 @@ impl JobManager {
                     // delete partial files. Force it to stop if it ignores the
                     // cancellation for too long.
                     cancelled_by_user = true;
-                    match tokio::time::timeout(CANCELLATION_GRACE, &mut job).await {
+                    match tokio::time::timeout(CANCELLATION_GRACE, job.as_mut()).await {
                         Ok(result) => result,
                         Err(_) => Err(AppError::Cancelled),
                     }
                 }
-                result = &mut job => result,
+                result = job.as_mut() => result,
             }
         };
         let outcome = if cancelled_by_user {
@@ -712,9 +768,7 @@ impl JobManager {
         if was_cancelled {
             let final_job = {
                 let mut inner = self.inner.lock();
-                let job = inner.jobs.remove(&id);
-                inner.waiters.remove(&id);
-                job
+                inner.jobs.remove(&id)
             };
             if let Some(job) = final_job {
                 self.notify_waiters(&id, &job);
@@ -728,20 +782,16 @@ impl JobManager {
             );
             return;
         }
-        if kind != JobKind::Thumbnail
-            && let Err(write_error) = self
-                .db
-                .finish_job(
-                    &id,
-                    status,
-                    result.as_deref(),
-                    error.as_deref(),
-                    Some(bytes_done.min(i64::MAX as u64) as i64),
-                    Some(bytes_total.min(i64::MAX as u64) as i64),
-                )
-                .await
-        {
-            tracing::warn!(job_id = %id, error = %write_error, "failed to persist job result");
+        if kind != JobKind::Thumbnail {
+            self.finish_job_with_retry(
+                &id,
+                status,
+                result.as_deref(),
+                error.as_deref(),
+                Some(bytes_done.min(i64::MAX as u64) as i64),
+                Some(bytes_total.min(i64::MAX as u64) as i64),
+            )
+            .await;
         }
         if status == "failed"
             && notify_failure
@@ -822,23 +872,60 @@ impl JobManager {
         }
     }
 
-    async fn finish_row(&self, id: &str, status: &str, result: Option<&str>, error: Option<&str>) {
-        if let Err(write_error) = self
-            .db
-            .finish_job(id, status, result, error, None, None)
-            .await
-        {
+    async fn finish_job_with_retry(
+        &self,
+        id: &str,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        bytes_done: Option<i64>,
+        bytes_total: Option<i64>,
+    ) {
+        let mut last_error = None;
+        for attempt in 0..3 {
+            match self
+                .db
+                .finish_job(id, status, result, error, bytes_done, bytes_total)
+                .await
+            {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                    }
+                }
+            }
+        }
+        if let Some(write_error) = last_error {
             tracing::warn!(job_id = %id, error = %write_error, "failed to persist job state");
         }
     }
 
+    async fn finish_row(&self, id: &str, status: &str, result: Option<&str>, error: Option<&str>) {
+        self.finish_job_with_retry(id, status, result, error, None, None)
+            .await;
+    }
+
     fn remove_active(&self, id: &str, kind: JobKind, key: &str) {
-        let mut inner = self.inner.lock();
-        clear_active(&mut inner, kind.as_str(), key, id);
-        inner.cancel.remove(id);
-        inner.last_persist.remove(id);
-        inner.last_progress.remove(id);
-        inner.jobs.remove(id);
+        let (job, waiters) = {
+            let mut inner = self.inner.lock();
+            clear_active(&mut inner, kind.as_str(), key, id);
+            inner.cancel.remove(id);
+            inner.last_persist.remove(id);
+            inner.last_progress.remove(id);
+            let job = inner.jobs.remove(id);
+            let waiters = inner.waiters.remove(id).unwrap_or_default();
+            (job, waiters)
+        };
+        if let Some(job) = job {
+            for sender in waiters {
+                let _ = sender.send(job.clone());
+            }
+        }
     }
 
     fn notify_waiters(&self, id: &str, job: &Job) {
@@ -1028,8 +1115,15 @@ impl JobManager {
     /// Waits until cancelled jobs have left the active set. Blocking file
     /// operations finish at their next cancellation checkpoint.
     pub async fn wait_idle(&self) {
-        while self.active_count() > 0 {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.active_count() > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if self.active_count() > 0 {
+            tracing::warn!(
+                active = self.active_count(),
+                "timed out waiting for cancelled jobs to stop"
+            );
         }
     }
 

@@ -15,7 +15,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{
@@ -400,6 +399,7 @@ async fn signal_recv(
 /// Create a direct data channel to the immediate peer. Returns `Ok(None)` when
 /// the peer does not support WebRTC or negotiation fails, so callers can fall
 /// back to the WebSocket tunnel without treating it as a job failure.
+#[allow(clippy::too_many_arguments)]
 pub async fn connect(
     base: &str,
     token: &str,
@@ -407,27 +407,28 @@ pub async fn connect(
     stun_servers: &[String],
     bind_addrs: Option<&[String]>,
     mode: PathMode,
+    allow_loopback: bool,
+    allow_plaintext_lan: bool,
 ) -> Result<Option<Box<dyn DataLink>>, AppError> {
     let url = signaling_url(base, grant, Some(mode.as_str()))
         .ok_or_else(|| AppError::bad_request("unsupported peer URL"))?;
-    let mut request = url
-        .into_client_request()
-        .map_err(|_| AppError::bad_request("invalid webrtc URL"))?;
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {token}")
-            .parse()
-            .map_err(|_| AppError::TokenRevoked)?,
-    );
-    let mut socket =
-        tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
-            .await
-            .map_err(|_| AppError::RemoteTimeout)?
-            .map(|(socket, _)| socket)
-            .map_err(|error| {
-                tracing::debug!(%error, "webrtc signaling connect failed");
-                AppError::RemoteOffline
-            })?;
+    let authorization = format!("Bearer {token}");
+    let mut socket = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        crate::federation::ws::connect(
+            &url,
+            Some(&authorization),
+            allow_loopback,
+            allow_plaintext_lan,
+        ),
+    )
+    .await
+    .map_err(|_| AppError::RemoteTimeout)?
+    .map(|(socket, _)| socket)
+    .map_err(|error| {
+        tracing::debug!(%error, "webrtc signaling connect failed");
+        AppError::RemoteOffline
+    })?;
 
     let mut peer = RtcPeer::new(stun_servers, bind_addrs, mode == PathMode::Public).await?;
     let mut link = peer.create_channel("filehub-data").await?;
@@ -461,24 +462,25 @@ pub async fn relay_offer(
     token: &str,
     grant: i64,
     offer: &Value,
+    allow_loopback: bool,
+    allow_plaintext_lan: bool,
 ) -> Result<Value, AppError> {
     let url = signaling_url(base, grant, None)
         .ok_or_else(|| AppError::bad_request("unsupported peer URL"))?;
-    let mut request = url
-        .into_client_request()
-        .map_err(|_| AppError::bad_request("invalid webrtc URL"))?;
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {token}")
-            .parse()
-            .map_err(|_| AppError::TokenRevoked)?,
-    );
-    let mut socket =
-        tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
-            .await
-            .map_err(|_| AppError::RemoteTimeout)?
-            .map(|(socket, _)| socket)
-            .map_err(|_| AppError::RemoteOffline)?;
+    let authorization = format!("Bearer {token}");
+    let mut socket = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        crate::federation::ws::connect(
+            &url,
+            Some(&authorization),
+            allow_loopback,
+            allow_plaintext_lan,
+        ),
+    )
+    .await
+    .map_err(|_| AppError::RemoteTimeout)?
+    .map(|(socket, _)| socket)
+    .map_err(|_| AppError::RemoteOffline)?;
     signal_send(&mut socket, json!({ "type": "offer", "sdp": offer })).await?;
     let answer = signal_recv(&mut socket).await?;
     let _ = socket.close(None).await;

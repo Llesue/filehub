@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.4.2 - 2026-12-17
+
+### Changed
+
+- Long Markdown documents and other text files automatically open docked on desktop when their content would overflow the modal; narrow screens keep the full-screen modal.
+- All text editors support manual docking, the action is renamed from Restore to Float, and plain-text docked editors stay centered at a readable width without an outline; auto-docking is decided once per open.
+- Federation search uses keyset pagination instead of a 500-result offset cap, and token updates distinguish an omitted expiry from an explicitly permanent value.
+- Partial indexed directory sizes are returned immediately as a lower bound while a full refresh runs in the background.
+- Local share items for downloads, collections, thumbnails and RTC sessions are resolved from their original root and relative path, so they remain valid if roots change.
+- The upload queue no longer runs unused browser-side histogram preprocessing; the terminal keeps bounded scrollback and follows output only while scrolled near the bottom.
+
+### Performance
+
+- Remote transfer probes are capped at 16 MiB, measure relay and direct paths concurrently, and share one decision per root and direction across concurrent jobs.
+- Mount listings batch root, token and endpoint queries and offload thumbnail-cache scans; health checks back off when the mount table cannot be read.
+- Thumbnail cache hits skip reading the source header, expired failure records retry automatically, crop cache misses are rechecked after acquiring the preview permit, and concurrent requests share jobs and publish one notification.
+- Tile status and manifest probing runs off the async runtime, tile writes stop as soon as the byte limit is exceeded, and aborted tile loads are retried instead of marked failed.
+- Usage refreshes are serialized with generation tracking, directory-size polling backs off and pauses in hidden tabs, directory navigation no longer leaves the loading-more state stuck, and hidden share-management pages stop polling.
+- Federation ZIP streaming reserves stream and ZIP slots before spooling, cleans temporary files on every failure path, and remote cache pruning keeps linear entry accounting.
+- Update checks stream with a hard body limit and back off after failure; ffprobe audio probes are time-limited; STUN probes share a total deadline and single-flight selection; remote search and directory transfers avoid per-directory stat calls.
+
+### Fixed
+
+- Read-only API tokens can no longer call write endpoints; terminal WebSockets revalidate the session before every command; password hashing and verification share a bounded worker pool; concurrent setup or admin changes cannot race the last administrator.
+- Login rate limiting evicts the oldest failure instead of clearing all records; changing a password revokes API tokens; share password changes, unlock, revoke and link rotation invalidate old tickets and enforce unlock limits.
+- Share uploads enforce quota and size limits, merge concurrent chunk bitmaps atomically and clean temp files on purge; public local and remote shares reject path escapes, hidden files and untrusted symlink targets.
+- Federation grants reject empty-path root operations, delegated grants follow parent mode and chain-sharing changes, public-share RTC delegation is limited to the share target in read-only mode, and federation data/upload sessions enforce concurrency, quota, timeout and pinned-IP connection limits.
+- SSRF validation covers IPv6 NAT64, 6to4, Teredo, site-local and trailing-dot hosts; federation WebSockets connect to the validated IP while preserving the original TLS hostname.
+- Upload chunk and completion operations are serialized per session, completion uses atomic no-replace rename with overwrite handling, overwrite usage is recorded as a delta, cross-root transfers use unique temp files cleaned on failure, and command-line cp/mv reauthorize targets and reject symlinks.
+- Editor saves preserve file permissions and clean temp files on failure, editor reads/probes are bounded, encoding detection runs off the async runtime, and local saves are serialized per path.
+- Unzip rejects invalid Windows file names and cleans temp dirs; archive ZIP stream errors are logged; partial directory-size scans, combined FTS/bigram search, stale job cleanup, job waiter notification and cancelled scan frontier restoration are fixed.
+- Windows fixes cover file identity, USN handle lifecycle, service upgrade database backup paths, MFT scan cancellation and entry limits, quick-scan metadata probing off the async runtime, and WIC dimension/buffer overflow checks.
+- Media fixes cover bounded TIFF/RAW/JPEG/WIC decoding, TIFF streaming crop rounding, ffmpeg thumbnail scale/output limits, transcode stderr UTF-8 handling and cleanup, and bounded large-JPEG scans.
+- Markdown initial previews respect the 300k live-preview limit, and outline extraction is debounced.
+- Upload pause/resume races, WebRTC upload cancellation/backpressure waits, download fallback size validation and RTC WebSocket leaks are fixed.
+- The frontend disconnects the event stream when the session expires, clears user-scoped state and storage on logout, resets batch counters on account switch, and stops timers/background requests on unified session reset.
+- SharePage ignores stale navigation responses, transcode polling stops when the preview changes or is hidden, and navigation clears context timers.
+- The filmstrip cancels in-flight thumbnail loads on collapse, the tile compositor does not mark aborted loads as failed and clears entries when manifest metadata changes, and the progress store cancels pending reset timers.
+- SSE `remote.unmounted` is delivered to the client, NoticeDialog no longer triggers its action from focused buttons via global Enter handling, federation dialogs and the lightbox trap focus, and global file shortcuts are ignored while a modal or editor is active.
+- Storage access degrades safely in private mode, terminal scrollback is bounded and follows output, hidden pages pause polling, and RTC tile/download WebSockets close on every failure path.
+- Remote copy progress updates in 512 KiB steps and speed sampling only advances when bytes increase, so displayed speed stays stable instead of oscillating between coarse updates.
+
+### Security
+
+- Hardened public share authorization, federation delegation and upload isolation, SSRF and DNS-rebinding protections, atomic file replacement, symlink and archive extraction validation, password worker limits, session revalidation and modal shortcut isolation.
+
 ## v0.4.1 - 2026-12-17
 
 ### Added

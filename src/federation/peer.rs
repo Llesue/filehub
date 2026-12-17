@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::auth;
-use crate::db::{Root, unix_now};
+use crate::db::{IndexCursor, Root, unix_now};
 use crate::error::AppError;
 use crate::federation::client::PeerSearch;
 use crate::federation::data::DataLink;
@@ -105,24 +105,30 @@ async fn authenticate(state: &Arc<AppState>, headers: &HeaderMap) -> Result<Peer
     {
         return Err(AppError::TokenExpired);
     }
+    let mut parent_mode_is_ro = false;
     if let (Some(parent_token), Some(parent_grant)) =
         (token.delegated_from_token, token.delegated_from_grant)
     {
         // A delegated token dies with the token that introduced it or with
-        // the grant it was derived from, even before its own TTL.
+        // the grant it was derived from, even before its own TTL. It must
+        // also immediately follow parent mode and chained-sharing changes.
         let parent_alive = state
             .db
             .federation_token_alive(parent_token)
             .await
             .unwrap_or(false);
-        let grant_revoked = state
+        let parent = state
             .db
-            .federation_grant_revoked(parent_grant, token.user_id)
+            .federation_grant(parent_grant)
             .await
-            .unwrap_or(true);
-        if !parent_alive || grant_revoked {
+            .map_err(AppError::internal)?;
+        let Some(parent) = parent else {
+            return Err(AppError::TokenRevoked);
+        };
+        if !parent_alive || parent.revoked || !parent.allow_chain_share {
             return Err(AppError::TokenRevoked);
         }
+        parent_mode_is_ro = parent.mode != "rw";
     }
     if !state
         .public_rate
@@ -145,11 +151,18 @@ async fn authenticate(state: &Arc<AppState>, headers: &HeaderMap) -> Result<Peer
     if !user.feature_federation_share {
         return Err(AppError::Forbidden);
     }
-    let grants = state
+    let mut grants = state
         .db
         .federation_token_grants(token.id)
         .await
         .map_err(AppError::internal)?;
+    if parent_mode_is_ro {
+        for grant in &mut grants {
+            if grant.mode == "rw" {
+                grant.mode = "ro".to_owned();
+            }
+        }
+    }
     let _ = state.db.federation_touch_token(token.id).await;
     Ok(PeerAuth { token, grants })
 }
@@ -395,7 +408,13 @@ async fn data_socket(
     }
     let user_id = auth.token.user_id;
     let token_id = auth.token.id;
+    let permit = state
+        .federation_inbound_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests)?;
     Ok(upgrade.on_upgrade(move |socket| async move {
+        let _permit = permit;
         data_session(state, socket, headers, query.grant, user_id, token_id).await;
     }))
 }
@@ -465,7 +484,13 @@ async fn rtc_socket(
         bind_addrs,
         prefer_public,
     };
+    let permit = state
+        .federation_inbound_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests)?;
     Ok(upgrade.on_upgrade(move |socket| async move {
+        let _permit = permit;
         let mut link = crate::federation::data::ServerWsLink::new(socket);
         if !enabled {
             let _ = link
@@ -511,7 +536,11 @@ async fn rtc_session(
             }
         };
     let offer = loop {
-        match signal.recv().await {
+        let message = match tokio::time::timeout(Duration::from_secs(15), signal.recv()).await {
+            Ok(message) => message,
+            Err(_) => return,
+        };
+        match message {
             crate::federation::data::LinkMessage::Text(text) => {
                 let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
                 if value.get("type").and_then(Value::as_str) == Some("offer") {
@@ -769,11 +798,12 @@ async fn data_read(
     .await?;
     if let Some(chunk) = pending {
         for part in chunk.chunks(CHUNK) {
-            if link
-                .send_binary(axum::body::Bytes::copy_from_slice(part))
-                .await
-                .is_err()
-            {
+            let sent = tokio::time::timeout(
+                Duration::from_secs(60),
+                link.send_binary(axum::body::Bytes::copy_from_slice(part)),
+            )
+            .await;
+            if !matches!(sent, Ok(Ok(()))) {
                 return Ok(());
             }
         }
@@ -781,16 +811,21 @@ async fn data_read(
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|error| AppError::internal(anyhow::anyhow!(error)))?;
         for part in chunk.chunks(CHUNK) {
-            if link
-                .send_binary(axum::body::Bytes::copy_from_slice(part))
-                .await
-                .is_err()
-            {
+            let sent = tokio::time::timeout(
+                Duration::from_secs(60),
+                link.send_binary(axum::body::Bytes::copy_from_slice(part)),
+            )
+            .await;
+            if !matches!(sent, Ok(Ok(()))) {
                 return Ok(());
             }
         }
     }
-    let _ = link.send_text("{\"type\":\"end\"}".to_owned()).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        link.send_text("{\"type\":\"end\"}".to_owned()),
+    )
+    .await;
     Ok(())
 }
 
@@ -901,8 +936,14 @@ async fn data_write(
         .map_err(AppError::internal)?
         .ok_or(AppError::NotFound)?;
     *active_upload = Some(upload_id.clone());
-    link.send_text(json!({ "type": "ready", "offset": start_offset, "id": upload_id }).to_string())
-        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        link.send_text(
+            json!({ "type": "ready", "offset": start_offset, "id": upload_id }).to_string(),
+        ),
+    )
+    .await
+    .map_err(|_| AppError::RemoteTimeout)??;
     let temp = std::path::PathBuf::from(&upload.temp_path);
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -917,7 +958,11 @@ async fn data_write(
     }
     let mut written = start_offset;
     loop {
-        match link.recv().await {
+        let message = match tokio::time::timeout(Duration::from_secs(60), link.recv()).await {
+            Ok(message) => message,
+            Err(_) => return Err(AppError::RemoteTimeout),
+        };
+        match message {
             crate::federation::data::LinkMessage::Binary(chunk) => {
                 if chunk.len() > 2 * 1024 * 1024 {
                     return Err(AppError::bad_request("peer data chunk is too large"));
@@ -985,11 +1030,17 @@ async fn data_probe_download(
         } else {
             axum::body::Bytes::copy_from_slice(&PROBE_ZERO[..take])
         };
-        link.send_binary(chunk).await?;
+        tokio::time::timeout(Duration::from_secs(60), link.send_binary(chunk))
+            .await
+            .map_err(|_| AppError::RemoteTimeout)??;
         remaining -= take as u64;
     }
-    link.send_text(json!({ "type": "probe_done", "bytes": bytes }).to_string())
-        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        link.send_text(json!({ "type": "probe_done", "bytes": bytes }).to_string()),
+    )
+    .await
+    .map_err(|_| AppError::RemoteTimeout)??;
     Ok(())
 }
 
@@ -1200,11 +1251,33 @@ async fn resolve_grant(
     if root.is_remote() {
         return Err(AppError::GrantRevoked);
     }
-    if !std::path::Path::new(&grant.real_path).is_dir() {
-        // The shared folder was moved or deleted upstream. That is a missing
-        // path, not a revoked token; reporting GRANT_REVOKED here used to pop
-        // "authorization expired" and flip the whole mount to revoked.
+    let grant_path = std::path::Path::new(&grant.real_path);
+    if !grant_path.exists() {
         return Err(AppError::NotFound);
+    }
+    if !grant_path.is_dir() {
+        // Delegated direct sessions for a public share may be rooted at a
+        // single file. Only the empty relative path is valid in that case.
+        let relative = normalize_relative(path)?;
+        if !relative.is_empty() {
+            return Err(AppError::invalid_path(
+                "path escapes the delegated file grant",
+            ));
+        }
+        let canonical = std::fs::canonicalize(grant_path).map_err(crate::fsops::io_error)?;
+        let root_path = std::fs::canonicalize(&root.real_path).map_err(crate::fsops::io_error)?;
+        if !crate::platform::path_within(&canonical, &root_path) {
+            return Err(AppError::invalid_path("grant target escapes the root"));
+        }
+        if require_write && (root.read_only || grant.mode != "rw") {
+            return Err(AppError::Forbidden);
+        }
+        return Ok(crate::pathresolver::ResolvedPath {
+            access_read_only: root.read_only || grant.mode != "rw",
+            root,
+            relative: String::new(),
+            absolute: canonical,
+        });
     }
     if require_write && (root.read_only || grant.mode != "rw") {
         return Err(AppError::Forbidden);
@@ -1716,6 +1789,10 @@ async fn delegate(
 pub struct DirectSessionRequest {
     grant: i64,
     peer_instance: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 /// Resolve a direct session through an arbitrary number of middle hops.
@@ -1748,10 +1825,10 @@ async fn direct_session(
             &state,
             &auth,
             &grant,
-            "",
+            request.path.as_deref().unwrap_or_default(),
             &request.peer_instance,
             Some(3600),
-            Some(&grant.mode),
+            Some(request.mode.as_deref().unwrap_or(&grant.mode)),
         )
         .await?;
         let url = request_origin_url(&headers)
@@ -1772,7 +1849,12 @@ async fn direct_session(
     let (client, _) =
         crate::federation::mounts::client_for_root(&state, grant.user_id, root.id).await?;
     let value = match client
-        .direct_session(mount.grant_id, request.peer_instance.trim())
+        .direct_session(
+            mount.grant_id,
+            request.peer_instance.trim(),
+            request.path.as_deref(),
+            request.mode.as_deref(),
+        )
         .await
     {
         Ok(value) => value,
@@ -2145,36 +2227,32 @@ pub async fn search(
         })));
     }
 
-    let offset = query
+    let cursor = query
         .cursor
         .as_deref()
         .filter(|value| !value.is_empty())
-        .map(decode_cursor)
-        .transpose()?
-        .unwrap_or(0);
+        .map(decode_search_cursor)
+        .transpose()?;
     let preferences = state
         .db
         .get_user_preferences(grant.user_id)
         .await
         .map_err(AppError::internal)?;
-    let (entries, _) = state
+    let (entries, next) = state
         .db
         .search_entries_all(
             spec,
             root_path_bounds(&absolute),
             preferences.show_hidden,
-            (offset.saturating_add(limit).saturating_add(1)).min(500) as i64,
-            None,
+            limit as i64,
+            cursor,
             filters,
         )
         .await
         .map_err(AppError::internal)?;
-    let total = entries.len();
     let base = grant.real_path.trim_end_matches(['/', '\\']);
     let results: Vec<Value> = entries
         .into_iter()
-        .skip(offset)
-        .take(limit)
         .filter_map(|entry| {
             let relative = entry.real_path.strip_prefix(base)?;
             let path = relative.trim_start_matches(['/', '\\']).replace('\\', "/");
@@ -2192,8 +2270,7 @@ pub async fn search(
             })
         })
         .collect();
-    let next_cursor =
-        (offset + results.len() < total).then(|| encode_cursor(offset + results.len()));
+    let next_cursor = next.map(encode_search_cursor);
     Ok(Json(json!({
         "indexed": true,
         "index_state": index_state,
@@ -2648,6 +2725,9 @@ pub async fn rename(
         Some(&idempotency_path),
         &request_hash(&request)?,
         || async {
+            if normalize_relative(&request.path)?.is_empty() {
+                return Err(AppError::invalid_path("the grant root cannot be renamed"));
+            }
             if let Some(remote) = remote_grant(&state, &grant, true).await? {
                 let full = remote_path(&remote, &request.path)?;
                 let started = Instant::now();
@@ -2682,6 +2762,9 @@ pub async fn rename(
                     format!("{parent}/{}", request.name)
                 };
                 return Ok(Json(json!({ "path": new_path })).into_response());
+            }
+            if normalize_relative(&request.path)?.is_empty() {
+                return Err(AppError::invalid_path("the grant root cannot be renamed"));
             }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
             let target = resolved
@@ -2748,6 +2831,13 @@ pub async fn delete(
         None,
         &request_hash(&request)?,
         || async {
+            if request
+                .paths
+                .iter()
+                .any(|path| normalize_relative(path).is_ok_and(|value| value.is_empty()))
+            {
+                return Err(AppError::invalid_path("the grant root cannot be deleted"));
+            }
             if let Some(remote) = remote_grant(&state, &grant, true).await? {
                 let mut translated = Vec::with_capacity(request.paths.len());
                 for path in &request.paths {
@@ -2788,6 +2878,14 @@ pub async fn delete(
             let mut done = Vec::new();
             let mut failed = Vec::new();
             for path in request.paths.clone() {
+                if normalize_relative(&path)?.is_empty() {
+                    failed.push(json!({
+                        "path": path,
+                        "code": "INVALID_PATH",
+                        "message": "the grant root cannot be deleted",
+                    }));
+                    continue;
+                }
                 match resolve_grant(&state, &grant, &path, true).await {
                     Ok(resolved) => {
                         let absolute = resolved.absolute.clone();
@@ -3379,11 +3477,43 @@ fn decode_cursor(cursor: &str) -> Result<usize, AppError> {
         .map_err(|_| AppError::bad_request("invalid cursor"))?;
     let value: Value =
         serde_json::from_slice(&raw).map_err(|_| AppError::bad_request("invalid cursor"))?;
-    value
+    let offset = value
         .get("o")
         .and_then(Value::as_u64)
-        .map(|offset| offset as usize)
-        .ok_or_else(|| AppError::bad_request("invalid cursor"))
+        .ok_or_else(|| AppError::bad_request("invalid cursor"))?;
+    usize::try_from(offset).map_err(|_| AppError::bad_request("invalid cursor"))
+}
+
+fn encode_search_cursor(cursor: IndexCursor) -> String {
+    let raw = serde_json::to_vec(&json!({
+        "r": cursor.rank,
+        "m": cursor.mtime,
+        "i": cursor.id,
+    }))
+    .unwrap_or_default();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+}
+
+fn decode_search_cursor(cursor: &str) -> Result<IndexCursor, AppError> {
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|_| AppError::bad_request("invalid cursor"))?;
+    let value: Value =
+        serde_json::from_slice(&raw).map_err(|_| AppError::bad_request("invalid cursor"))?;
+    let rank = value
+        .get("r")
+        .and_then(Value::as_u64)
+        .and_then(|value| u8::try_from(value).ok())
+        .ok_or_else(|| AppError::bad_request("invalid cursor"))?;
+    let mtime = value
+        .get("m")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| AppError::bad_request("invalid cursor"))?;
+    let id = value
+        .get("i")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| AppError::bad_request("invalid cursor"))?;
+    Ok(IndexCursor { rank, mtime, id })
 }
 
 #[derive(Debug, Deserialize, serde::Serialize)]
@@ -3440,6 +3570,49 @@ async fn peer_upload(
         return Err(AppError::NotFound);
     }
     Ok(upload)
+}
+
+async fn check_peer_upload_limits(
+    state: &Arc<AppState>,
+    user_id: i64,
+    dir: &crate::pathresolver::ResolvedPath,
+    filename: &str,
+    total_size: i64,
+) -> Result<(), AppError> {
+    let user = state
+        .db
+        .find_user_by_id(user_id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::Unauthorized)?;
+    crate::files::validate_upload_size(state, total_size)?;
+    let concurrency = state
+        .settings()
+        .settings
+        .uploads
+        .concurrency_per_user
+        .max(1);
+    let active = state
+        .db
+        .count_active_uploads(user_id, unix_now())
+        .await
+        .map_err(AppError::internal)?;
+    if active >= concurrency {
+        return Err(AppError::TooManyRequests);
+    }
+    let target = dir.absolute.join(filename);
+    if tokio::fs::symlink_metadata(&target).await.is_err() {
+        crate::usage::ensure_entry_capacity(state, &user, 1).await?;
+    }
+    if let Some(quota_bytes) = user.quota_bytes
+        && crate::platform::path_within(&dir.absolute, std::path::Path::new(&user.home_dir))
+    {
+        let used = crate::usage::cached_or_scan(state, &user).await?;
+        if used.saturating_add(total_size.max(0) as u64) > quota_bytes.max(0) as u64 {
+            return Err(AppError::QuotaExceeded);
+        }
+    }
+    Ok(())
 }
 
 pub async fn create_upload(
@@ -3511,6 +3684,14 @@ pub async fn create_upload(
                     .await
                     .map_err(AppError::internal)?
                     .ok_or(AppError::GrantRevoked)?;
+                check_peer_upload_limits(
+                    &state,
+                    grant.user_id,
+                    &resolved,
+                    &request.filename,
+                    request.total_size,
+                )
+                .await?;
                 let dir_relative = resolved
                     .absolute
                     .strip_prefix(std::path::Path::new(&root.real_path))
@@ -3592,6 +3773,14 @@ pub async fn create_upload(
                 .await
                 .map_err(AppError::internal)?
                 .ok_or(AppError::GrantRevoked)?;
+            check_peer_upload_limits(
+                &state,
+                grant.user_id,
+                &resolved,
+                &request.filename,
+                request.total_size,
+            )
+            .await?;
             let dir_relative = resolved
                 .absolute
                 .strip_prefix(std::path::Path::new(&root.real_path))
@@ -3650,6 +3839,8 @@ pub async fn upload_chunk(
 ) -> Result<Response, AppError> {
     let auth = authenticate(&state, &headers).await?;
     let _ = idempotency_key(&headers)?;
+    let upload_lock = state.upload_lock(&format!("peer:{}", id));
+    let _upload_guard = upload_lock.lock().await;
     let upload = peer_upload(&state, &auth, &id).await?;
     if upload.chunk_size == 0 {
         return Err(AppError::bad_request("streaming uploads use PATCH"));
@@ -3943,13 +4134,18 @@ pub async fn complete_upload(
         .await
         .map_err(AppError::internal)?
         .ok_or(AppError::NotFound)?;
-    let relative = if upload.dir_path.is_empty() {
+    let mut relative = if upload.dir_path.is_empty() {
         upload.filename.clone()
     } else {
         format!("{}/{}", upload.dir_path, upload.filename)
     };
-    let target = std::path::Path::new(&root.real_path).join(&relative);
+    let mut target = std::path::Path::new(&root.real_path).join(&relative);
     let exists = target.exists();
+    if exists && target.is_dir() {
+        return Err(AppError::Conflict(
+            "target already exists and is a directory".to_owned(),
+        ));
+    }
     if let Some(expected) = upload.if_match.as_deref() {
         let current = if exists {
             tokio::task::spawn_blocking({
@@ -3971,18 +4167,42 @@ pub async fn complete_upload(
         return Err(AppError::PreconditionFailed);
     }
     if exists {
-        let _ = fsops::remove_path(&target, &relative);
+        let preferences = state
+            .db
+            .get_user_preferences(upload.user_id)
+            .await
+            .map_err(AppError::internal)?;
+        match preferences.upload_conflict.as_str() {
+            "skip" => {
+                return Err(AppError::Conflict("target already exists".to_owned()));
+            }
+            "overwrite" => {
+                tokio::fs::remove_file(&target)
+                    .await
+                    .map_err(fsops::io_error)?;
+            }
+            _ => {
+                target = fsops::unique_target(&target);
+                if let Some(name) = target.file_name().and_then(|name| name.to_str()) {
+                    relative = if upload.dir_path.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{}/{}", upload.dir_path, name)
+                    };
+                }
+            }
+        }
     }
     let temp = std::path::PathBuf::from(&upload.temp_path);
-    tokio::task::spawn_blocking(move || fsops::finalize_upload(&temp, &target, upload.mtime))
-        .await
-        .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
-    let info = tokio::task::spawn_blocking({
-        let target = std::path::Path::new(&root.real_path).join(&relative);
-        move || fsops::file_info(&target)
+    let finalize_target = target.clone();
+    tokio::task::spawn_blocking(move || {
+        fsops::finalize_upload(&temp, &finalize_target, upload.mtime)
     })
     .await
     .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
+    let info = tokio::task::spawn_blocking(move || fsops::file_info(&target))
+        .await
+        .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
     state
         .db
         .delete_upload(&upload.id, upload.user_id)

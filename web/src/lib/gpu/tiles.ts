@@ -235,7 +235,11 @@ export class TileCompositor {
       !previous ||
       previous.width !== next.width ||
       previous.height !== next.height ||
-      previous.tile_size !== next.tile_size;
+      previous.tile_size !== next.tile_size ||
+      previous.cols !== next.cols ||
+      previous.rows !== next.rows ||
+      previous.format !== next.format ||
+      previous.alpha !== next.alpha;
     this.manifest = {
       width: next.width,
       height: next.height,
@@ -505,10 +509,10 @@ export class TileCompositor {
       this.options.onUpdate?.();
     } catch {
       if (bitmap) bitmap.close();
-      if (!this.destroyed && !this.lost) {
+      this.pending.delete(key);
+      if (!this.destroyed && !this.lost && !pending.controller.signal.aborted) {
         this.failed.set(key, Date.now());
       }
-      this.pending.delete(key);
     }
   }
 

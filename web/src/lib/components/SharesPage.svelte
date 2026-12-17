@@ -14,7 +14,7 @@
   import ShareQrDialog from './ShareQrDialog.svelte';
   import Switch from './Switch.svelte';
 
-  let { csrf }: { csrf: string } = $props();
+  let { csrf, active = true }: { csrf: string; active?: boolean } = $props();
   let shares = $state<ShareInfo[]>([]);
   let nextCursor = $state<string | null>(null);
   let loading = $state(true);
@@ -32,6 +32,7 @@
   let passwordEditId = $state<number | null>(null);
   let passwordDraft = $state('');
   let refreshing = $state(false);
+  let wasActive = false;
   let pendingShares = $state<Record<number, boolean>>({});
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -66,7 +67,15 @@
   }
 
   async function refresh(): Promise<void> {
-    if (loading || loadingMore || refreshing || document.visibilityState === 'hidden') return;
+    if (
+      !active ||
+      loading ||
+      loadingMore ||
+      refreshing ||
+      document.visibilityState === 'hidden'
+    ) {
+      return;
+    }
     refreshing = true;
     try {
       const limit = Math.min(Math.max(shares.length, 100), 200);
@@ -94,16 +103,20 @@
       if (!sentinel || !nextCursor || loadingMore) return;
       if (sentinel.getBoundingClientRect().top < window.innerHeight + 160) void load(nextCursor);
     };
-    const onFocus = (): void => void refresh();
+    const onFocus = (): void => {
+      if (active) void refresh();
+    };
     const onVisibility = (): void => {
-      if (document.visibilityState === 'visible') void refresh();
+      if (active && document.visibilityState === 'visible') void refresh();
     };
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
-    refreshTimer = setInterval(() => void refresh(), 15_000);
+    refreshTimer = setInterval(() => {
+      if (active) void refresh();
+    }, 15_000);
     const unsubscribe = realtimeEvent.subscribe((event) => {
-      if (event?.type.startsWith('share.')) void refresh();
+      if (active && event?.type.startsWith('share.')) void refresh();
     });
     return () => {
       unsubscribe();
@@ -112,6 +125,15 @@
       document.removeEventListener('visibilitychange', onVisibility);
       if (refreshTimer) clearInterval(refreshTimer);
     };
+  });
+
+  $effect(() => {
+    if (active && !wasActive) {
+      wasActive = true;
+      if (!loading) void refresh();
+    } else if (!active) {
+      wasActive = false;
+    }
   });
 
   async function update(

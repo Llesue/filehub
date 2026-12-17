@@ -434,11 +434,7 @@ pub fn write_new_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-pub fn finalize_upload(temp: &Path, target: &Path, mtime: Option<i64>) -> Result<(), AppError> {
-    if target.exists() {
-        return Err(AppError::conflict("target file already exists"));
-    }
-
+fn prepare_upload_temp(temp: &Path, mtime: Option<i64>) -> Result<(), AppError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -452,15 +448,82 @@ pub fn finalize_upload(temp: &Path, target: &Path, mtime: Option<i64>) -> Result
             .map_err(io_error)?;
     }
     file.sync_all().map_err(io_error)?;
-    std::fs::rename(temp, target).map_err(io_error)?;
+    Ok(())
+}
 
+fn sync_parent(target: &Path) {
     #[cfg(unix)]
     if let Some(parent) = target.parent()
         && let Ok(directory) = File::open(parent)
     {
-        directory.sync_all().map_err(io_error)?;
+        let _ = directory.sync_all();
     }
+    #[cfg(not(unix))]
+    let _ = target;
+}
 
+#[cfg(unix)]
+fn rename_upload_noreplace(temp: &Path, target: &Path) -> Result<(), AppError> {
+    match rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        temp,
+        rustix::fs::CWD,
+        target,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) if error == rustix::io::Errno::EXIST => {
+            Err(AppError::conflict("target file already exists"))
+        }
+        Err(error) => Err(io_error(std::io::Error::from_raw_os_error(
+            error.raw_os_error(),
+        ))),
+    }
+}
+
+#[cfg(not(unix))]
+fn rename_upload_noreplace(temp: &Path, target: &Path) -> Result<(), AppError> {
+    if target.exists() {
+        return Err(AppError::conflict("target file already exists"));
+    }
+    std::fs::rename(temp, target).map_err(io_error)
+}
+
+/// Move a freshly uploaded temp file into place without replacing an existing
+/// target. The kernel-level no-replace rename closes the stat-then-rename race.
+pub fn finalize_upload(temp: &Path, target: &Path, mtime: Option<i64>) -> Result<(), AppError> {
+    prepare_upload_temp(temp, mtime)?;
+    rename_upload_noreplace(temp, target)?;
+    sync_parent(target);
+    Ok(())
+}
+
+/// Replace an existing upload target. On Unix rename is atomic; on Windows a
+/// backup copy lets a failed final rename restore the original file.
+pub fn replace_upload(temp: &Path, target: &Path, mtime: Option<i64>) -> Result<(), AppError> {
+    prepare_upload_temp(temp, mtime)?;
+    #[cfg(unix)]
+    {
+        std::fs::rename(temp, target).map_err(io_error)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let backup = target.with_extension(format!("filehub-bak-{}", crate::auth::random_token(6)));
+        let had_target = target.exists();
+        if had_target {
+            std::fs::rename(target, &backup).map_err(io_error)?;
+        }
+        if let Err(error) = std::fs::rename(temp, target) {
+            if had_target {
+                let _ = std::fs::rename(&backup, target);
+            }
+            return Err(io_error(error));
+        }
+        if had_target {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+    sync_parent(target);
     Ok(())
 }
 
@@ -472,19 +535,31 @@ pub fn write_text_atomic(path: &Path, contents: &[u8]) -> Result<(), AppError> {
         ".filehub-edit-{}.tmp",
         crate::auth::random_token(8)
     ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    crate::platform::set_private_mode(&mut options);
-    let mut file = options.open(&temp).map_err(io_error)?;
-    file.write_all(contents).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
-    drop(file);
-    std::fs::rename(&temp, path).map_err(io_error)?;
-    #[cfg(unix)]
-    if let Ok(directory) = File::open(parent) {
-        directory.sync_all().map_err(io_error)?;
+    let existing_permissions = std::fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions());
+    let result = (|| -> Result<(), AppError> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        crate::platform::set_private_mode(&mut options);
+        let mut file = options.open(&temp).map_err(io_error)?;
+        file.write_all(contents).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        drop(file);
+        if let Some(permissions) = existing_permissions {
+            std::fs::set_permissions(&temp, permissions).map_err(io_error)?;
+        }
+        std::fs::rename(&temp, path).map_err(io_error)?;
+        #[cfg(unix)]
+        if let Ok(directory) = File::open(parent) {
+            directory.sync_all().map_err(io_error)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
-    Ok(())
+    result
 }
 
 pub fn delete_temp(path: &Path) {
@@ -609,8 +684,9 @@ pub fn prepare_trusted_link(
         .ok_or_else(|| AppError::invalid_path("target_path is not valid UTF-8"))?
         .to_owned();
 
-    let (link_dev, link_ino) = crate::platform::metadata_identity(&link_metadata);
-    let (target_dev, target_ino) = crate::platform::metadata_identity(&target_metadata);
+    let (link_dev, link_ino) = crate::platform::metadata_identity(&link, &link_metadata);
+    let (target_dev, target_ino) =
+        crate::platform::metadata_identity(&canonical_target, &target_metadata);
     Ok(TrustedLink {
         id: 0,
         link_path,
@@ -781,8 +857,8 @@ fn walk_usage(
 
     if metadata.is_file()
         && seen.insert((
-            crate::platform::metadata_identity(&metadata).0 as u64,
-            crate::platform::metadata_identity(&metadata).1 as u64,
+            crate::platform::metadata_identity(path, &metadata).0 as u64,
+            crate::platform::metadata_identity(path, &metadata).1 as u64,
         ))
     {
         *total = total.saturating_add(metadata.len());
@@ -1087,7 +1163,9 @@ fn copy_tree(
         }
         let metadata = std::fs::symlink_metadata(&source_path).map_err(io_error)?;
         if metadata.file_type().is_symlink() {
-            continue;
+            return Err(AppError::invalid_path(
+                "copying symbolic links is not supported",
+            ));
         }
         if metadata.is_dir() {
             std::fs::create_dir(&target_path).map_err(io_error)?;
@@ -1263,7 +1341,9 @@ pub fn copy_path_parallel(
         }
         let metadata = std::fs::symlink_metadata(&source_path).map_err(io_error)?;
         if metadata.file_type().is_symlink() {
-            continue;
+            return Err(AppError::invalid_path(
+                "copying symbolic links is not supported",
+            ));
         }
         if metadata.is_dir() {
             directories.push((target_path.clone(), metadata.modified().ok()));

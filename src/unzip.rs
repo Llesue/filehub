@@ -65,6 +65,14 @@ fn entry_name(name: &str) -> Result<PathBuf, AppError> {
                 if part == "." || part == ".." {
                     return Err(invalid("archive entry escapes the target directory"));
                 }
+                #[cfg(windows)]
+                {
+                    if part.trim() != part {
+                        return Err(invalid("archive entry has an invalid Windows name"));
+                    }
+                    crate::files::validate_filename(part)
+                        .map_err(|_| invalid("archive entry has an invalid Windows name"))?;
+                }
                 parts.push(part.to_owned());
             }
             _ => return Err(invalid("archive entry escapes the target directory")),
@@ -488,10 +496,14 @@ async fn run_unzip_job(
             }
         })
         .await
-        .map_err(|err| AppError::internal(anyhow::anyhow!("unzip task failed: {err}")))??;
+        .map_err(|err| {
+            let _ = std::fs::remove_dir_all(&temp);
+            AppError::internal(anyhow::anyhow!("unzip task failed: {err}"))
+        })??;
         let rename_target = intended.clone();
-        tokio::task::spawn_blocking(move || {
-            std::fs::rename(&temp, &rename_target)?;
+        let temp_for_rename = temp.clone();
+        let rename_result = tokio::task::spawn_blocking(move || {
+            std::fs::rename(&temp_for_rename, &rename_target)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -502,9 +514,20 @@ async fn run_unzip_job(
             }
             Ok::<_, std::io::Error>(())
         })
-        .await
-        .map_err(|err| AppError::internal(anyhow::anyhow!("unzip rename failed: {err}")))?
-        .map_err(crate::fsops::io_error)?;
+        .await;
+        let renamed = match rename_result {
+            Ok(result) => result,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&temp);
+                return Err(AppError::internal(anyhow::anyhow!(
+                    "unzip rename failed: {err}"
+                )));
+            }
+        };
+        if let Err(error) = renamed {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(crate::fsops::io_error(error));
+        }
         (intended, summary)
     };
 

@@ -151,25 +151,50 @@ pub fn restrict_file_to_admins(path: &Path) {
     }
 }
 
-pub fn metadata_identity(metadata: &Metadata) -> (i64, i64) {
+pub fn metadata_identity(path: &Path, metadata: &Metadata) -> (i64, i64) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         (metadata.dev() as i64, metadata.ino() as i64)
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        (
-            metadata.last_write_time() as i64,
-            metadata.file_size() as i64,
-        )
+        let _ = metadata;
+        windows_file_identity(path)
+            .map(|(volume, index)| (volume as i64, index as i64))
+            .unwrap_or((0, 0))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = metadata;
+        let _ = (path, metadata);
         (0, 0)
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
 }
 
 /// Stable identity shared by every hard link to the same file.

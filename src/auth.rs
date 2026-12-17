@@ -54,6 +54,24 @@ pub async fn hash_password_async(password: String) -> anyhow::Result<String> {
         .map_err(|err| anyhow::anyhow!("password hash task failed: {err}"))?
 }
 
+/// Password hashing runs Argon2 on a blocking thread. Every caller must go
+/// through the shared password semaphore so authenticated users cannot turn
+/// share/password endpoints into an unbounded CPU/memory exhaustion vector.
+pub async fn hash_password_limited(
+    state: &Arc<AppState>,
+    password: String,
+) -> anyhow::Result<String> {
+    let permit = state
+        .password_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow::anyhow!("password worker closed"))?;
+    let result = hash_password_async(password).await;
+    drop(permit);
+    result
+}
+
 pub fn verify_password(password: &str, encoded: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(encoded) else {
         return false;
@@ -67,6 +85,22 @@ pub async fn verify_password_async(password: String, encoded: String) -> anyhow:
     tokio::task::spawn_blocking(move || verify_password(&password, &encoded))
         .await
         .map_err(|err| anyhow::anyhow!("password verify task failed: {err}"))
+}
+
+pub async fn verify_password_limited(
+    state: &Arc<AppState>,
+    password: String,
+    encoded: String,
+) -> anyhow::Result<bool> {
+    let permit = state
+        .password_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow::anyhow!("password worker closed"))?;
+    let result = verify_password_async(password, encoded).await;
+    drop(permit);
+    result
 }
 
 pub fn random_token(bytes: usize) -> String {
@@ -488,8 +522,15 @@ impl RateLimiter {
         let mut attempts = self.attempts.lock();
         if attempts.len() >= self.capacity {
             attempts.retain(|_, attempt| attempt.first_failure.elapsed() <= self.window);
-            if attempts.len() >= self.capacity {
-                attempts.clear();
+            while attempts.len() >= self.capacity {
+                let Some(oldest) = attempts
+                    .iter()
+                    .min_by_key(|(_, attempt)| attempt.first_failure)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                attempts.remove(&oldest);
             }
         }
         let attempt = attempts.entry(key).or_insert(LoginAttempt {

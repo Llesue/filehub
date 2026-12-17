@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::state::AppState;
 
@@ -317,38 +316,38 @@ async fn run_once(
         crypto::decrypt(&key, &mount.token_ciphertext).map_err(|_| PresenceError::Auth)?
     };
     let url = presence_url(&mount.base_url, mount.grant_id).ok_or(PresenceError::Unsupported)?;
-    // TLS verification uses the original host. Unlike the HTTP client this
-    // connection is not pinned to a resolved IP, but it only carries presence
-    // pings and never reads peer data.
-    let mut request = url
-        .clone()
-        .into_client_request()
-        .map_err(|_| PresenceError::Unsupported)?;
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {token}")
-            .parse()
-            .map_err(|_| PresenceError::Auth)?,
-    );
-
-    let socket = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
-        .await
-        .map_err(|_| PresenceError::Transport { connected: false })?;
+    let settings = state.settings();
+    let authorization = format!("Bearer {token}");
+    let socket = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        crate::federation::ws::connect(
+            &url,
+            Some(&authorization),
+            settings.settings.federation.allow_loopback,
+            settings.settings.federation.allow_plaintext_lan,
+        ),
+    )
+    .await
+    .map_err(|_| PresenceError::Transport { connected: false })?;
     let (mut socket, _) = match socket {
         Ok(pair) => pair,
         Err(error) => {
+            use crate::federation::ws::PinnedError;
             use tokio_tungstenite::tungstenite::Error as WsError;
             return Err(match error {
-                WsError::Http(response) if response.status() == 401 || response.status() == 403 => {
+                PinnedError::Handshake(WsError::Http(response))
+                    if response.status() == 401 || response.status() == 403 =>
+                {
                     PresenceError::Auth
                 }
-                WsError::Http(response)
+                PinnedError::Handshake(WsError::Http(response))
                     if response.status() == 404
                         || response.status() == 405
                         || response.status() == 426 =>
                 {
                     PresenceError::Unsupported
                 }
+                PinnedError::InvalidUrl => PresenceError::Unsupported,
                 _ => PresenceError::Transport { connected: false },
             });
         }

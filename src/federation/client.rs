@@ -113,7 +113,9 @@ impl PeerClient {
             .resolve(host, SocketAddr::new(ip, port))
             .build()?;
         Ok(Self {
-            base: base_url.trim_end_matches('/').to_owned(),
+            base: crate::federation::ssrf::normalize_url(base_url)
+                .trim_end_matches('/')
+                .to_owned(),
             token: token.map(str::to_owned),
             http,
             stream,
@@ -521,6 +523,8 @@ impl PeerClient {
         &self,
         grant: i64,
         peer_instance: &str,
+        path: Option<&str>,
+        mode: Option<&str>,
     ) -> Result<Value, PeerError> {
         self.write(
             "POST",
@@ -528,6 +532,8 @@ impl PeerClient {
             &serde_json::json!({
                 "grant": grant,
                 "peer_instance": peer_instance,
+                "path": path,
+                "mode": mode,
             }),
         )
         .await

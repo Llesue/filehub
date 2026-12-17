@@ -42,7 +42,7 @@ impl Db {
         &self,
         token_hash: &str,
         creator_id: i64,
-        items: &[(String, String, bool)],
+        items: &[(String, String, bool, Option<i64>, String)],
         password_hash: Option<&str>,
         expires_at: Option<i64>,
         read_only: bool,
@@ -59,11 +59,22 @@ impl Db {
                 params![token_hash, creator_id, password_hash, expires_at, read_only as i64, unix_now()],
             )?;
             let share_id = transaction.last_insert_rowid();
-            for (index, (real_path, display_name, is_dir)) in items.iter().enumerate() {
+            for (index, (real_path, display_name, is_dir, root_id, relative_path)) in
+                items.iter().enumerate()
+            {
                 transaction.execute(
-                    "INSERT INTO share_items (share_id, real_path, display_name, is_dir, sort_order) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![share_id, real_path, display_name, *is_dir as i64, index as i64],
+                    "INSERT INTO share_items \
+                     (share_id, real_path, display_name, is_dir, sort_order, root_id, relative_path) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        share_id,
+                        real_path,
+                        display_name,
+                        *is_dir as i64,
+                        index as i64,
+                        root_id,
+                        relative_path
+                    ],
                 )?;
             }
             transaction.commit()?;
@@ -75,7 +86,7 @@ impl Db {
     pub async fn share_items(&self, share_id: i64) -> anyhow::Result<Vec<ShareItem>> {
         self.call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT id, share_id, real_path, display_name, is_dir, sort_order \
+                "SELECT id, share_id, real_path, display_name, is_dir, sort_order, root_id, relative_path \
                  FROM share_items WHERE share_id = ?1 ORDER BY sort_order, id",
             )?;
             let rows = statement.query_map(params![share_id], |row| {
@@ -86,6 +97,8 @@ impl Db {
                     display_name: row.get(3)?,
                     is_dir: row.get::<_, i64>(4)? != 0,
                     sort_order: row.get(5)?,
+                    root_id: row.get(6)?,
+                    relative_path: row.get(7)?,
                 })
             })?;
             rows.collect()
@@ -101,7 +114,7 @@ impl Db {
         self.call(move |connection| {
             connection
                 .query_row(
-                    "SELECT id, share_id, real_path, display_name, is_dir, sort_order \
+                    "SELECT id, share_id, real_path, display_name, is_dir, sort_order, root_id, relative_path \
                      FROM share_items WHERE share_id = ?1 AND id = ?2",
                     params![share_id, item_id],
                     |row| {
@@ -112,6 +125,8 @@ impl Db {
                             display_name: row.get(3)?,
                             is_dir: row.get::<_, i64>(4)? != 0,
                             sort_order: row.get(5)?,
+                            root_id: row.get(6)?,
+                            relative_path: row.get(7)?,
                         })
                     },
                 )

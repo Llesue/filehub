@@ -246,8 +246,16 @@ fn decode_opened(
     if width == 0 || height == 0 {
         return Err("WIC returned an empty scale".to_owned());
     }
-    let stride = width * 4;
-    let mut pixels = vec![0u8; (stride * height) as usize];
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| "WIC stride overflow".to_owned())?;
+    let byte_len = u64::from(stride)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| "WIC buffer overflow".to_owned())?;
+    if byte_len > 512 * 1024 * 1024 {
+        return Err("WIC image is too large".to_owned());
+    }
+    let mut pixels = vec![0u8; byte_len as usize];
     unsafe {
         transform
             .CopyPixels(
@@ -300,8 +308,16 @@ pub(crate) fn crop_dynamic(
         Width: source_w as i32,
         Height: source_h as i32,
     };
-    let stride = width * 4;
-    let mut pixels = vec![0u8; (stride * height) as usize];
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| "WIC crop stride overflow".to_owned())?;
+    let byte_len = u64::from(stride)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| "WIC crop buffer overflow".to_owned())?;
+    if byte_len > 512 * 1024 * 1024 {
+        return Err("WIC crop is too large".to_owned());
+    }
+    let mut pixels = vec![0u8; byte_len as usize];
     let copied = unsafe {
         transform.CopyPixels(
             &rect,
