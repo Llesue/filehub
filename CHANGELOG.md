@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.4 - 2026-12-18
+
+### Fixed
+
+- Uploads normalize legacy Android millisecond timestamps to Unix seconds and reject implausible future modification times instead of storing dates centuries ahead or failing at finalize.
+
 ## v0.4.3 - 2026-12-18
 
 ### Added

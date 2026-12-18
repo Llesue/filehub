@@ -442,7 +442,7 @@ paths:
                 mtime:
                   type: integer
                   format: int64
-                  description: 源文件修改时间（Unix 秒，可选）。省略时使用服务端落盘时间。
+                  description: 源文件修改时间（Unix 秒，可选）。省略时使用服务端落盘时间；允许约 24 小时内的客户端时钟偏差；旧版安卓客户端的毫秒时间戳会自动换算为秒，其他不合理的未来时间返回 400。
                 if_match:
                   type: string
                   description: 目标文件必须仍然匹配该 ETag，否则完成上传时返回 412。

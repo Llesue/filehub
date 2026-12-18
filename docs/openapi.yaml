@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FileHub API
-  version: 0.4.3
+  version: 0.4.4
   description: FileHub 自托管文件管理器 API。所有业务接口前缀 /api/v1。
 servers:
   - url: /
@@ -547,6 +547,10 @@ paths:
                     description: 允许为 0，用于上传空文件,
                   }
                 chunk_size: { type: integer, format: int64, nullable: true }
+                mtime:
+                  type: integer
+                  format: int64
+                  description: 源文件修改时间（Unix 秒，可选）；省略或 0 使用服务端落盘时间。允许约 24 小时内的客户端时钟偏差；旧版安卓客户端发送的毫秒时间戳会自动换算为秒，其他不合理的未来时间返回 400。
                 sha256:
                   {
                     type: string,

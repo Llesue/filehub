@@ -2657,11 +2657,7 @@ pub async fn set_mtime(
         return Err(AppError::Forbidden);
     }
     let token_id = auth.token.id;
-    if request.mtime < 0 {
-        return Err(AppError::bad_request(
-            "mtime must be a non-negative Unix timestamp",
-        ));
-    }
+    let mtime = crate::files::validate_upload_mtime(Some(request.mtime))?.unwrap_or(0);
     let idempotency_path = request.path.clone();
     idempotent(
         &state,
@@ -2678,16 +2674,16 @@ pub async fn set_mtime(
                     grant.user_id,
                     &remote.root,
                     &full,
-                    request.mtime,
+                    mtime,
                 )
                 .await?;
                 return Ok(Json(value).into_response());
             }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
             let absolute = resolved.absolute.clone();
-            if request.mtime > 0 {
+            if mtime > 0 {
                 let modified = std::time::UNIX_EPOCH
-                    .checked_add(Duration::from_secs(request.mtime as u64))
+                    .checked_add(Duration::from_secs(mtime as u64))
                     .ok_or_else(|| AppError::bad_request("mtime is out of range"))?;
                 tokio::task::spawn_blocking(move || crate::fsops::set_mtime(&absolute, modified))
                     .await

@@ -656,6 +656,102 @@ async fn user_updates_are_published_to_the_admin_list_and_the_affected_user() {
 }
 
 #[tokio::test]
+async fn upload_normalizes_legacy_android_mtime_and_rejects_invalid_values() {
+    let app = setup_app().await;
+    let legacy_mtime_ms = 1_700_000_123_000_i64;
+    let create = send_json(
+        &app.router,
+        Method::POST,
+        "/api/v1/uploads",
+        Some(&app.cookie),
+        Some(&app.csrf),
+        json!({
+            "root": app.root_id,
+            "path": "",
+            "filename": "legacy.jpg",
+            "total_size": 3,
+            "chunk_size": 3,
+            "mtime": legacy_mtime_ms
+        }),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::OK);
+    let upload_id = json_body(create).await["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = send_bytes(
+        &app.router,
+        Method::PUT,
+        &format!("/api/v1/uploads/{upload_id}/chunks/0"),
+        Some(&app.cookie),
+        Some(&app.csrf),
+        b"abc".to_vec(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = send(
+        &app.router,
+        Method::POST,
+        &format!("/api/v1/uploads/{upload_id}/complete"),
+        Some(&app.cookie),
+        Some(&app.csrf),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let modified = std::fs::metadata(app.home.join("legacy.jpg"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(modified, 1_700_000_123);
+
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 2 * 86_400;
+    let rejected = send_json(
+        &app.router,
+        Method::POST,
+        "/api/v1/uploads",
+        Some(&app.cookie),
+        Some(&app.csrf),
+        json!({
+            "root": app.root_id,
+            "path": "",
+            "filename": "future.jpg",
+            "total_size": 3,
+            "chunk_size": 3,
+            "mtime": future
+        }),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert!(!app.home.join("future.jpg").exists());
+
+    let negative = send_json(
+        &app.router,
+        Method::POST,
+        "/api/v1/uploads",
+        Some(&app.cookie),
+        Some(&app.csrf),
+        json!({
+            "root": app.root_id,
+            "path": "",
+            "filename": "negative.jpg",
+            "total_size": 3,
+            "chunk_size": 3,
+            "mtime": -1
+        }),
+    )
+    .await;
+    assert_eq!(negative.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn upload_preserves_client_mtime() {
     let app = setup_app().await;
     let mtime = 1_700_000_000_i64;

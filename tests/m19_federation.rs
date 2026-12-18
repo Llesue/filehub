@@ -798,6 +798,82 @@ async fn federation_contract_round_trip() {
     .as_secs();
     assert_eq!(remote_mtime, mtime as u64);
 
+    let legacy_mtime_ms = 1_700_000_003_000_i64;
+    let legacy_upload = send_json(
+        &mount_instance.router,
+        Method::POST,
+        "/api/v1/uploads",
+        Some(&mount_instance.cookie),
+        Some(&mount_instance.csrf),
+        json!({
+            "root": remote_root,
+            "path": "",
+            "filename": "remote-legacy-mtime.txt",
+            "total_size": 3,
+            "chunk_size": 3,
+            "mtime": legacy_mtime_ms
+        }),
+    )
+    .await;
+    assert_eq!(legacy_upload.status(), StatusCode::OK);
+    let legacy_upload = json_body(legacy_upload).await;
+    let legacy_upload_id = legacy_upload["upload_id"].as_str().unwrap();
+    let legacy_chunk = send_bytes(
+        &mount_instance.router,
+        Method::PUT,
+        &format!("/api/v1/uploads/{legacy_upload_id}/chunks/0"),
+        Some(&mount_instance.cookie),
+        Some(&mount_instance.csrf),
+        b"abc".to_vec(),
+    )
+    .await;
+    assert_eq!(legacy_chunk.status(), StatusCode::OK);
+    let legacy_complete = send(
+        &mount_instance.router,
+        Method::POST,
+        &format!("/api/v1/uploads/{legacy_upload_id}/complete"),
+        Some(&mount_instance.cookie),
+        Some(&mount_instance.csrf),
+    )
+    .await;
+    assert_eq!(legacy_complete.status(), StatusCode::OK);
+    let legacy_remote_mtime = std::fs::metadata(
+        peer_instance
+            ._dir
+            .path()
+            .join("users/admin/shared/remote-legacy-mtime.txt"),
+    )
+    .unwrap()
+    .modified()
+    .unwrap()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_secs();
+    assert_eq!(legacy_remote_mtime, 1_700_000_003);
+
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 2 * 86_400;
+    let rejected = send_json(
+        &mount_instance.router,
+        Method::POST,
+        "/api/v1/uploads",
+        Some(&mount_instance.cookie),
+        Some(&mount_instance.csrf),
+        json!({
+            "root": remote_root,
+            "path": "",
+            "filename": "remote-future.txt",
+            "total_size": 3,
+            "chunk_size": 3,
+            "mtime": future
+        }),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
     let update = send_json(
         &mount_instance.router,
         Method::PUT,

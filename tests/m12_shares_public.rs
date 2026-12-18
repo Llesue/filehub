@@ -565,6 +565,87 @@ async fn writable_share_supports_chunked_upload_and_cancel() {
 }
 
 #[tokio::test]
+async fn writable_share_normalizes_legacy_mtime_and_rejects_future_mtime() {
+    let app = setup_app().await;
+    let token = create_share(&app, "pub", false, None).await;
+    let created = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/api/v1/public/shares/{token}/uploads"),
+        None,
+        None,
+        json!({
+            "path": "",
+            "filename": "legacy.bin",
+            "total_size": 1,
+            "chunk_size": 1,
+            "mtime": 1_700_000_005_000_i64
+        }),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let upload_id = json_body(created).await["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chunk = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/v1/public/shares/{token}/uploads/{upload_id}/chunks/0"
+                ))
+                .body(Body::from(b"x".to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chunk.status(), StatusCode::OK);
+    let complete = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/api/v1/public/shares/{token}/uploads/{upload_id}/complete"),
+        None,
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(complete.status(), StatusCode::OK);
+    let modified = std::fs::metadata(app.home.join("pub/legacy.bin"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(modified, 1_700_000_005);
+
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 2 * 86_400;
+    let rejected = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/api/v1/public/shares/{token}/uploads"),
+        None,
+        None,
+        json!({
+            "path": "",
+            "filename": "future.bin",
+            "total_size": 1,
+            "chunk_size": 1,
+            "mtime": future
+        }),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn hidden_share_root_can_still_be_shared() {
     let app = setup_app().await;
     let token = create_share(&app, ".hidden-secret", true, None).await;

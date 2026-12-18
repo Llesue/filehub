@@ -1818,14 +1818,43 @@ pub struct CreateUploadRequest {
     pub(crate) verify: Option<String>,
 }
 
+/// Older Android clients accidentally sent millisecond timestamps where the
+/// upload protocol expects Unix seconds. Values at or above this threshold
+/// cannot be a plausible Unix-second timestamp (year ~5138), while as
+/// milliseconds they cover files from 1973 onward.
+const LEGACY_MILLISECOND_MTIME_THRESHOLD: i64 = 100_000_000_000;
+/// Allow modest clock skew between clients and the server.
+const MAX_FUTURE_MTIME_SKEW_SECS: i64 = 24 * 60 * 60;
+
 pub(crate) fn validate_upload_mtime(value: Option<i64>) -> Result<Option<i64>, AppError> {
-    match value {
-        Some(value) if value < 0 => Err(AppError::bad_request(
-            "mtime must be a non-negative Unix timestamp",
-        )),
-        Some(0) | None => Ok(None),
-        Some(value) => Ok(Some(value)),
+    validate_upload_mtime_at(value, unix_now())
+}
+
+fn validate_upload_mtime_at(value: Option<i64>, now: i64) -> Result<Option<i64>, AppError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value == 0 {
+        return Ok(None);
     }
+    if value < 0 {
+        return Err(AppError::bad_request(
+            "mtime must be a non-negative Unix timestamp",
+        ));
+    }
+    let max_future = now.saturating_add(MAX_FUTURE_MTIME_SKEW_SECS);
+    if value <= max_future {
+        return Ok(Some(value));
+    }
+    if value >= LEGACY_MILLISECOND_MTIME_THRESHOLD {
+        let seconds = value / 1000;
+        if (1..=max_future).contains(&seconds) {
+            return Ok(Some(seconds));
+        }
+    }
+    Err(AppError::bad_request(
+        "mtime must be a Unix timestamp in seconds and not in the future",
+    ))
 }
 
 pub(crate) fn validate_upload_sha256(value: Option<String>) -> Result<Option<String>, AppError> {
@@ -4253,7 +4282,35 @@ fn join_relative(base: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::aac_primer_skip;
+    use super::{aac_primer_skip, validate_upload_mtime_at};
+
+    #[test]
+    fn validates_upload_mtime_and_normalizes_legacy_milliseconds() {
+        let now = 1_800_000_000_i64;
+        assert_eq!(validate_upload_mtime_at(None, now).unwrap(), None);
+        assert_eq!(validate_upload_mtime_at(Some(0), now).unwrap(), None);
+        assert!(validate_upload_mtime_at(Some(-1), now).is_err());
+        assert_eq!(
+            validate_upload_mtime_at(Some(1_700_000_000), now).unwrap(),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            validate_upload_mtime_at(Some(1_700_000_000_123), now).unwrap(),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            validate_upload_mtime_at(Some(100_000_000_999), now).unwrap(),
+            Some(100_000_000)
+        );
+        assert_eq!(
+            validate_upload_mtime_at(Some(now + 86_400), now).unwrap(),
+            Some(now + 86_400)
+        );
+        assert!(validate_upload_mtime_at(Some(now + 86_401), now).is_err());
+        assert!(validate_upload_mtime_at(Some(99_999_999_999), now).is_err());
+        assert!(validate_upload_mtime_at(Some((now + 2 * 86_400) * 1000), now).is_err());
+        assert!(validate_upload_mtime_at(Some(i64::MAX), now).is_err());
+    }
 
     #[test]
     fn detects_wechat_aac_primer() {
