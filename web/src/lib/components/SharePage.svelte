@@ -3,6 +3,7 @@
   import FileTypeIcon from './FileTypeIcon.svelte';
   import Icon from './Icon.svelte';
   import PreviewModal from './PreviewModal.svelte';
+  import ShareTextPreview from './ShareTextPreview.svelte';
   import { api, ApiError, type Entry, type ShareEntry, type ShareMeta } from '../api';
   import { language, t } from '../i18n';
   import { classifyFile } from '../fileKind';
@@ -10,6 +11,7 @@
   import { playAudio, type AudioTrack } from '../audio';
   import { downloadWithBestTransport } from '../webrtcDownload';
   import { storageGet, storageSet } from '../storage';
+  import { isTextShareFile } from '../shareText';
 
   let { token }: { token: string } = $props();
 
@@ -38,6 +40,14 @@
   let view = $state<'grid' | 'list'>('grid');
   let selected = $state<string[]>([]);
   let preview = $state<{ items: Entry[]; index: number } | null>(null);
+  let textPreview = $state<{
+    name: string;
+    path: string;
+    itemId?: number;
+    downloadUrl: string;
+    shareIsDir: boolean;
+  } | null>(null);
+  let autoPreviewState = $state<'pending' | 'claimed'>('pending');
   let zipInfo = $state<{
     checked: boolean;
     allowed: boolean;
@@ -122,8 +132,29 @@
       }
       needsPassword = false;
       connectShareEvents();
+      if (!result.is_dir && autoPreviewState === 'pending') {
+        autoPreviewState = 'claimed';
+        if (isTextShareFile(result.name, result.mime_type)) {
+          textPreview = {
+            name: result.name,
+            path: '',
+            downloadUrl: api.publicDownloadUrl(token, '', requestTicket),
+            shareIsDir: false,
+          };
+        }
+      }
     } catch (err) {
       if (requestToken !== loadToken || requestPath !== path || requestTicket !== ticket) return;
+      const authOrGone =
+        err instanceof ApiError &&
+        (err.status === 401 ||
+          err.status === 404 ||
+          err.code === 'SHARE_REVOKED' ||
+          err.code === 'SHARE_EXPIRED');
+      if (authOrGone) {
+        textPreview = null;
+        preview = null;
+      }
       if (err instanceof ApiError && err.status === 401) {
         needsPassword = true;
       } else if (err instanceof ApiError && err.code === 'SHARE_REVOKED') {
@@ -162,6 +193,7 @@
     path = next;
     selected = [];
     preview = null;
+    textPreview = null;
     thumbFailures = {};
     zipInfo = { checked: false, allowed: false, files: 0, bytes: 0, message: '' };
     for (const timer of Object.values(clickTimers)) clearTimeout(timer);
@@ -259,6 +291,8 @@
     if (type === 'share.revoked') {
       closeShareEvents();
       data = null;
+      preview = null;
+      textPreview = null;
       error = t($language, '分享已停止');
       return;
     }
@@ -411,7 +445,8 @@
       clearTimeout(timer);
       delete clickTimers[key];
     }
-    openPreview(entry);
+    if (textPreviewable(entry)) openTextPreview(entry);
+    else openPreview(entry);
   }
 
   function isImage(name: string): boolean {
@@ -426,8 +461,12 @@
     return classifyFile(name) === 'audio';
   }
 
-  function previewable(entry: ShareEntry): boolean {
+  function mediaPreviewable(entry: ShareEntry): boolean {
     return !entry.is_dir && (entry.has_preview || isImage(entry.name) || isVideo(entry.name));
+  }
+
+  function textPreviewable(entry: ShareEntry): boolean {
+    return !entry.is_dir && isTextShareFile(entry.name, entry.mime_type);
   }
 
   function asEntry(entry: ShareEntry): Entry {
@@ -445,11 +484,43 @@
   }
 
   function openPreview(entry: ShareEntry): void {
-    const items = entries.filter(previewable);
+    const items = entries.filter(mediaPreviewable);
     const key = entryKey(entry);
     const index = items.findIndex((item) => entryKey(item) === key);
     if (index < 0) return;
     preview = { items: items.map(asEntry), index };
+  }
+
+  function openTextPreview(entry: ShareEntry): void {
+    autoPreviewState = 'claimed';
+    if (entry.item_id !== undefined) {
+      textPreview = {
+        name: entry.name,
+        path: '',
+        itemId: entry.item_id,
+        downloadUrl: api.publicDownloadUrl(token, '', ticket, false, entry.item_id),
+        shareIsDir: false,
+      };
+      return;
+    }
+    const entryPath = join(path, entry.name);
+    textPreview = {
+      name: entry.name,
+      path: entryPath,
+      downloadUrl: api.publicDownloadUrl(token, entryPath, ticket),
+      shareIsDir: true,
+    };
+  }
+
+  function openSingleFileTextPreview(): void {
+    if (!data || data.is_dir) return;
+    autoPreviewState = 'claimed';
+    textPreview = {
+      name: data.name,
+      path: '',
+      downloadUrl: api.publicDownloadUrl(token, '', ticket),
+      shareIsDir: false,
+    };
   }
 
   async function download(entry?: ShareEntry): Promise<void> {
@@ -811,7 +882,7 @@
                 />
                 <div class="card-icon">
                   <FileTypeIcon name={entry.name} isDir={entry.is_dir} size={44} />
-                  {#if previewable(entry) && !thumbFailures[thumbId]}
+                  {#if mediaPreviewable(entry) && !thumbFailures[thumbId]}
                     <img
                       class="thumb"
                       src={thumbUrlFor(entry, 320)}
@@ -830,6 +901,17 @@
                       onclick={(event) => {
                         event.stopPropagation();
                         openPreview(entry);
+                      }}><Icon name="eye" size={16} /></button
+                    >
+                  {:else if textPreviewable(entry)}
+                    <button
+                      type="button"
+                      class="preview-button"
+                      aria-label={t($language, '预览')}
+                      title={t($language, '预览')}
+                      onclick={(event) => {
+                        event.stopPropagation();
+                        openTextPreview(entry);
                       }}><Icon name="eye" size={16} /></button
                     >
                   {:else if !entry.is_dir && isAudio(entry.name)}
@@ -884,13 +966,22 @@
                 <FileTypeIcon name={entry.name} isDir={entry.is_dir} size={22} />
                 <span class="entry-name" title={entry.name}>{entry.name}</span>
                 <span class="entry-size">{entry.is_dir ? '—' : formatSize(entry.size)}</span>
-                {#if previewable(entry)}
+                {#if mediaPreviewable(entry)}
                   <button
                     type="button"
                     class="text-button"
                     onclick={(event) => {
                       event.stopPropagation();
                       openPreview(entry);
+                    }}>{t($language, '预览')}</button
+                  >
+                {:else if textPreviewable(entry)}
+                  <button
+                    type="button"
+                    class="text-button"
+                    onclick={(event) => {
+                      event.stopPropagation();
+                      openTextPreview(entry);
                     }}>{t($language, '预览')}</button
                   >
                 {:else if !entry.is_dir && isAudio(entry.name)}
@@ -950,12 +1041,19 @@
             <FileTypeIcon name={data.name} size={42} />
           {/if}
           <p>{data.size !== undefined ? formatSize(data.size) : ''}</p>
-          <button
-            type="button"
-            class="download"
-            onclick={() => void download()}
-            >{t($language, '下载文件')}</button
-          >
+          <div class="file-actions">
+            {#if isTextShareFile(data.name, data.mime_type)}
+              <button type="button" class="download secondary" onclick={openSingleFileTextPreview}
+                >{t($language, '预览')}</button
+              >
+            {/if}
+            <button
+              type="button"
+              class="download"
+              onclick={() => void download()}
+              >{t($language, '下载文件')}</button
+            >
+          </div>
         </div>
       {/if}
 
@@ -1000,6 +1098,19 @@
     {/if}
   </section>
 </main>
+
+{#if textPreview}
+  <ShareTextPreview
+    token={token}
+    path={textPreview.path}
+    name={textPreview.name}
+    {ticket}
+    itemId={textPreview.itemId}
+    downloadUrl={textPreview.downloadUrl}
+    shareIsDir={textPreview.shareIsDir}
+    onClose={() => (textPreview = null)}
+  />
+{/if}
 
 {#if preview}
   <PreviewModal
@@ -1389,6 +1500,19 @@
     gap: 10px;
     padding: 32px;
     color: var(--text-2);
+  }
+
+  .file-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+  }
+
+  .download.secondary {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
   }
 
   .upload-queue {

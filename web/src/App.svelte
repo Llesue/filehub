@@ -82,6 +82,7 @@
   import { applyTheme, resolveTheme, type Theme, type ThemePreference } from './lib/theme';
   import { classifyFile, isRasterImageName as isRasterImage } from './lib/fileKind';
   import { avatarColor, avatarInitial } from './lib/avatar';
+  import { copyText } from './lib/clipboard';
 
   let theme = $state<Theme>('light');
   type SortField = 'name' | 'size' | 'modified';
@@ -260,6 +261,7 @@
   let editorAutoDockPending = $state(false);
   let editorOutlineOpen = $state(true);
   let editorActiveHeadingId = $state<string | null>(null);
+  let editorOutlineList = $state<HTMLElement | null>(null);
   let editorCursorLine = $state(0);
   let editorGotoLine = $state<{ line: number; token: number } | null>(null);
   let editorGotoToken = 0;
@@ -495,6 +497,34 @@
   });
 
   $effect(() => {
+    const active = editorActiveHeadingId;
+    const list = editorOutlineList;
+    const outlineCount = editorOutline.length;
+    void outlineCount;
+    if (!editorOpen || !editorDocked || !editorOutlineOpen || !active || !list) return;
+    const item = Array.from(
+      list.querySelectorAll<HTMLElement>('.editor-outline-item'),
+    ).find((element) => element.dataset.headingId === active);
+    if (!item) return;
+    const itemRect = item.getBoundingClientRect();
+    const listRect = list.getBoundingClientRect();
+    const margin = 24;
+    let nextTop = list.scrollTop;
+    if (itemRect.top < listRect.top + margin) {
+      nextTop += itemRect.top - (listRect.top + margin);
+    } else if (itemRect.bottom > listRect.bottom - margin) {
+      nextTop += itemRect.bottom - (listRect.bottom - margin);
+    } else {
+      return;
+    }
+    const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
+    list.scrollTo({
+      top: Math.min(maxTop, Math.max(0, nextTop)),
+      behavior: 'smooth',
+    });
+  });
+
+  $effect(() => {
     if (!editorOpen || !editorAutoDockPending || !editorPreview) return;
     const element = previewElement;
     if (!element) return;
@@ -511,13 +541,17 @@
       if (pre.classList.contains('code-block')) continue;
       const code = pre.querySelector('code');
       if (!code) continue;
+      const wrapper = document.createElement('div');
+      wrapper.className = 'code-block-wrap';
+      pre.parentNode?.insertBefore(wrapper, pre);
+      wrapper.appendChild(pre);
       pre.classList.add('code-block');
       const copy = document.createElement('button');
       copy.type = 'button';
       copy.className = 'code-copy';
       copy.textContent = t($language, '复制');
       copy.setAttribute('aria-label', t($language, '复制代码'));
-      pre.appendChild(copy);
+      wrapper.appendChild(copy);
       const lines = (code.textContent ?? '').replace(/\n$/, '').split('\n').length;
       if (lines > 0) {
         const gutter = document.createElement('span');
@@ -528,20 +562,18 @@
           item.textContent = String(line);
           gutter.appendChild(item);
         }
-        pre.appendChild(gutter);
+        wrapper.appendChild(gutter);
       }
     }
   }
 
   async function copyMarkdownCode(button: HTMLButtonElement): Promise<void> {
-    const text = button.closest('pre')?.querySelector('code')?.textContent ?? '';
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
-      await navigator.clipboard.writeText(text);
-      button.textContent = t($language, '已复制');
-    } catch {
-      button.textContent = t($language, '复制失败');
-    }
+    const text =
+      button.closest('.code-block-wrap')?.querySelector('code')?.textContent ??
+      button.closest('pre')?.querySelector('code')?.textContent ??
+      '';
+    const copied = await copyText(text, { silent: true });
+    button.textContent = t($language, copied ? '已复制' : '复制失败');
     window.setTimeout(() => {
       if (button.isConnected) button.textContent = t($language, '复制');
     }, 1500);
@@ -7710,12 +7742,17 @@
               {#if editorOutline.length === 0}
                 <p class="editor-outline-empty">{t($language, '暂无标题')}</p>
               {:else}
-                <nav class="editor-outline-list" aria-label={t($language, '大纲')}>
+                <nav
+                  class="editor-outline-list"
+                  aria-label={t($language, '大纲')}
+                  bind:this={editorOutlineList}
+                >
                   {#each editorOutline as heading (heading.id)}
                     <button
                       type="button"
                       class="editor-outline-item"
                       class:active={editorActiveHeadingId === heading.id}
+                      data-heading-id={heading.id}
                       style={`padding-left:${12 + (heading.level - 1) * 12}px`}
                       title={heading.text}
                       onclick={() => jumpToEditorHeading(heading)}
@@ -9075,6 +9112,7 @@
 
   .editor-outline-item {
     display: block;
+    flex: 0 0 auto;
     width: 100%;
     overflow: hidden;
     padding: 5px 12px;
@@ -9162,8 +9200,13 @@
     padding: 12px;
   }
 
-  .markdown-preview :global(pre.code-block) {
+  .markdown-preview :global(.code-block-wrap) {
     position: relative;
+    margin: 0 0 14px;
+  }
+
+  .markdown-preview :global(pre.code-block) {
+    margin: 0;
     padding: 12px 44px 12px 48px;
     font-size: var(--fs-13);
     line-height: 1.55;
@@ -9181,10 +9224,11 @@
     display: flex;
     width: 36px;
     flex-direction: column;
+    background: var(--surface-2);
     color: var(--text-3);
     font-family: var(--font-mono);
-    font-size: inherit;
-    line-height: inherit;
+    font-size: var(--fs-13);
+    line-height: 1.55;
     text-align: right;
     user-select: none;
     pointer-events: none;

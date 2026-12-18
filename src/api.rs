@@ -222,6 +222,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/public/shares/{token}/download",
             get(crate::shares::download),
         )
+        .route(
+            "/public/shares/{token}/text",
+            get(crate::shares::text_preview),
+        )
         .route("/public/shares/{token}/rtc", get(crate::shares::rtc))
         .route("/public/shares/{token}/upload", post(crate::shares::upload))
         .route("/public/shares/{token}/thumb", get(crate::shares::thumb))

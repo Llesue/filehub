@@ -1250,6 +1250,14 @@ const en: Record<string, string> = {
   '有未保存修改，确定离开？': 'You have unsaved changes. Leave anyway?',
   离开: 'Leave',
   切换: 'Switch',
+  '部分字符无法解码': 'Some characters could not be decoded',
+  '请下载文件后查看。': 'Download the file to view it.',
+  '该文件不是文本文件': 'This file is not a text file',
+  '需要重新解锁': 'Unlock required',
+  '分享密码已失效，请关闭后重新输入密码。':
+    'The share password expired; close and enter it again.',
+  '可以在分享页面下载查看。': 'You can download the file from the share page.',
+  '文件不存在或已被移除': 'File not found or removed',
 };
 
 export function t(lang: Lang, key: string, vars?: Record<string, string | number>): string {

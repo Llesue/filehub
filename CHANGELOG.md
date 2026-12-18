@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.4.3 - 2026-12-18
+
+### Added
+
+- Public share pages preview text and Markdown files in a read-only reader, with encoding detection, Markdown rendering and safe relative-link handling.
+- Text files in directory and collection shares show a preview action in grid and list views.
+- Single-file text shares open the preview directly after loading metadata, including after unlocking a password-protected share.
+
+### Fixed
+
+- Docked Markdown editor outline items keep their natural height and scroll instead of being compressed and overlapping when a document has many headings.
+- Docked Markdown editor outline follows the active heading, scrolling itself as the preview or cursor moves.
+- Markdown preview code blocks keep their copy button fixed while scrolling horizontally, and copying falls back to the legacy clipboard path when the browser Clipboard API is unavailable.
+
 ## v0.4.2 - 2026-12-17
 
 ### Changed

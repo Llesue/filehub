@@ -420,6 +420,15 @@ export interface ShareMeta {
   next_cursor?: string | null;
 }
 
+export interface ShareTextPreview {
+  content: string;
+  encoding: string;
+  bom: boolean;
+  lossy: boolean;
+  size: number;
+  truncated: boolean;
+}
+
 export interface FileProperties {
   name: string;
   path: string;
@@ -1101,6 +1110,25 @@ export const api = {
     });
     if (!response.ok) throw await apiErrorFromResponse(response);
     return (await response.json()) as ShareMeta;
+  },
+
+  async publicText(
+    token: string,
+    path: string,
+    ticket?: string,
+    item?: number,
+    signal?: AbortSignal,
+  ): Promise<ShareTextPreview> {
+    const query = new URLSearchParams({ path });
+    if (item !== undefined) query.set('item', String(item));
+    const headers = new Headers({ Accept: 'application/json' });
+    if (ticket) headers.set('X-Share-Ticket', ticket);
+    const response = await fetch(
+      `${BASE}/public/shares/${encodeURIComponent(token)}/text?${query.toString()}`,
+      { headers, credentials: 'include', signal },
+    );
+    if (!response.ok) throw await apiErrorFromResponse(response);
+    return (await response.json()) as ShareTextPreview;
   },
 
   async unlockShare(

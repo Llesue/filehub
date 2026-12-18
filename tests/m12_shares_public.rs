@@ -1096,3 +1096,217 @@ async fn expired_share_is_persisted_as_revoked() {
     .await;
     assert_eq!(meta.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn public_share_text_preview_supports_directory_binary_hidden_and_limits() {
+    let app = setup_app().await;
+    std::fs::write(app.home.join("pub/gbk.txt"), [0xD6, 0xD0, 0xCE, 0xC4]).unwrap();
+    std::fs::write(
+        app.home.join("pub/large.txt"),
+        vec![b'a'; 2 * 1024 * 1024 + 1],
+    )
+    .unwrap();
+    let token = create_share(&app, "pub", true, None).await;
+
+    let response = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}/text?path=a.txt"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let body = json_body(response).await;
+    assert_eq!(body["content"], "alpha");
+    assert_eq!(body["encoding"], "utf-8");
+    assert_eq!(body["size"], 5);
+    assert_eq!(body["truncated"], false);
+
+    let gbk = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}/text?path=gbk.txt"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(gbk.status(), StatusCode::OK);
+    let gbk = json_body(gbk).await;
+    assert_eq!(gbk["content"], "中文");
+    assert!(gbk["encoding"].as_str().unwrap().starts_with("gbk"));
+
+    let binary = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}/text?path=img.png"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(binary.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        json_body(binary).await["error"]["code"],
+        "UNSUPPORTED_MEDIA"
+    );
+
+    let hidden = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}/text?path=.env"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+
+    let directory = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}/text?path="),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(directory.status(), StatusCode::NOT_FOUND);
+
+    let large = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}/text?path=large.txt"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(json_body(large).await["error"]["code"], "TOO_LARGE");
+}
+
+#[tokio::test]
+async fn public_share_text_preview_supports_collection_single_file_and_password() {
+    let app = setup_app().await;
+    let created = send_json(
+        &app.router,
+        Method::POST,
+        "/api/v1/shares",
+        Some(&app.cookie),
+        Some(&app.csrf),
+        json!({"root": app.root_id, "paths": ["pub/a.txt", "pub/img.png"]}),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let token = json_body(created).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let meta = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}"),
+        None,
+        None,
+    )
+    .await;
+    let meta = json_body(meta).await;
+    let entries = meta["entries"].as_array().unwrap();
+    let text_id = entries
+        .iter()
+        .find(|entry| entry["name"] == "a.txt")
+        .unwrap()["item_id"]
+        .as_i64()
+        .unwrap();
+    let image_id = entries
+        .iter()
+        .find(|entry| entry["name"] == "img.png")
+        .unwrap()["item_id"]
+        .as_i64()
+        .unwrap();
+    let preview = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}/text?item={text_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert_eq!(json_body(preview).await["content"], "alpha");
+    let binary = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}/text?item={image_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(binary.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let missing = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{token}/text"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let single_token = create_share(&app, "pub/a.txt", true, None).await;
+    let single = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{single_token}/text?path="),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(single.status(), StatusCode::OK);
+    assert_eq!(json_body(single).await["content"], "alpha");
+    let extra_path = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{single_token}/text?path=other.txt"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(extra_path.status(), StatusCode::NOT_FOUND);
+
+    let locked_token = create_share(&app, "pub", true, Some("let me in")).await;
+    let denied = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{locked_token}/text?path=a.txt"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let unlock = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/api/v1/public/shares/{locked_token}/unlock"),
+        None,
+        None,
+        json!({"password": "let me in"}),
+    )
+    .await;
+    assert_eq!(unlock.status(), StatusCode::OK);
+    let ticket = json_body(unlock).await["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let allowed = send(
+        &app.router,
+        Method::GET,
+        &format!("/api/v1/public/shares/{locked_token}/text?path=a.txt"),
+        None,
+        Some(&ticket),
+    )
+    .await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(json_body(allowed).await["content"], "alpha");
+}

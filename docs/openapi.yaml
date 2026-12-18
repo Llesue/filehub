@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FileHub API
-  version: 0.4.2
+  version: 0.4.3
   description: FileHub 自托管文件管理器 API。所有业务接口前缀 /api/v1。
 servers:
   - url: /
@@ -1173,6 +1173,38 @@ paths:
         - { name: X-Share-Ticket, in: header, schema: { type: string } }
       responses:
         '200': { description: File }
+
+  /api/v1/public/shares/{token}/text:
+    get:
+      tags: [shares]
+      security: []
+      summary: 公开分享文本预览
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+        - { name: path, in: query, schema: { type: string } }
+        - { name: item, in: query, schema: { type: integer, format: int64 } }
+        - { name: ticket, in: query, schema: { type: string } }
+        - { name: X-Share-Ticket, in: header, schema: { type: string } }
+      responses:
+        '200':
+          description: 文本内容与编码信息
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [content, encoding, bom, lossy, size, truncated]
+                properties:
+                  content: { type: string }
+                  encoding: { type: string }
+                  bom: { type: boolean }
+                  lossy: { type: boolean }
+                  size: { type: integer, format: int64 }
+                  truncated: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
 
   /api/v1/public/shares/{token}/events:
     get:

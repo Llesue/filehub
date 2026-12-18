@@ -566,7 +566,11 @@ struct LoadedText {
     lossy: bool,
 }
 
-async fn read_text_limited(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, AppError> {
+async fn read_text_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+    too_large: &'static str,
+) -> Result<Vec<u8>, AppError> {
     let file = tokio::fs::File::open(path).await.map_err(fsops::io_error)?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
@@ -574,9 +578,35 @@ async fn read_text_limited(path: &std::path::Path, max_bytes: u64) -> Result<Vec
         .await
         .map_err(fsops::io_error)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(AppError::too_large("file exceeds the editor size limit"));
+        return Err(AppError::too_large(too_large));
     }
     Ok(bytes)
+}
+
+async fn read_text_limited(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, AppError> {
+    read_text_bounded(path, max_bytes, "file exceeds the editor size limit").await
+}
+
+/// Bounded read for anonymous public-share text previews. Uses the same text
+/// classification and decoding as the editor without depending on login state
+/// or per-user editor preferences.
+pub(crate) async fn read_text_preview(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, AppError> {
+    read_text_bounded(path, max_bytes, "file is too large to preview").await
+}
+
+pub(crate) async fn decode_preview_json(bytes: Vec<u8>, size: u64) -> Result<Value, AppError> {
+    let decoded = decode_for_read(bytes, None).await?;
+    Ok(json!({
+        "content": decoded.content,
+        "encoding": decoded.encoding,
+        "bom": decoded.bom,
+        "lossy": decoded.lossy,
+        "size": size,
+        "truncated": false,
+    }))
 }
 
 async fn decode_for_read(bytes: Vec<u8>, encoding: Option<String>) -> Result<LoadedText, AppError> {

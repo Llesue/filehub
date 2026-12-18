@@ -5,9 +5,10 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -25,6 +26,8 @@ use crate::pathresolver;
 use crate::state::{AppState, ShareTicket};
 
 type ShareHmac = Hmac<Sha256>;
+
+const PUBLIC_TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 fn share_token_signature(secret: &str, id: i64, nonce: i64) -> Option<String> {
     let mut mac = ShareHmac::new_from_slice(secret.as_bytes()).ok()?;
@@ -1495,6 +1498,139 @@ pub async fn unlock(
 
     let _ = headers;
     Ok(Json(json!({ "ticket": ticket, "expires_at": expires_at })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PublicTextQuery {
+    path: Option<String>,
+    ticket: Option<String>,
+    item: Option<i64>,
+}
+
+fn no_store_json(value: Value) -> Response {
+    let mut response = Json(value).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn local_text_preview(path: &Path) -> Result<Value, AppError> {
+    let metadata = tokio::fs::metadata(path).await.map_err(fsops::io_error)?;
+    if metadata.is_dir() {
+        return Err(AppError::NotFound);
+    }
+    if metadata.len() > PUBLIC_TEXT_MAX_BYTES {
+        return Err(AppError::too_large("file is too large to preview"));
+    }
+    let bytes = crate::editor::read_text_preview(path, PUBLIC_TEXT_MAX_BYTES).await?;
+    let size = bytes.len() as u64;
+    crate::editor::decode_preview_json(bytes, size).await
+}
+
+async fn remote_text_preview(
+    state: &Arc<AppState>,
+    share: &Share,
+    root: &Root,
+    remote_path: &str,
+) -> Result<Value, AppError> {
+    let Json(stat) =
+        crate::federation::proxy::stat(state, share.creator_id, root, remote_path).await?;
+    if stat.get("is_dir").and_then(Value::as_bool) == Some(true) {
+        return Err(AppError::NotFound);
+    }
+    let size = stat.get("size").and_then(Value::as_u64).unwrap_or(0);
+    if size > PUBLIC_TEXT_MAX_BYTES {
+        return Err(AppError::too_large("file is too large to preview"));
+    }
+    if size == 0 {
+        return crate::editor::decode_preview_json(Vec::new(), 0).await;
+    }
+    let mut headers = HeaderMap::new();
+    let range = format!("bytes=0-{}", PUBLIC_TEXT_MAX_BYTES.saturating_sub(1));
+    headers.insert(
+        header::RANGE,
+        HeaderValue::from_str(&range)
+            .map_err(|error| AppError::internal(anyhow::anyhow!(error)))?,
+    );
+    let response = crate::federation::proxy::download(
+        state,
+        share.creator_id,
+        root,
+        remote_path,
+        true,
+        &headers,
+    )
+    .await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AppError::internal(anyhow::anyhow!(
+            "remote text preview failed with status {status}"
+        )));
+    }
+    let mut stream = response.into_body().into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            AppError::internal(anyhow::anyhow!("remote text preview read failed: {error}"))
+        })?;
+        if bytes.len() as u64 + chunk.len() as u64 > PUBLIC_TEXT_MAX_BYTES {
+            return Err(AppError::too_large("file is too large to preview"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let length = bytes.len() as u64;
+    crate::editor::decode_preview_json(bytes, length).await
+}
+
+/// Public-share text preview. Mirrors the download authorization path but
+/// returns decoded, size-bounded text for the share page reader.
+pub async fn text_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+    Query(query): Query<PublicTextQuery>,
+) -> Result<Response, AppError> {
+    let share = load_public_share(&state, &token).await?;
+    require_ticket(&state, &share, &headers, query.ticket.as_deref())?;
+    check_public_rate(&state, &share, &headers)?;
+
+    if share.kind == "collection" {
+        let item_id = query.item.ok_or(AppError::NotFound)?;
+        let item = state
+            .db
+            .share_item(share.id, item_id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or(AppError::NotFound)?;
+        if item.is_dir {
+            return Err(AppError::NotFound);
+        }
+        let resolved = resolve_share_item(&state, &share, &item).await?;
+        let value = local_text_preview(&resolved.absolute).await?;
+        return Ok(no_store_json(value));
+    }
+
+    let path = query.path.unwrap_or_default();
+    ensure_public_path(&share, &path)?;
+    if let Some((root, base)) = remote_share_source(&state, &share).await? {
+        let remote_path = share_remote_path(&base, &path)?;
+        let value = remote_text_preview(&state, &share, &root, &remote_path).await?;
+        return Ok(no_store_json(value));
+    }
+    let resolved = if share.is_dir {
+        resolve_share_path(&state, &share, &path).await?
+    } else {
+        if !path.is_empty() {
+            return Err(AppError::NotFound);
+        }
+        resolve_local_share_file(&state, &share).await?
+    };
+    if resolved.absolute.is_dir() {
+        return Err(AppError::NotFound);
+    }
+    let value = local_text_preview(&resolved.absolute).await?;
+    Ok(no_store_json(value))
 }
 
 pub async fn download(
