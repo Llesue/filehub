@@ -112,6 +112,7 @@
   --modal-md: 600px;
   --modal-lg: 860px;
   --modal-padding: 20px;
+  --z-popover: 60;
   --z-modal: 80;
   --z-modal-nested: 95;
   --z-confirm: 100;

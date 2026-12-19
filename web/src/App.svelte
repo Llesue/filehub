@@ -8315,7 +8315,7 @@
     position: absolute;
     top: calc(100% + 4px);
     right: 0;
-    z-index: 40;
+    z-index: var(--z-popover);
     display: grid;
     min-width: 140px;
     padding: 4px;

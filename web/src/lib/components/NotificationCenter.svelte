@@ -124,7 +124,7 @@
     position: absolute;
     top: calc(100% + 10px);
     right: 0;
-    z-index: 40;
+    z-index: var(--z-popover);
     width: min(340px, calc(100vw - 32px));
     max-height: 420px;
     overflow: hidden;

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.5 - 2026-12-19
+
+### Fixed
+
+- The notification center and sort popovers stay above a docked text editor instead of being covered by it.
+
 ## v0.4.4 - 2026-12-18
 
 ### Fixed
