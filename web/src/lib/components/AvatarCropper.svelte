@@ -136,6 +136,10 @@
 <style>
   .crop-overlay {
     position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 85;
     display: grid;
@@ -185,6 +189,12 @@
     overflow: hidden;
     border-radius: 50%;
     background: var(--surface-2);
+  }
+
+  @supports not (aspect-ratio: 1) {
+    .crop-stage {
+      height: min(calc(100vw - 88px), 400px);
+    }
   }
 
   canvas {

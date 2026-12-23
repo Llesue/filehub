@@ -512,6 +512,10 @@
 
   .transfer-thumb-bg {
     position: absolute;
+    top: -8px;
+    right: -8px;
+    bottom: -8px;
+    left: -8px;
     inset: -8px;
     background-position: center;
     background-size: cover;

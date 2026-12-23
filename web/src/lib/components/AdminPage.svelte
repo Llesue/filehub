@@ -2253,8 +2253,10 @@
   .settings-warning {
     margin: 0;
     padding: 8px 10px;
+    border: 1px solid var(--danger);
     border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
     border-radius: var(--radius-sm);
+    background: var(--surface-2);
     background: color-mix(in srgb, var(--danger) 8%, var(--surface));
     color: var(--danger);
     font-size: var(--fs-12);
@@ -2324,6 +2326,7 @@
   }
 
   .restart-button {
+    border-color: var(--danger);
     border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
     color: var(--danger);
   }

@@ -149,6 +149,7 @@ button:focus-visible .pencil-hint {
 }
 
 .ui-button--danger {
+  border-color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
   color: var(--danger);
 }
@@ -276,6 +277,10 @@ button:focus-visible .pencil-hint {
 .ui-switch input {
   position: absolute;
   z-index: 1;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   width: 100%;
   height: 100%;
@@ -323,12 +328,12 @@ button:focus-visible .pencil-hint {
   outline-offset: 2px;
 }
 
-.ui-switch:has(input:disabled) {
-  opacity: 0.4;
+.ui-switch input:disabled {
+  cursor: not-allowed;
 }
 
-.ui-switch:has(input:disabled) input {
-  cursor: not-allowed;
+.ui-switch input:disabled + .ui-switch-track {
+  opacity: 0.4;
 }
 
 .ui-switch-row {
@@ -514,6 +519,10 @@ button:focus-visible .pencil-hint {
 .ui-dialog-overlay {
   position: fixed;
   z-index: var(--z-modal);
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   display: grid;
   padding: 24px;
@@ -569,6 +578,7 @@ button:focus-visible .pencil-hint {
 
   .ui-dialog {
     width: 100%;
+    max-height: 88vh;
     max-height: 88dvh;
     border-radius: 16px 16px 0 0;
     padding-bottom: max(20px, env(safe-area-inset-bottom, 20px));
@@ -644,6 +654,7 @@ button:focus-visible .pencil-hint {
 .quota-dialog,
 .account-dialog,
 .ui-dialog {
+  max-height: min(85vh, 720px);
   max-height: min(85dvh, 720px);
   overflow-y: auto;
 }
@@ -686,6 +697,7 @@ button:focus-visible .pencil-hint {
   .qr-dialog,
   .ui-dialog {
     width: 100%;
+    max-height: 88vh;
     max-height: 88dvh;
     border-radius: 16px 16px 0 0;
     padding-bottom: max(20px, env(safe-area-inset-bottom, 20px));

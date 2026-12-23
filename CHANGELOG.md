@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.0 - 2026-12-23
+
+FileHub has reached its expected goals. Starting with 1.0.0 it exits the frequent-update phase and moves to stable maintenance; issues and suggestions are still welcome.
+
+### Fixed
+
+- Custom brand icons stay within their 24px/32px containers on older Chromium/Edge browsers, and login, share and full-screen layouts fall back to `100vh` when `100dvh` is unavailable.
+- Older browser compatibility: unsupported `replaceAll`/`Array.at` calls and `:has()` selectors were removed; `color-mix()`, `inset`, `aspect-ratio`, backdrop blur and `ResizeObserver` gained fallbacks; rounded favicon rendering no longer depends on `CanvasRenderingContext2D.roundRect()`.
+
 ## v0.4.5 - 2026-12-19
 
 ### Fixed

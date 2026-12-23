@@ -73,7 +73,7 @@ function joinPath(base: string, name: string): string {
 
 function normalizedRelative(candidate: UploadCandidate): string {
   const raw = candidate.relativePath || candidate.file.webkitRelativePath || candidate.file.name;
-  return raw.replaceAll('\\', '/').replace(/^\/+/, '');
+  return raw.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
 function abortError(): DOMException {
@@ -196,7 +196,7 @@ class UploadManager {
         },
       ];
       this.fileOf.set(fingerprint, candidate.file);
-      this.schedulePreview(this.items.at(-1)?.id ?? '', candidate.file);
+      this.schedulePreview(this.items[this.items.length - 1]?.id ?? '', candidate.file);
     }
     this.pump();
   }

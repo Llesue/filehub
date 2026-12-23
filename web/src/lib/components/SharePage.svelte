@@ -1138,6 +1138,7 @@
 <style>
   .share-shell {
     display: grid;
+    min-height: 100vh;
     min-height: 100dvh;
     place-items: center;
     padding: 24px;
@@ -1166,14 +1167,23 @@
   }
 
   .brand-mark img {
+    position: absolute;
+    top: 0;
+    left: 0;
+    display: block;
     width: 100%;
     height: 100%;
+    max-width: 100%;
+    max-height: 100%;
     border-radius: inherit;
     object-fit: cover;
   }
 
   .brand-mark {
     display: grid;
+    position: relative;
+    flex: 0 0 auto;
+    overflow: hidden;
     width: 24px;
     height: 24px;
     place-items: center;
@@ -1182,6 +1192,7 @@
     color: var(--on-accent);
     font-size: var(--fs-14);
   }
+
 
   .brand-mark.has-icon {
     background: transparent;
@@ -1412,8 +1423,18 @@
     background: var(--surface-2);
   }
 
+  @supports not (aspect-ratio: 4 / 3) {
+    .card-icon {
+      min-height: 112px;
+    }
+  }
+
   .thumb {
     position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     width: 100%;
     height: 100%;

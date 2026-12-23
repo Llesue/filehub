@@ -297,6 +297,10 @@
 <style>
   .qr-overlay {
     position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: var(--z-modal);
     display: grid;
@@ -310,6 +314,7 @@
   .qr-dialog {
     display: flex;
     width: min(420px, 100%);
+    max-height: min(88vh, 820px);
     max-height: min(88dvh, 820px);
     flex-direction: column;
     gap: 14px;

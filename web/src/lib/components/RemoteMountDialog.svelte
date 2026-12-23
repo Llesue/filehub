@@ -923,13 +923,16 @@
     .dialog {
       display: flex;
       width: 100%;
+      height: 100vh;
       height: 100dvh;
+      max-height: 100vh;
       max-height: 100dvh;
       flex-direction: column;
       border-radius: 0;
       padding: 14px;
     }
     .dialog > footer { margin-top: auto; }
+    .dialog.small { width: 100%; height: auto; max-height: 100vh; border-radius: 0; }
     .dialog.small { width: 100%; height: auto; max-height: 100dvh; border-radius: 0; }
     header h2 { font-size: var(--fs-18); }
     .group-name { font-size: var(--fs-15); }

@@ -52,6 +52,28 @@ export async function loadBranding(): Promise<void> {
 
 let faviconGeneration = 0;
 
+function roundedRectPath(
+  context: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+): void {
+  context.beginPath();
+  if (typeof context.roundRect === 'function') {
+    context.roundRect(x, y, width, height, radius);
+    return;
+  }
+  const r = Math.min(radius, width / 2, height / 2);
+  context.moveTo(x + r, y);
+  context.arcTo(x + width, y, x + width, y + height, r);
+  context.arcTo(x + width, y + height, x, y + height, r);
+  context.arcTo(x, y + height, x, y, r);
+  context.arcTo(x, y, x + width, y, r);
+  context.closePath();
+}
+
 async function applyFavicon(iconUrl: string | null): Promise<void> {
   const generation = ++faviconGeneration;
   let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
@@ -80,8 +102,7 @@ async function applyFavicon(iconUrl: string | null): Promise<void> {
     const context = canvas.getContext('2d');
     if (!context) return;
 
-    context.beginPath();
-    context.roundRect(0, 0, size, size, size * 0.16);
+    roundedRectPath(context, 0, 0, size, size, size * 0.16);
     context.clip();
     const scale = Math.max(size / image.naturalWidth, size / image.naturalHeight);
     const width = image.naturalWidth * scale;

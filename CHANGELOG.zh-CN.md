@@ -1,5 +1,14 @@
 # 更新日志
 
+## v1.0.0 - 2026-12-23
+
+FileHub 已经达到预期目标。从 1.0.0 开始退出频繁更新模式，进入稳定维护阶段；仍然欢迎继续提 issue 和建议。
+
+### 修复
+
+- 旧版 Chromium/Edge 下自定义品牌图标不再撑破 24px/32px 容器；登录、分享和全屏布局在浏览器不支持 `100dvh` 时回退到 `100vh`。
+- 移除对旧浏览器不兼容的 `replaceAll`/`Array.at` 调用和 `:has()` 选择器；为 `color-mix()`、`inset`、`aspect-ratio`、背景模糊和 `ResizeObserver` 补充降级；圆角 favicon 渲染不再依赖 `CanvasRenderingContext2D.roundRect()`。
+
 ## v0.4.5 - 2026-12-19
 
 ### 修复

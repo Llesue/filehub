@@ -424,10 +424,19 @@
       lastHeight = height;
       lastFrameWidth = nextFrameWidth;
     };
-    const observer = new ResizeObserver(() => {
+    const scheduleApply = () => {
       if (scheduled) cancelAnimationFrame(scheduled);
       scheduled = requestAnimationFrame(apply);
-    });
+    };
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', scheduleApply);
+      scheduleApply();
+      return () => {
+        window.removeEventListener('resize', scheduleApply);
+        if (scheduled) cancelAnimationFrame(scheduled);
+      };
+    }
+    const observer = new ResizeObserver(scheduleApply);
     observer.observe(stage);
     return () => {
       observer.disconnect();
@@ -2214,6 +2223,10 @@
 
   .lightbox {
     position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 80;
     display: flex;
@@ -2326,6 +2339,10 @@
 
   .panorama-shell {
     position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 1;
   }
@@ -2361,6 +2378,10 @@
 
   .lightbox-stage .preview-tile-canvas {
     position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 3;
     width: 100%;
@@ -2471,6 +2492,10 @@
      static img, so the compositor can flash a blur-only frame mid-fade. */
   .preview-frame .preview-blur {
     position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     display: block;
     width: 100%;
@@ -2515,6 +2540,10 @@
 
   .preview-frame .preview-original {
     position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 2;
     display: block;

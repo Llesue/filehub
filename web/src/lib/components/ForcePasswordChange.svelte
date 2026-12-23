@@ -134,6 +134,9 @@
 
   .brand-mark {
     display: grid;
+    position: relative;
+    flex: 0 0 auto;
+    overflow: hidden;
     width: 32px;
     height: 32px;
     place-items: center;
@@ -143,10 +146,21 @@
     font-weight: 700;
   }
 
+
+  .brand-mark.has-icon {
+    background: transparent;
+  }
+
   .brand-mark img {
+    position: absolute;
+    top: 0;
+    left: 0;
+    display: block;
     width: 100%;
     height: 100%;
-    border-radius: 9px;
+    max-width: 100%;
+    max-height: 100%;
+    border-radius: inherit;
     object-fit: cover;
   }
 

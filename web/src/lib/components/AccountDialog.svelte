@@ -65,6 +65,10 @@
 <style>
   .account-overlay {
     position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 70;
     display: flex;
@@ -180,6 +184,7 @@
 
     .account-dialog {
       width: min(300px, 100%);
+      max-height: calc(100vh - 72px);
       max-height: calc(100dvh - 72px);
       overflow-y: auto;
     }

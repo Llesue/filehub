@@ -117,6 +117,8 @@
   --z-modal-nested: 95;
   --z-confirm: 100;
   --z-picker: 110;
+  --editor-active-line-bg: rgba(32, 33, 36, 0.05);
+  --editor-selection-bg: rgba(26, 115, 232, 0.24);
 }
 
 :root[data-theme='dark'] {
@@ -157,4 +159,14 @@
   --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.5);
   --switch-off: #5f6368;
   --switch-thumb-color: #e8eaed;
+  --editor-active-line-bg: rgba(232, 234, 237, 0.05);
+  --editor-selection-bg: rgba(138, 180, 248, 0.24);
+}
+
+@supports (background: color-mix(in srgb, red 50%, blue)) {
+  :root,
+  :root[data-theme='dark'] {
+    --editor-active-line-bg: color-mix(in srgb, var(--text) 5%, transparent);
+    --editor-selection-bg: color-mix(in srgb, var(--accent) 24%, transparent);
+  }
 }

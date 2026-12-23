@@ -270,6 +270,7 @@
   }
 
   .root-menu button[aria-selected='true'] {
+    background: var(--accent-soft);
     background: color-mix(in srgb, var(--accent) 16%, transparent);
   }
 

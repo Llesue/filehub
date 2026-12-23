@@ -391,14 +391,23 @@
   $effect(() => {
     if (!expanded || !stripEl) return;
     let scheduled = 0;
-    const observer = new ResizeObserver(() => {
+    const scheduleMeasure = () => {
       if (scheduled) cancelAnimationFrame(scheduled);
       scheduled = requestAnimationFrame(() => {
         scheduled = 0;
         centerSelected(selected, false);
         updateWindow();
       });
-    });
+    };
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', scheduleMeasure);
+      scheduleMeasure();
+      return () => {
+        window.removeEventListener('resize', scheduleMeasure);
+        if (scheduled) cancelAnimationFrame(scheduled);
+      };
+    }
+    const observer = new ResizeObserver(scheduleMeasure);
     observer.observe(stripEl);
     return () => {
       observer.disconnect();
@@ -499,6 +508,10 @@
 <style>
   .filmstrip-root {
     position: fixed;
+    top: auto;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: auto 0 0 0;
     z-index: var(--z-modal-nested);
     height: 0;
@@ -561,8 +574,13 @@
     padding: 3px;
     border: 0;
     border-radius: 10px;
+    background: rgba(17, 20, 24, 0.74);
     background: color-mix(in srgb, var(--terminal-bg) 74%, transparent);
+    -webkit-backdrop-filter: blur(18px) saturate(0.9);
     backdrop-filter: blur(18px) saturate(0.9);
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.14),
+      var(--shadow-2);
     box-shadow:
       inset 0 0 0 1px color-mix(in srgb, var(--lightbox-fg) 14%, transparent),
       var(--shadow-2);
@@ -573,6 +591,7 @@
     transition:
       opacity var(--motion-base) var(--ease),
       transform var(--motion-slow) var(--ease);
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
   }
 
@@ -608,6 +627,7 @@
     padding: 0;
     border: 0;
     border-radius: 4px;
+    background: rgba(255, 255, 255, 0.05);
     background: color-mix(in srgb, var(--lightbox-fg) 5%, transparent);
     color: var(--lightbox-fg);
     overflow: hidden;
@@ -618,11 +638,14 @@
   }
 
   .thumb:hover {
+    background: rgba(255, 255, 255, 0.12);
     background: color-mix(in srgb, var(--lightbox-fg) 12%, transparent);
   }
 
   .thumb.current {
+    background: rgba(255, 255, 255, 0.13);
     background: color-mix(in srgb, var(--lightbox-fg) 13%, transparent);
+    box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.82);
     box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--lightbox-fg) 82%, transparent);
   }
 
@@ -653,6 +676,7 @@
     flex: 0 0 5.5ch;
     padding: 0 6px 0 4px;
     text-align: center;
+    color: rgba(255, 255, 255, 0.62);
     color: color-mix(in srgb, var(--lightbox-fg) 62%, transparent);
     font-size: var(--fs-11);
     font-variant-numeric: tabular-nums;

@@ -1264,7 +1264,7 @@ export function t(lang: Lang, key: string, vars?: Record<string, string | number
   let value = lang === 'en' ? (en[key] ?? key) : key;
   if (vars) {
     for (const [name, replacement] of Object.entries(vars)) {
-      value = value.replaceAll(`{${name}}`, String(replacement));
+      value = value.split(`{${name}}`).join(String(replacement));
     }
   }
   return value;

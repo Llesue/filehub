@@ -136,6 +136,7 @@
 <style>
   .auth-shell {
     display: grid;
+    min-height: 100vh;
     min-height: 100dvh;
     place-items: center;
     padding: 24px;
@@ -160,14 +161,23 @@
   }
 
   .brand-mark img {
+    position: absolute;
+    top: 0;
+    left: 0;
+    display: block;
     width: 100%;
     height: 100%;
+    max-width: 100%;
+    max-height: 100%;
     border-radius: inherit;
     object-fit: cover;
   }
 
   .brand-mark {
     display: grid;
+    position: relative;
+    flex: 0 0 auto;
+    overflow: hidden;
     width: 24px;
     height: 24px;
     place-items: center;
@@ -177,6 +187,7 @@
     font-size: var(--fs-14);
     font-weight: 600;
   }
+
 
   .brand-mark.has-icon {
     background: transparent;

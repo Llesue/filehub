@@ -176,13 +176,13 @@
               color: 'var(--text-2)',
             },
             '.cm-activeLine': {
-              backgroundColor: 'color-mix(in srgb, var(--text) 5%, transparent)',
+              backgroundColor: 'var(--editor-active-line-bg)',
             },
             '.cm-activeLineGutter': { backgroundColor: 'transparent' },
             '&.cm-focused': { outline: 'none' },
             '.cm-cursor': { borderLeftColor: 'var(--text)' },
             '.cm-selectionBackground, ::selection': {
-              backgroundColor: 'color-mix(in srgb, var(--accent) 24%, transparent) !important',
+              backgroundColor: 'var(--editor-selection-bg) !important',
             },
           }),
         ];
@@ -286,6 +286,10 @@
 
   .code-fallback {
     position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     width: 100%;
     height: 100%;

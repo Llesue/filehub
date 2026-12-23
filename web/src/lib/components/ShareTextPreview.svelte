@@ -271,6 +271,10 @@
 <style>
   .share-reader-overlay {
     position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 70;
     display: grid;
@@ -282,6 +286,7 @@
   .share-reader {
     display: flex;
     width: min(960px, 100%);
+    height: min(88vh, 900px);
     height: min(88dvh, 900px);
     flex-direction: column;
     overflow: hidden;
@@ -521,6 +526,7 @@
     padding: 10px 12px;
     border-left: 3px solid var(--callout-color);
     border-radius: var(--radius-sm);
+    background: var(--surface-2);
     background: color-mix(in srgb, var(--callout-color) 9%, var(--surface));
   }
 
@@ -558,6 +564,7 @@
   .reader-markdown :global(mark) {
     padding: 0 2px;
     border-radius: 2px;
+    background: rgba(255, 213, 79, 0.4);
     background: color-mix(in srgb, var(--warning) 32%, transparent);
     color: inherit;
   }
@@ -569,6 +576,7 @@
 
     .share-reader {
       width: 100%;
+      height: 100vh;
       height: 100dvh;
       border: 0;
       border-radius: 0;

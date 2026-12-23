@@ -3982,9 +3982,14 @@
   $effect(() => {
     const element = pathBarEl;
     if (!element) return;
-    const observer = new ResizeObserver(() => recomputePathCollapse());
-    observer.observe(element);
+    const update = () => recomputePathCollapse();
     recomputePathCollapse();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
     return () => observer.disconnect();
   });
 
@@ -4300,12 +4305,12 @@
       items[(index - 1 + items.length) % items.length]?.focus();
     } else if (event.key === 'Home') {
       event.preventDefault();
-      items.at(0)?.focus();
+      items[0]?.focus();
     } else if (event.key === 'End') {
       event.preventDefault();
-      items.at(-1)?.focus();
+      items[items.length - 1]?.focus();
     } else if (event.key === 'ArrowRight') {
-      const submenu = items.at(index)?.parentElement?.querySelector('.submenu');
+      const submenu = items[index]?.parentElement?.querySelector('.submenu');
       const target = submenu?.querySelector<HTMLElement>('button');
       if (target) {
         event.preventDefault();
@@ -7833,6 +7838,7 @@
 <style>
   .boot-screen {
     display: flex;
+    min-height: 100vh;
     min-height: 100dvh;
     flex-direction: column;
     align-items: center;
@@ -7868,6 +7874,7 @@
 
   .app {
     display: flex;
+    height: 100vh;
     height: 100dvh;
     flex-direction: column;
     background: var(--surface);
@@ -7894,14 +7901,23 @@
   }
 
   .brand-mark img {
+    position: absolute;
+    top: 0;
+    left: 0;
+    display: block;
     width: 100%;
     height: 100%;
+    max-width: 100%;
+    max-height: 100%;
     border-radius: inherit;
     object-fit: cover;
   }
 
   .brand-mark {
     display: grid;
+    position: relative;
+    flex: 0 0 auto;
+    overflow: hidden;
     width: 24px;
     height: 24px;
     place-items: center;
@@ -7911,6 +7927,7 @@
     font-size: var(--fs-14);
     font-weight: 600;
   }
+
 
   .brand-mark.has-icon {
     background: transparent;
@@ -8669,6 +8686,10 @@
 
   .menu-backdrop {
     position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 54;
     border: 0;
@@ -8790,6 +8811,7 @@
       top: auto !important;
       bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important;
       width: auto;
+      max-height: 70vh;
       max-height: 70dvh;
       border-radius: 16px;
       overflow-y: auto;
@@ -8802,6 +8824,7 @@
     }
 
     .context-menu.has-submenu {
+      max-height: 70vh;
       max-height: 70dvh;
       overflow-y: auto;
     }
@@ -8959,6 +8982,10 @@
 
   .editor-overlay {
     position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 50;
     display: grid;
@@ -9086,6 +9113,10 @@
 
   .editor-body.view-hidden {
     position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     visibility: hidden;
     pointer-events: none;
@@ -9281,6 +9312,7 @@
     padding: 10px 12px;
     border-left: 3px solid var(--callout-color);
     border-radius: var(--radius-sm);
+    background: var(--surface-2);
     background: color-mix(in srgb, var(--callout-color) 9%, var(--surface));
   }
 
@@ -9318,6 +9350,7 @@
   .markdown-preview :global(mark) {
     padding: 0 2px;
     border-radius: 2px;
+    background: rgba(255, 213, 79, 0.4);
     background: color-mix(in srgb, var(--warning) 32%, transparent);
     color: inherit;
   }
@@ -9501,6 +9534,9 @@
   .empty-state {
     display: flex;
     min-height: calc(
+      100vh - var(--topbar-height) - var(--pathbar-height) - 2 * var(--content-pad)
+    );
+    min-height: calc(
       100dvh - var(--topbar-height) - var(--pathbar-height) - 2 * var(--content-pad)
     );
     flex-direction: column;
@@ -9550,6 +9586,7 @@
 
     .editor-panel {
       width: 100%;
+      height: 100vh;
       height: 100dvh;
       border-radius: 0;
     }
@@ -9600,6 +9637,10 @@
 
     .editor-outline-scrim {
       position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
       inset: 0;
       z-index: 4;
       display: block;
@@ -9620,6 +9661,10 @@
 
     .sidebar {
       position: fixed;
+      top: 0;
+      right: auto;
+      bottom: 0;
+      left: 0;
       inset: 0 auto 0 0;
       z-index: 30;
       width: 280px;
@@ -9637,6 +9682,10 @@
 
     .overlay {
       position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
       inset: 0;
       z-index: 20;
       display: block;
@@ -9769,6 +9818,10 @@
 
   .search-backdrop {
     position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
     inset: 0;
     z-index: 75;
     border: 0;
@@ -9855,6 +9908,7 @@
   }
   @media (max-width: 640px) {
     .context-menu.has-submenu {
+      max-height: 70vh;
       max-height: 70dvh;
       overflow-y: auto;
     }
