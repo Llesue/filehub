@@ -4280,6 +4280,52 @@ fn join_relative(base: &str, name: &str) -> String {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DirVersionQuery {
+    root: i64,
+    path: String,
+}
+
+/// Cheap change probe for the currently viewed directory. The client polls
+/// this while the tab is visible and reloads the listing in place when the
+/// mtime changes (for example after an SMB or rsync write).
+pub async fn dir_version(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<DirVersionQuery>,
+) -> Result<Json<Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    let root = load_root(&state, current.user.id, query.root).await?;
+    if root.is_remote() {
+        let (client, mount) =
+            crate::federation::mounts::client_for_root(&state, current.user.id, root.id).await?;
+        let stat = client
+            .stat(mount.grant_id, &query.path)
+            .await
+            .map_err(|error| error.into_app())?;
+        let mtime = stat
+            .get("modified")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .saturating_mul(1000);
+        return Ok(Json(json!({ "mtime": mtime })));
+    }
+    let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
+    let metadata = tokio::fs::metadata(&resolved.absolute)
+        .await
+        .map_err(fsops::io_error)?;
+    if !metadata.is_dir() {
+        return Err(AppError::NotFound);
+    }
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default();
+    Ok(Json(json!({ "mtime": mtime })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{aac_primer_skip, validate_upload_mtime_at};
@@ -4336,50 +4382,4 @@ mod tests {
         head[9..11].copy_from_slice(b"xx");
         assert_eq!(aac_primer_skip(&head), None);
     }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DirVersionQuery {
-    root: i64,
-    path: String,
-}
-
-/// Cheap change probe for the currently viewed directory. The client polls
-/// this while the tab is visible and reloads the listing in place when the
-/// mtime changes (for example after an SMB or rsync write).
-pub async fn dir_version(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(query): Query<DirVersionQuery>,
-) -> Result<Json<Value>, AppError> {
-    let current = auth::current_user(&state, &headers).await?;
-    let root = load_root(&state, current.user.id, query.root).await?;
-    if root.is_remote() {
-        let (client, mount) =
-            crate::federation::mounts::client_for_root(&state, current.user.id, root.id).await?;
-        let stat = client
-            .stat(mount.grant_id, &query.path)
-            .await
-            .map_err(|error| error.into_app())?;
-        let mtime = stat
-            .get("modified")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            .saturating_mul(1000);
-        return Ok(Json(json!({ "mtime": mtime })));
-    }
-    let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
-    let metadata = tokio::fs::metadata(&resolved.absolute)
-        .await
-        .map_err(fsops::io_error)?;
-    if !metadata.is_dir() {
-        return Err(AppError::NotFound);
-    }
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default();
-    Ok(Json(json!({ "mtime": mtime })))
 }

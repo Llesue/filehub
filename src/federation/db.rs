@@ -1704,70 +1704,6 @@ fn downgrade_root_downstream(
     Ok((grant_ids, share_ids))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn grants_and_tokens_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("federation.db"), 2).unwrap();
-        db.call(|connection| {
-            connection.execute(
-                "INSERT INTO users (username, password_hash, role, home_dir, created_at, updated_at) \
-                 VALUES ('u', 'x', 'admin', '/tmp', 0, 0)",
-                [],
-            )?;
-            connection.execute(
-                "INSERT INTO user_roots \
-                 (user_id, real_path, alias, read_only, sort_order, created_at, kind) \
-                 VALUES (1, '/tmp', 'root', 0, 0, 0, 'local')",
-                [],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-        let grant = db
-            .federation_create_grant(1, 1, "/tmp", "Test", "rw")
-            .await
-            .unwrap();
-        let token = db
-            .federation_create_token(1, "t", "hash", "fhfed_abc", None, &[grant])
-            .await
-            .unwrap();
-        let found = db
-            .federation_find_token("hash")
-            .await
-            .unwrap()
-            .expect("token exists");
-        assert_eq!(found.id, token);
-        assert_eq!(found.user_id, 1);
-        let grants = db.federation_token_grants(token).await.unwrap();
-        assert_eq!(grants.len(), 1);
-        assert_eq!(grants[0].id, grant);
-        assert_eq!(grants[0].mode, "rw");
-
-        assert!(db.federation_revoke_grant(grant, 1).await.unwrap());
-        assert!(db.federation_token_grants(token).await.unwrap().is_empty());
-        assert!(
-            db.federation_token_grant_ids(token)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(db.federation_revoke_token(token, 1).await.unwrap());
-        assert!(
-            db.federation_find_token("hash")
-                .await
-                .unwrap()
-                .unwrap()
-                .revoked
-        );
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct FederationActivity {
     pub op: String,
@@ -2081,5 +2017,69 @@ impl Db {
             Ok(true)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn grants_and_tokens_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("federation.db"), 2).unwrap();
+        db.call(|connection| {
+            connection.execute(
+                "INSERT INTO users (username, password_hash, role, home_dir, created_at, updated_at) \
+                 VALUES ('u', 'x', 'admin', '/tmp', 0, 0)",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO user_roots \
+                 (user_id, real_path, alias, read_only, sort_order, created_at, kind) \
+                 VALUES (1, '/tmp', 'root', 0, 0, 0, 'local')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let grant = db
+            .federation_create_grant(1, 1, "/tmp", "Test", "rw")
+            .await
+            .unwrap();
+        let token = db
+            .federation_create_token(1, "t", "hash", "fhfed_abc", None, &[grant])
+            .await
+            .unwrap();
+        let found = db
+            .federation_find_token("hash")
+            .await
+            .unwrap()
+            .expect("token exists");
+        assert_eq!(found.id, token);
+        assert_eq!(found.user_id, 1);
+        let grants = db.federation_token_grants(token).await.unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].id, grant);
+        assert_eq!(grants[0].mode, "rw");
+
+        assert!(db.federation_revoke_grant(grant, 1).await.unwrap());
+        assert!(db.federation_token_grants(token).await.unwrap().is_empty());
+        assert!(
+            db.federation_token_grant_ids(token)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.federation_revoke_token(token, 1).await.unwrap());
+        assert!(
+            db.federation_find_token("hash")
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked
+        );
     }
 }

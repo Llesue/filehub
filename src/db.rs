@@ -2515,257 +2515,6 @@ fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Db;
-
-    #[test]
-    fn name_bigrams_cover_cjk_pairs_only() {
-        assert_eq!(
-            super::name_bigrams("山西旅游"),
-            vec!["山西", "西旅", "旅游"]
-        );
-        assert!(super::name_bigrams("plain-ascii").is_empty());
-        assert_eq!(super::name_bigrams("A山B"), vec!["A山", "山B"]);
-        assert_eq!(super::name_bigrams("哈哈"), vec!["哈哈"]);
-    }
-
-    #[test]
-    fn subtree_bounds_handle_both_separators() {
-        let bounds = Db::subtree_bounds("/mnt/media");
-        assert!(bounds.contains(&("/mnt/media/".to_owned(), "/mnt/media0".to_owned())));
-        assert!(bounds.contains(&("/mnt/media\\".to_owned(), "/mnt/media]".to_owned())));
-        let windows = Db::subtree_bounds("C:\\Music");
-        assert!(windows.contains(&("C:\\Music\\".to_owned(), "C:\\Music]".to_owned())));
-        assert!(windows.contains(&("C:\\Music/".to_owned(), "C:\\Music0".to_owned())));
-        assert!(
-            Db::subtree_bounds("/mnt/media/")
-                .contains(&("/mnt/media/".to_owned(), "/mnt/media0".to_owned()))
-        );
-    }
-
-    fn test_entry(name: &str, real_path: &str, mtime: i64) -> super::IndexEntry {
-        super::IndexEntry {
-            name: name.to_owned(),
-            real_path: real_path.to_owned(),
-            is_dir: false,
-            size: 1024,
-            mtime,
-            created_at: 0,
-            mime_type: "application/pdf".to_owned(),
-            has_preview: false,
-            is_hidden: false,
-            rank: 0,
-        }
-    }
-
-    #[tokio::test]
-    async fn search_ranks_and_cursor_paginate_without_gaps() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("search.db"), 1).unwrap();
-        let root = "/data";
-        let dir_id = db.upsert_index_dir(root, 0).await.unwrap();
-        db.replace_index_entries(
-            dir_id,
-            vec![
-                test_entry("myreport.pdf", "/data/myreport.pdf", 400),
-                test_entry("annual-report.pdf", "/data/annual-report.pdf", 300),
-                test_entry("report-final.pdf", "/data/report-final.pdf", 100),
-                test_entry("report.pdf", "/data/report.pdf", 200),
-                test_entry("report", "/data/report", 500),
-            ],
-        )
-        .await
-        .unwrap();
-        db.finish_index_dir(dir_id, "ready", 5, 0, false, None)
-            .await
-            .unwrap();
-
-        let spec = super::IndexSearchSpec {
-            full_query: "report".to_owned(),
-            terms_json: r#"["report"]"#.to_owned(),
-            fts_query: Some("\"report\"".to_owned()),
-            bigram_anchor: None,
-            extra_bigrams: Vec::new(),
-        };
-        let ranges = Db::subtree_bounds(root);
-        let (first, cursor) = db
-            .search_entries_all(
-                spec.clone(),
-                ranges.clone(),
-                false,
-                2,
-                None,
-                super::IndexSearchFilters::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            first.iter().map(|entry| entry.rank).collect::<Vec<_>>(),
-            vec![0, 1]
-        );
-        assert_eq!(first[0].name, "report");
-        assert_eq!(first[1].name, "report.pdf");
-        let cursor = cursor.expect("first page should have a cursor");
-
-        let (second, cursor) = db
-            .search_entries_all(
-                spec.clone(),
-                ranges.clone(),
-                false,
-                2,
-                Some(cursor),
-                super::IndexSearchFilters::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            second.iter().map(|entry| entry.rank).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-        assert_eq!(second[0].name, "report-final.pdf");
-        assert_eq!(second[1].name, "annual-report.pdf");
-        let cursor = cursor.expect("second page should have a cursor");
-
-        let (third, next) = db
-            .search_entries_all(
-                spec,
-                ranges,
-                false,
-                2,
-                Some(cursor),
-                super::IndexSearchFilters::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            third.iter().map(|entry| entry.rank).collect::<Vec<_>>(),
-            vec![3]
-        );
-        assert_eq!(third[0].name, "myreport.pdf");
-        assert!(next.is_none());
-    }
-
-    #[tokio::test]
-    async fn search_supports_multi_term_and_short_cjk() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("search-mixed.db"), 1).unwrap();
-        let root = "/data";
-        let dir_id = db.upsert_index_dir(root, 0).await.unwrap();
-        db.replace_index_entries(
-            dir_id,
-            vec![
-                test_entry("report-2024.pdf", "/data/report-2024.pdf", 100),
-                test_entry("report-2023.pdf", "/data/report-2023.pdf", 200),
-                test_entry("报告.pdf", "/data/报告.pdf", 300),
-                test_entry("报告总结.doc", "/data/报告总结.doc", 400),
-            ],
-        )
-        .await
-        .unwrap();
-        db.finish_index_dir(dir_id, "ready", 4, 0, false, None)
-            .await
-            .unwrap();
-        let ranges = Db::subtree_bounds(root);
-
-        let multi = super::IndexSearchSpec {
-            full_query: "report 2024".to_owned(),
-            terms_json: r#"["report","2024"]"#.to_owned(),
-            fts_query: Some("\"report\" AND \"2024\"".to_owned()),
-            bigram_anchor: None,
-            extra_bigrams: Vec::new(),
-        };
-        let (entries, _) = db
-            .search_entries_all(
-                multi,
-                ranges.clone(),
-                false,
-                10,
-                None,
-                super::IndexSearchFilters::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "report-2024.pdf");
-
-        let cjk = super::IndexSearchSpec {
-            full_query: "报告".to_owned(),
-            terms_json: r#"["报告"]"#.to_owned(),
-            fts_query: None,
-            bigram_anchor: Some("报告".to_owned()),
-            extra_bigrams: Vec::new(),
-        };
-        let (entries, _) = db
-            .search_entries_all(
-                cjk,
-                ranges,
-                false,
-                10,
-                None,
-                super::IndexSearchFilters::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|entry| entry.name.contains("报告")));
-    }
-
-    #[tokio::test]
-    async fn cached_subtree_cleanup_is_batched_and_precise() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("cache.db"), 1).unwrap();
-        for path in [
-            "/data/keep",
-            "/data/del",
-            "/data/del/a",
-            "/data/del/b",
-            "/data/del/deep/c",
-            "/data/del2/x",
-            "/data/delx",
-        ] {
-            db.set_directory_size(path, "ready", 1, 1, 0, 0, None)
-                .await
-                .unwrap();
-        }
-        for path in ["/data/del", "/data/del/a", "/data/del2/x"] {
-            db.upsert_index_dir(path, 0).await.unwrap();
-        }
-
-        let mut removed = 0;
-        loop {
-            let count = db
-                .delete_cached_subtree_batch("/data/del", 2)
-                .await
-                .unwrap();
-            if count == 0 {
-                break;
-            }
-            removed += count;
-        }
-        assert!(removed >= 2);
-
-        let sizes = db
-            .directory_size_values(vec![
-                "/data/keep".to_owned(),
-                "/data/del".to_owned(),
-                "/data/del/a".to_owned(),
-                "/data/del/deep/c".to_owned(),
-                "/data/del2/x".to_owned(),
-                "/data/delx".to_owned(),
-            ])
-            .await
-            .unwrap();
-        assert!(sizes.contains_key("/data/keep"));
-        assert!(sizes.contains_key("/data/del"));
-        assert!(!sizes.contains_key("/data/del/a"));
-        assert!(!sizes.contains_key("/data/del/deep/c"));
-        assert!(sizes.contains_key("/data/del2/x"));
-        assert!(sizes.contains_key("/data/delx"));
-        assert_eq!(db.count_indexed_dirs().await.unwrap(), 2);
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum IdempotencyStart {
     New,
@@ -3512,5 +3261,256 @@ impl Db {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Db;
+
+    #[test]
+    fn name_bigrams_cover_cjk_pairs_only() {
+        assert_eq!(
+            super::name_bigrams("山西旅游"),
+            vec!["山西", "西旅", "旅游"]
+        );
+        assert!(super::name_bigrams("plain-ascii").is_empty());
+        assert_eq!(super::name_bigrams("A山B"), vec!["A山", "山B"]);
+        assert_eq!(super::name_bigrams("哈哈"), vec!["哈哈"]);
+    }
+
+    #[test]
+    fn subtree_bounds_handle_both_separators() {
+        let bounds = Db::subtree_bounds("/mnt/media");
+        assert!(bounds.contains(&("/mnt/media/".to_owned(), "/mnt/media0".to_owned())));
+        assert!(bounds.contains(&("/mnt/media\\".to_owned(), "/mnt/media]".to_owned())));
+        let windows = Db::subtree_bounds("C:\\Music");
+        assert!(windows.contains(&("C:\\Music\\".to_owned(), "C:\\Music]".to_owned())));
+        assert!(windows.contains(&("C:\\Music/".to_owned(), "C:\\Music0".to_owned())));
+        assert!(
+            Db::subtree_bounds("/mnt/media/")
+                .contains(&("/mnt/media/".to_owned(), "/mnt/media0".to_owned()))
+        );
+    }
+
+    fn test_entry(name: &str, real_path: &str, mtime: i64) -> super::IndexEntry {
+        super::IndexEntry {
+            name: name.to_owned(),
+            real_path: real_path.to_owned(),
+            is_dir: false,
+            size: 1024,
+            mtime,
+            created_at: 0,
+            mime_type: "application/pdf".to_owned(),
+            has_preview: false,
+            is_hidden: false,
+            rank: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn search_ranks_and_cursor_paginate_without_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("search.db"), 1).unwrap();
+        let root = "/data";
+        let dir_id = db.upsert_index_dir(root, 0).await.unwrap();
+        db.replace_index_entries(
+            dir_id,
+            vec![
+                test_entry("myreport.pdf", "/data/myreport.pdf", 400),
+                test_entry("annual-report.pdf", "/data/annual-report.pdf", 300),
+                test_entry("report-final.pdf", "/data/report-final.pdf", 100),
+                test_entry("report.pdf", "/data/report.pdf", 200),
+                test_entry("report", "/data/report", 500),
+            ],
+        )
+        .await
+        .unwrap();
+        db.finish_index_dir(dir_id, "ready", 5, 0, false, None)
+            .await
+            .unwrap();
+
+        let spec = super::IndexSearchSpec {
+            full_query: "report".to_owned(),
+            terms_json: r#"["report"]"#.to_owned(),
+            fts_query: Some("\"report\"".to_owned()),
+            bigram_anchor: None,
+            extra_bigrams: Vec::new(),
+        };
+        let ranges = Db::subtree_bounds(root);
+        let (first, cursor) = db
+            .search_entries_all(
+                spec.clone(),
+                ranges.clone(),
+                false,
+                2,
+                None,
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first.iter().map(|entry| entry.rank).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(first[0].name, "report");
+        assert_eq!(first[1].name, "report.pdf");
+        let cursor = cursor.expect("first page should have a cursor");
+
+        let (second, cursor) = db
+            .search_entries_all(
+                spec.clone(),
+                ranges.clone(),
+                false,
+                2,
+                Some(cursor),
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second.iter().map(|entry| entry.rank).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(second[0].name, "report-final.pdf");
+        assert_eq!(second[1].name, "annual-report.pdf");
+        let cursor = cursor.expect("second page should have a cursor");
+
+        let (third, next) = db
+            .search_entries_all(
+                spec,
+                ranges,
+                false,
+                2,
+                Some(cursor),
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            third.iter().map(|entry| entry.rank).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(third[0].name, "myreport.pdf");
+        assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_supports_multi_term_and_short_cjk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("search-mixed.db"), 1).unwrap();
+        let root = "/data";
+        let dir_id = db.upsert_index_dir(root, 0).await.unwrap();
+        db.replace_index_entries(
+            dir_id,
+            vec![
+                test_entry("report-2024.pdf", "/data/report-2024.pdf", 100),
+                test_entry("report-2023.pdf", "/data/report-2023.pdf", 200),
+                test_entry("报告.pdf", "/data/报告.pdf", 300),
+                test_entry("报告总结.doc", "/data/报告总结.doc", 400),
+            ],
+        )
+        .await
+        .unwrap();
+        db.finish_index_dir(dir_id, "ready", 4, 0, false, None)
+            .await
+            .unwrap();
+        let ranges = Db::subtree_bounds(root);
+
+        let multi = super::IndexSearchSpec {
+            full_query: "report 2024".to_owned(),
+            terms_json: r#"["report","2024"]"#.to_owned(),
+            fts_query: Some("\"report\" AND \"2024\"".to_owned()),
+            bigram_anchor: None,
+            extra_bigrams: Vec::new(),
+        };
+        let (entries, _) = db
+            .search_entries_all(
+                multi,
+                ranges.clone(),
+                false,
+                10,
+                None,
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "report-2024.pdf");
+
+        let cjk = super::IndexSearchSpec {
+            full_query: "报告".to_owned(),
+            terms_json: r#"["报告"]"#.to_owned(),
+            fts_query: None,
+            bigram_anchor: Some("报告".to_owned()),
+            extra_bigrams: Vec::new(),
+        };
+        let (entries, _) = db
+            .search_entries_all(
+                cjk,
+                ranges,
+                false,
+                10,
+                None,
+                super::IndexSearchFilters::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.name.contains("报告")));
+    }
+
+    #[tokio::test]
+    async fn cached_subtree_cleanup_is_batched_and_precise() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("cache.db"), 1).unwrap();
+        for path in [
+            "/data/keep",
+            "/data/del",
+            "/data/del/a",
+            "/data/del/b",
+            "/data/del/deep/c",
+            "/data/del2/x",
+            "/data/delx",
+        ] {
+            db.set_directory_size(path, "ready", 1, 1, 0, 0, None)
+                .await
+                .unwrap();
+        }
+        for path in ["/data/del", "/data/del/a", "/data/del2/x"] {
+            db.upsert_index_dir(path, 0).await.unwrap();
+        }
+
+        let mut removed = 0;
+        loop {
+            let count = db
+                .delete_cached_subtree_batch("/data/del", 2)
+                .await
+                .unwrap();
+            if count == 0 {
+                break;
+            }
+            removed += count;
+        }
+        assert!(removed >= 2);
+
+        let sizes = db
+            .directory_size_values(vec![
+                "/data/keep".to_owned(),
+                "/data/del".to_owned(),
+                "/data/del/a".to_owned(),
+                "/data/del/deep/c".to_owned(),
+                "/data/del2/x".to_owned(),
+                "/data/delx".to_owned(),
+            ])
+            .await
+            .unwrap();
+        assert!(sizes.contains_key("/data/keep"));
+        assert!(sizes.contains_key("/data/del"));
+        assert!(!sizes.contains_key("/data/del/a"));
+        assert!(!sizes.contains_key("/data/del/deep/c"));
+        assert!(sizes.contains_key("/data/del2/x"));
+        assert!(sizes.contains_key("/data/delx"));
+        assert_eq!(db.count_indexed_dirs().await.unwrap(), 2);
     }
 }

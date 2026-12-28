@@ -681,7 +681,9 @@ impl JobManager {
         let outcome = {
             // Job futures are large in debug builds (nested transfer, index and
             // archive state machines). Keep the state on the heap so polling a
-            // deep job tree cannot exhaust a small thread stack.
+            // deep job tree cannot exhaust a small thread stack; Clippy's local
+            // pin suggestion would move this future onto the stack.
+            #[allow(unknown_lints, clippy::unnecessary_box_pin)]
             let mut job = Box::pin(run(context));
             tokio::select! {
                 biased;
