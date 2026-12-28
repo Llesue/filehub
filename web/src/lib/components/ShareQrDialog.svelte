@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { branding } from '../branding';
+  import { get } from 'svelte/store';
+  import { branding, brandMark } from '../branding';
   import { copyText } from '../clipboard';
   import { classifyFile, type FileKind } from '../fileKind';
   import { language, t } from '../i18n';
@@ -118,17 +119,34 @@
     ctx.fillStyle = glow;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
+    const brandName = get(branding).name.trim() || 'FileHub';
     roundRect(ctx, 96, 96, 84, 84, 22);
     ctx.fillStyle = accent;
     ctx.fill();
     ctx.fillStyle = '#ffffff';
     ctx.font = `700 46px ${font}`;
+    ctx.textAlign = 'center';
     ctx.textBaseline = 'alphabetic';
-    ctx.fillText('F', 123, 156);
+    ctx.fillText(brandMark(brandName), 138, 156);
+    ctx.textAlign = 'left';
 
     ctx.fillStyle = '#111827';
-    ctx.font = `600 38px ${font}`;
-    ctx.fillText('FileHub', 206, 146);
+    const brandMaxWidth = 760;
+    let brandSize = 38;
+    ctx.font = `600 ${brandSize}px ${font}`;
+    while (brandSize > 22 && ctx.measureText(brandName).width > brandMaxWidth) {
+      brandSize -= 2;
+      ctx.font = `600 ${brandSize}px ${font}`;
+    }
+    let brandLabel = brandName;
+    if (ctx.measureText(brandLabel).width > brandMaxWidth) {
+      const chars = Array.from(brandLabel);
+      while (chars.length > 1 && ctx.measureText(`${chars.join('')}…`).width > brandMaxWidth) {
+        chars.pop();
+      }
+      brandLabel = `${chars.join('')}…`;
+    }
+    ctx.fillText(brandLabel, 206, 146);
     ctx.fillStyle = '#6b7280';
     ctx.font = `400 22px ${font}`;
     ctx.fillText(t($language, '自托管文件管理器'), 206, 180);

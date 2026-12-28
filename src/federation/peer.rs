@@ -1962,10 +1962,15 @@ pub async fn grants(
                 }
             }
         }
+        let effective_mode = if grant.mode == "rw" && !root.is_none_or(|root| root.read_only) {
+            "rw"
+        } else {
+            "ro"
+        };
         items.push(json!({
             "id": grant.id,
             "label": grant.label,
-            "mode": grant.mode,
+            "mode": effective_mode,
             "root_online": root_online,
             "root_error": root_error,
             "owner_name": owner_name,

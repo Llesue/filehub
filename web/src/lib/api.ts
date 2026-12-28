@@ -42,10 +42,12 @@ export interface RemoteGrant {
 
 export interface RemoteGrantInfo {
   id: number;
+  root_id: number;
   label: string;
   path: string;
   display_path?: string;
   mode: 'ro' | 'rw';
+  root_read_only: boolean;
   revoked: boolean;
   available?: boolean;
   allow_chain_share: boolean;

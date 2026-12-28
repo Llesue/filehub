@@ -4170,6 +4170,158 @@ async fn remote_share_read_only_cannot_be_upgraded() {
     assert_eq!(upgraded.status(), StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn read_only_root_locks_remote_mount_read_write_switch() {
+    let c = start().await;
+    let b = start().await;
+    let grant = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/grants",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({
+            "root": c.root_id,
+            "path": "shared",
+            "label": "drone",
+            "mode": "rw",
+        }),
+    )
+    .await;
+    assert_eq!(grant.status(), StatusCode::OK);
+    let grant_id = json_body(grant).await["id"].as_i64().unwrap();
+    let token = send_json(
+        &c.router,
+        Method::POST,
+        "/api/v1/remote/tokens",
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"name": "to-b", "grant_ids": [grant_id]}),
+    )
+    .await;
+    let token = json_body(token).await["token"].as_str().unwrap().to_owned();
+    let mounted = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/mounts",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"urls": [c.base.clone()], "token": token, "grant_id": grant_id, "alias": "drone"}),
+    )
+    .await;
+    assert_eq!(mounted.status(), StatusCode::OK);
+    let mounted = json_body(mounted).await;
+    let mount_id = mounted["id"].as_i64().unwrap();
+    assert_eq!(mounted["mode"], "rw");
+
+    let roots = send(
+        &c.router,
+        Method::GET,
+        "/api/v1/roots",
+        Some(&c.cookie),
+        None,
+    )
+    .await;
+    let roots = json_body(roots).await;
+    let root = roots["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|root| root["id"].as_i64() == Some(c.root_id))
+        .unwrap();
+    let alias = root["alias"].as_str().unwrap().to_owned();
+    let updated_root = send_json(
+        &c.router,
+        Method::PUT,
+        &format!("/api/v1/admin/users/1/roots/{}", c.root_id),
+        Some(&c.cookie),
+        Some(&c.csrf),
+        json!({"alias": alias, "read_only": true, "sort_order": 0}),
+    )
+    .await;
+    assert_eq!(updated_root.status(), StatusCode::OK);
+
+    // The source admin view marks the grant's root as read-only so the UI can
+    // lock the read-write switch even while the stored grant mode is rw.
+    let grants = send(
+        &c.router,
+        Method::GET,
+        "/api/v1/remote/grants",
+        Some(&c.cookie),
+        None,
+    )
+    .await;
+    let grants = json_body(grants).await;
+    let grant = grants["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|grant| grant["id"].as_i64() == Some(grant_id))
+        .unwrap();
+    assert_eq!(grant["root_read_only"], true);
+
+    // Downstream previews and mounts see the effective read-only mode.
+    let preview = send_json(
+        &b.router,
+        Method::POST,
+        "/api/v1/remote/grants/preview",
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"url": c.base, "token": token}),
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = json_body(preview).await;
+    let preview_grant = preview["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|grant| grant["id"].as_i64() == Some(grant_id))
+        .unwrap();
+    assert_eq!(preview_grant["mode"], "ro");
+
+    // The mount dialog reads this live grant list to lock the switch.
+    let grant_list = send(
+        &b.router,
+        Method::GET,
+        &format!("/api/v1/remote/mounts/{mount_id}/grants"),
+        Some(&b.cookie),
+        None,
+    )
+    .await;
+    assert_eq!(grant_list.status(), StatusCode::OK);
+    let grant_list = json_body(grant_list).await;
+    let live_grant = grant_list["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|grant| grant["id"].as_i64() == Some(grant_id))
+        .unwrap();
+    assert_eq!(live_grant["mode"], "ro");
+
+    let downgraded = send_json(
+        &b.router,
+        Method::PATCH,
+        &format!("/api/v1/remote/mounts/{mount_id}/mode"),
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"mode": "ro"}),
+    )
+    .await;
+    assert_eq!(downgraded.status(), StatusCode::OK);
+
+    let upgraded = send_json(
+        &b.router,
+        Method::PATCH,
+        &format!("/api/v1/remote/mounts/{mount_id}/mode"),
+        Some(&b.cookie),
+        Some(&b.csrf),
+        json!({"mode": "rw"}),
+    )
+    .await;
+    assert_eq!(upgraded.status(), StatusCode::BAD_REQUEST);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn remote_list_shows_valid_symlinks_and_hides_broken_ones() {

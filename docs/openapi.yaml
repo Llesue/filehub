@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: FileHub API
-  version: 1.0.0
+  version: 1.0.1
   description: FileHub 自托管文件管理器 API。所有业务接口前缀 /api/v1。
 servers:
   - url: /
@@ -1912,6 +1912,7 @@ paths:
     get:
       tags: [remote]
       summary: 本实例共享的目录
+      description: 每项包含 root_read_only；根目录只读时，实际权限按只读处理。
       responses:
         '200': { description: OK }
     post:
@@ -2228,7 +2229,10 @@ components:
       properties:
         id: { type: integer, format: int64 }
         label: { type: string }
-        mode: { type: string, enum: [ro, rw] }
+        mode:
+          type: string
+          enum: [ro, rw]
+          description: 实际生效的权限；根目录只读时返回 ro。
         allow_chain_share: { type: boolean }
         allow_public_share: { type: boolean }
         allow_chain_grant: { type: boolean }

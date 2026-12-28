@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.0.1 - 2026-12-28
+
+A small bug-fix release. It seems FileHub really has very few users: the remote-directory focus issue has been around for so long and nobody filed an issue about it.
+
+### Fixed
+
+- Nested dialogs no longer lose focus to their parent dialog, restoring inputs and actions in remote sharing settings, remote mount server addresses, share QR dialogs and confirmation dialogs.
+- Share QR cards show the configured brand name and initial instead of a hardcoded FileHub label.
+- Read-only remote shares and shares under read-only roots lock the read-write switch instead of attempting a rejected change.
+
+### Changed
+
+- Remote directory mounts and sharing folders with other instances are enabled by default.
+- Copy and move progress lists follow the active file automatically unless the user scrolls up to inspect earlier files.
+
 ## v1.0.0 - 2026-12-23
 
 FileHub has reached its expected goals. Starting with 1.0.0 it exits the frequent-update phase and moves to stable maintenance; issues and suggestions are still welcome.

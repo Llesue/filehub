@@ -21,6 +21,7 @@
   import Switch from './Switch.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { focusTrap } from '../focusTrap';
+  import { effectiveGrantMode } from '../remotePermissions';
 
   const collapseDuration =
     typeof window !== 'undefined' &&
@@ -247,7 +248,8 @@
   }
 
   async function updateGrantMode(grant: RemoteGrantInfo, mode: 'ro' | 'rw'): Promise<void> {
-    if (grant.mode === mode || grantPending(grant.id)) return;
+    if (effectiveGrantMode(grant) === mode || grantPending(grant.id)) return;
+    if (mode === 'rw' && grant.root_read_only) return;
     error = '';
     const previous = grant.mode;
     setGrantPending(grant.id, true);
@@ -328,7 +330,8 @@
   }
 
   function grantModeOf(id: number): 'ro' | 'rw' {
-    return grants.find((grant) => grant.id === id)?.mode ?? 'ro';
+    const grant = grants.find((item) => item.id === id);
+    return grant ? effectiveGrantMode(grant) : 'ro';
   }
 
   function toggleAddDir(id: number, checked: boolean): void {
@@ -659,9 +662,11 @@
                 <label class="grant-toggle" data-fh-part="mode">
                   <span>{t($language, '读写')}</span>
                   <Switch
-                    checked={grant.mode === 'rw'}
-                    disabled={grantPending(grant.id)}
-                    label={`${grant.label} · ${t($language, '读写')}`}
+                    checked={effectiveGrantMode(grant) === 'rw'}
+                    disabled={grantPending(grant.id) || grant.root_read_only}
+                    label={grant.root_read_only
+                      ? t($language, '目录为只读，不能开启读写')
+                      : `${grant.label} · ${t($language, '读写')}`}
                     onchange={(checked) =>
                       void updateGrantMode(grant, checked ? 'rw' : 'ro')}
                   />
@@ -774,9 +779,13 @@
                       <div class="ui-access-actions">
                         {#if grant}
                           <ModeSwitch
-                            value={grant.mode}
-                            disabled={grantPending(grant.id) || tokenPending(token.id)}
-                            label={`${grant.label} · ${t($language, '读写')}`}
+                            value={effectiveGrantMode(grant)}
+                            disabled={grantPending(grant.id) ||
+                              tokenPending(token.id) ||
+                              grant.root_read_only}
+                            label={grant.root_read_only
+                              ? t($language, '目录为只读，不能开启读写')
+                              : `${grant.label} · ${t($language, '读写')}`}
                             onChange={(mode) => void updateGrantMode(grant, mode)}
                           />
                         {:else}
@@ -961,7 +970,9 @@
               />
               <span class="ui-check-row__name">{grant.label}</span>
               <span class="ui-status"
-                >{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span
+                >{effectiveGrantMode(grant) === 'rw'
+                  ? t($language, '读写')
+                  : t($language, '只读')}</span
               >
             </label>
           {/each}
@@ -1007,7 +1018,9 @@
               <span class="ui-check-row__name">{grant.label}</span>
               <span class="ui-check-row__path">{displayPath(grant)}</span>
               <span class="ui-status"
-                >{grant.mode === 'rw' ? t($language, '读写') : t($language, '只读')}</span
+                >{effectiveGrantMode(grant) === 'rw'
+                  ? t($language, '读写')
+                  : t($language, '只读')}</span
               >
               {#if authorized}<span class="ui-status">{t($language, '已包含')}</span>{/if}
             </label>
@@ -1095,7 +1108,7 @@
 
   {#if newToken}
     <div class="backdrop nested" role="presentation">
-      <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true">
+      <div class="dialog small" role="dialog" tabindex="-1" aria-modal="true" use:focusTrap>
         <header><h2>{rotated ? t($language, '令牌已轮换') : t($language, '令牌已创建')}</h2></header>
         <p class="hint">{t($language, '令牌只显示这一次')}</p>
         <code class="token-value">{newToken}</code>

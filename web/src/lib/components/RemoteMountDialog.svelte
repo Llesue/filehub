@@ -17,6 +17,7 @@
   import PencilHint from './PencilHint.svelte';
   import CollapseToggle from './CollapseToggle.svelte';
   import { focusTrap } from '../focusTrap';
+  import { remoteMountGrantMode } from '../remotePermissions';
 
   const collapseDuration =
     typeof window !== 'undefined' &&
@@ -389,11 +390,7 @@
   }
 
   function remoteModeOf(mount: RemoteMount): 'ro' | 'rw' | null {
-    for (const groupGrants of Object.values(availableByGroup)) {
-      const grant = groupGrants.find((item) => item.mounted && item.mount_id === mount.id);
-      if (grant) return grant.mode;
-    }
-    return null;
+    return remoteMountGrantMode(availableByGroup, mount.id);
   }
 
   async function confirmRemove(): Promise<void> {
@@ -589,6 +586,7 @@
               <div class="group-body" id={`mount-group-${group.key}`} transition:slide={{ duration: collapseDuration }}>
                 <div class="ui-access-list">
                   {#each group.mounts as mount (mount.id)}
+                    {@const remoteReadOnly = remoteModeOf(mount) === 'ro'}
                     <div class="ui-access-row" title={mountTooltip(mount, group)} data-fh-component="remote-mount">
                       <div class="ui-access-main">
                         <div class="ui-access-title">
@@ -640,9 +638,13 @@
                       </div>
                       <div class="ui-access-actions">
                         <ModeSwitch
-                          value={mount.mode}
-                          disabled={pendingMounts[mount.id]}
-                          label={`${mount.alias} · ${t($language, '读写')}`}
+                          value={remoteReadOnly ? 'ro' : mount.mode}
+                          disabled={pendingMounts[mount.id] ||
+                            remoteReadOnly ||
+                            loading}
+                          label={remoteReadOnly
+                            ? t($language, '远端共享为只读，不能切换为读写')
+                            : `${mount.alias} · ${t($language, '读写')}`}
                           onChange={(mode) => void updateMode(mount, mode)}
                         />
                         <button

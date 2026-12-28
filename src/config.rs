@@ -433,8 +433,8 @@ pub struct FederationSettings {
 impl Default for FederationSettings {
     fn default() -> Self {
         Self {
-            enabled_outbound: false,
-            enabled_inbound: false,
+            enabled_outbound: true,
+            enabled_inbound: true,
             allow_plaintext_lan: true,
             allow_loopback: false,
             max_mounts_per_user: 10,
@@ -1037,4 +1037,16 @@ fn compute_sources(
             (key, source)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn federation_mount_and_share_are_enabled_by_default() {
+        let settings = Settings::default();
+        assert!(settings.federation.enabled_outbound);
+        assert!(settings.federation.enabled_inbound);
+    }
 }

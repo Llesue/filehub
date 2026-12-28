@@ -146,6 +146,8 @@ const en: Record<string, string> = {
   '还没有访问记录。': 'No access records yet.',
   '远端共享为只读，不能切换为读写':
     'The remote share is read-only and cannot be switched to read-write',
+  '目录为只读，不能开启读写':
+    'This folder is read-only; read-write is unavailable',
   '远端离线，无法确认权限': 'The remote instance is offline; permission cannot be verified',
   '还没有共享目录。': 'No shared folders yet.',
   '还没有访问令牌。': 'No access tokens yet.',
@@ -180,8 +182,8 @@ const en: Record<string, string> = {
   允许共享目录给其他实例: 'Allow sharing folders with other instances',
   '允许明文 HTTP（仅私有网段）': 'Allow plain HTTP (private networks only)',
   '允许连接 127.0.0.1（调试）': 'Allow connections to 127.0.0.1 (debug)',
-  '控制远程目录的挂载与共享。默认关闭，按用户另行开启。':
-    'Control remote directory mounts and sharing. Off by default; enable per user.',
+  '控制远程目录的挂载与共享。默认开启，可按需关闭。':
+    'Control remote directory mounts and sharing. On by default; can be disabled.',
   允许共享目录: 'Allow sharing folders',
   '允许其他 FileHub 实例挂载你共享的目录。':
     'Allow other FileHub instances to mount folders you share.',

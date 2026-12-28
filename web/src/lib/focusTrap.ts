@@ -1,6 +1,14 @@
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+type Trap = { node: HTMLElement };
+
+const activeTraps: Trap[] = [];
+
+function topTrap(): Trap | undefined {
+  return activeTraps[activeTraps.length - 1];
+}
+
 function visibleFocusable(node: HTMLElement): HTMLElement[] {
   return Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((item) => {
     if (item.hasAttribute('disabled')) return false;
@@ -9,16 +17,22 @@ function visibleFocusable(node: HTMLElement): HTMLElement[] {
   });
 }
 
+function focusFirst(node: HTMLElement): void {
+  const target = node.querySelector<HTMLElement>('[autofocus]') ?? visibleFocusable(node)[0] ?? node;
+  target.focus({ preventScroll: true });
+}
+
 export function focusTrap(node: HTMLElement) {
+  const trap: Trap = { node };
+  activeTraps.push(trap);
   const previous = document.activeElement as HTMLElement | null;
   const timer = setTimeout(() => {
-    const target =
-      node.querySelector<HTMLElement>('[autofocus]') ?? visibleFocusable(node)[0] ?? node;
-    target.focus({ preventScroll: true });
+    if (topTrap() !== trap) return;
+    focusFirst(node);
   }, 0);
 
   const keydown = (event: KeyboardEvent) => {
-    if (event.key !== 'Tab' || event.defaultPrevented) return;
+    if (topTrap() !== trap || event.key !== 'Tab' || event.defaultPrevented) return;
     const items = visibleFocusable(node);
     if (items.length === 0) {
       event.preventDefault();
@@ -45,10 +59,12 @@ export function focusTrap(node: HTMLElement) {
   };
 
   const focusin = (event: FocusEvent) => {
+    // Only the innermost trap may pull focus back. Outer dialogs must leave
+    // focus alone when a nested dialog or its controls are active.
+    if (topTrap() !== trap) return;
     const target = event.target;
     if (target instanceof Node && !node.contains(target)) {
-      const items = visibleFocusable(node);
-      (items[0] ?? node).focus({ preventScroll: true });
+      focusFirst(node);
     }
   };
 
@@ -60,7 +76,14 @@ export function focusTrap(node: HTMLElement) {
       clearTimeout(timer);
       node.removeEventListener('keydown', keydown);
       document.removeEventListener('focusin', focusin);
-      if (previous && previous.isConnected) previous.focus?.({ preventScroll: true });
+      const index = activeTraps.indexOf(trap);
+      if (index >= 0) activeTraps.splice(index, 1);
+      const top = topTrap();
+      if (previous && previous.isConnected && (!top || top.node.contains(previous))) {
+        previous.focus({ preventScroll: true });
+      } else if (top) {
+        focusFirst(top.node);
+      }
     },
   };
 }

@@ -1572,7 +1572,7 @@
       <div class="settings-group" data-fh-component="setting-group">
         {@render groupHeading('远程访问', FEDERATION_KEYS)}
         <p class="settings-hint">
-          {t($language, '控制远程目录的挂载与共享。默认关闭，按用户另行开启。')}
+          {t($language, '控制远程目录的挂载与共享。默认开启，可按需关闭。')}
         </p>
         <div class="setting-grid">
           <label class="setting-row" data-fh-component="setting-row"

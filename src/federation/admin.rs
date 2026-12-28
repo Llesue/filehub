@@ -222,9 +222,8 @@ pub async fn list_grants(
             .federation_grant_token_count(grant.id)
             .await
             .map_err(AppError::internal)?;
-        let display_path = roots
-            .iter()
-            .find(|root| root.id == grant.root_id)
+        let root = roots.iter().find(|root| root.id == grant.root_id);
+        let display_path = root
             .map(|root| {
                 let relative = grant
                     .real_path
@@ -238,18 +237,18 @@ pub async fn list_grants(
                 }
             })
             .unwrap_or_else(|| grant.real_path.clone());
-        let available = roots
-            .iter()
-            .find(|root| root.id == grant.root_id)
-            .is_some_and(|root| {
-                root.is_remote() || std::path::Path::new(&grant.real_path).is_dir()
-            });
+        let available = root.is_some_and(|root| {
+            root.is_remote() || std::path::Path::new(&grant.real_path).is_dir()
+        });
+        let root_read_only = root.is_none_or(|root| root.read_only);
         items.push(json!({
             "id": grant.id,
+            "root_id": grant.root_id,
             "label": grant.label,
             "path": grant.real_path,
             "display_path": display_path,
             "mode": grant.mode,
+            "root_read_only": root_read_only,
             "revoked": grant.revoked,
             "available": available,
             "allow_chain_share": grant.allow_chain_share,

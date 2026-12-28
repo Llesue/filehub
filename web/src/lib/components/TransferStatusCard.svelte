@@ -4,6 +4,7 @@
   import { language, t } from '../i18n';
   import { uploadManager, type UploadItem } from '../uploads.svelte';
   import { progress, type TransferPhase, type TransportKind } from '../progress';
+  import { isScrolledToBottom } from '../transferScroll';
 
   let items = $derived(uploadManager.items);
   let singleVisible = $derived($progress.visible);
@@ -26,6 +27,34 @@
       ? ($progress.bytesTotal - $progress.bytesDone) / $progress.bytesPerSecond
       : null,
   );
+
+  let fileListEl = $state<HTMLUListElement | null>(null);
+  let followFiles = $state(true);
+  let activeFileKey = $derived.by(() => {
+    const files = $progress.files;
+    const last = files[files.length - 1];
+    return last ? `${last.path}\u0000${last.name}` : '';
+  });
+
+  $effect(() => {
+    const list = fileListEl;
+    if (!list) {
+      followFiles = true;
+      return;
+    }
+    if (!activeFileKey || !followFiles) return;
+    list.scrollTop = list.scrollHeight;
+  });
+
+  function handleFileListScroll(event: Event): void {
+    const target = event.currentTarget;
+    if (!(target instanceof HTMLElement)) return;
+    followFiles = isScrolledToBottom({
+      scrollHeight: target.scrollHeight,
+      scrollTop: target.scrollTop,
+      clientHeight: target.clientHeight,
+    });
+  }
 
   let speeds = $state<Record<string, number>>({});
   // Sampling cache is intentionally non-reactive; the effect publishes rates.
@@ -215,7 +244,11 @@
           <div class="transfer-fill" style={`width:${singlePercent}%`}></div>
         </div>
         {#if $progress.files.length > 1}
-          <ul class="transfer-list file-list">
+          <ul
+            class="transfer-list file-list"
+            bind:this={fileListEl}
+            onscroll={handleFileListScroll}
+          >
             {#each $progress.files as file (file.path + file.name)}
               <li class={`transfer-row file-row ${file.status}`} title={file.path}>
                 <span class="transfer-name">{file.name}</span>
