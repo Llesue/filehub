@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { language, t } from '../i18n';
 
   let {
@@ -29,6 +29,7 @@
   let scrollIntoViewEffect: typeof import('@codemirror/view').EditorView.scrollIntoView | null =
     null;
   let destroyed = false;
+  let handledGotoToken = -1;
 
   async function loadLanguage(name: string): Promise<import('@codemirror/state').Extension | null> {
     const extension = name.toLowerCase().split('.').pop() ?? '';
@@ -155,11 +156,16 @@
           ]),
           EditorView.lineWrapping,
           EditorView.updateListener.of((update) => {
-            if (update.docChanged) onchange(update.state.doc.toString());
-            if (update.docChanged || update.selectionSet) {
-              const head = update.state.selection.main.head;
-              onCursorLineChange?.(update.state.doc.lineAt(head).number - 1);
-            }
+            // This listener runs synchronously inside view.dispatch() calls made
+            // from effects. Keep parent callbacks untracked so state they read
+            // (like the markdown outline) never becomes an effect dependency.
+            untrack(() => {
+              if (update.docChanged) onchange(update.state.doc.toString());
+              if (update.docChanged || update.selectionSet) {
+                const head = update.state.selection.main.head;
+                onCursorLineChange?.(update.state.doc.lineAt(head).number - 1);
+              }
+            });
           }),
           EditorView.theme({
             '&': { height: '100%', backgroundColor: 'var(--surface)', color: 'var(--text)' },
@@ -192,8 +198,10 @@
           parent: host,
         });
         ready = true;
-        onCursorLineChange?.(0);
-        requestAnimationFrame(() => view?.focus());
+        untrack(() => {
+          onCursorLineChange?.(0);
+          requestAnimationFrame(() => view?.focus());
+        });
       } catch (error) {
         failed = true;
         console.warn('CodeMirror failed to load; falling back to textarea', error);
@@ -224,17 +232,21 @@
 
   $effect(() => {
     const target = gotoLine;
-    if (!target || !view) return;
-    const lineNumber = Math.max(1, Math.min(view.state.doc.lines, target.line + 1));
-    const line = view.state.doc.line(lineNumber);
-    view.dispatch({
-      selection: { anchor: line.from },
-      effects: scrollIntoViewEffect
-        ? scrollIntoViewEffect(line.from, { y: 'start', yMargin: 16 })
-        : [],
-      scrollIntoView: !scrollIntoViewEffect,
+    const currentView = view;
+    if (!target || !currentView || target.token === handledGotoToken) return;
+    handledGotoToken = target.token;
+    untrack(() => {
+      const lineNumber = Math.max(1, Math.min(currentView.state.doc.lines, target.line + 1));
+      const line = currentView.state.doc.line(lineNumber);
+      currentView.dispatch({
+        selection: { anchor: line.from },
+        effects: scrollIntoViewEffect
+          ? scrollIntoViewEffect(line.from, { y: 'start', yMargin: 16 })
+          : [],
+        scrollIntoView: !scrollIntoViewEffect,
+      });
+      currentView.focus();
     });
-    view.focus();
   });
 
   onDestroy(() => {

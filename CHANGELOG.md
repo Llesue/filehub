@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.2 - 2026-12-29
+
+### Fixed
+
+- Editing after jumping from the Markdown outline no longer moves the cursor back to the last selected heading while typing.
+
 ## v1.0.1 - 2026-12-28
 
 A small bug-fix release. It seems FileHub really has very few users: the remote-directory focus issue has been around for so long and nobody filed an issue about it.
