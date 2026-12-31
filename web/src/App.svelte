@@ -233,6 +233,14 @@
   let searchModified = $state('');
   let searchToken = 0;
   let editorOpen = $state(false);
+  let editorMode = $state<'full' | 'light' | 'large'>('full');
+  let largeTextViewer = $state<{
+    rootId: number;
+    path: string;
+    name: string;
+    size: number;
+    encoding: string;
+  } | null>(null);
   let editorRootId = $state<number | null>(null);
   let editorName = $state('');
   let editorPath = $state('');
@@ -1157,6 +1165,7 @@
       modified: entry.modified,
       mimeType: entry.mime_type,
       hasPreview: entry.has_preview,
+      panorama: entry.panorama === true,
       hidden: isHiddenEntry(entry),
       isSymlink: entry.is_symlink,
       symlinkState: entry.symlink_state,
@@ -3514,6 +3523,7 @@
       modified: entry.modified,
       mimeType: entry.mime_type,
       hasPreview: entry.has_preview === true,
+      panorama: entry.panorama === true,
       pathLabel: entry.path,
       sourceLabel: root?.kind === 'remote' ? `${alias} · ${t($language, '远程')}` : alias,
       sourceKind: root?.kind === 'remote' ? 'remote' : 'local',
@@ -5602,6 +5612,7 @@
     editorCodeMounted = false;
     editorPreviewScrollTop = 0;
     editorOpen = false;
+    editorMode = 'full';
     editorRootId = null;
     editorDocked = false;
     editorAutoDockPending = false;
@@ -5623,13 +5634,23 @@
         const tooLarge = probe.reason === 'too_large';
         showNoticeAction(
           tooLarge
-            ? t($language, '文件超过 2MB，无法在编辑器中打开')
+            ? t($language, '文件过大，无法打开')
             : t($language, '不是 UTF-8 文本，无法编辑'),
           t($language, '无法编辑'),
           t($language, '下载文件'),
           () => void downloadEntry(entry),
           'info',
         );
+        return;
+      }
+      if (probe.mode === 'large') {
+        largeTextViewer = {
+          rootId,
+          path,
+          name: entry.name,
+          size: probe.size,
+          encoding: probe.encoding ?? 'utf-8',
+        };
         return;
       }
       const file = await api.getFile(rootId, path);
@@ -5642,7 +5663,8 @@
       editorOutlineSource = file.content;
       editorEtag = file.etag;
       editorError = '';
-      editorPreview = isMarkdown(entry.name);
+      editorMode = probe.mode === 'light' ? 'light' : 'full';
+      editorPreview = editorMode === 'full' && isMarkdown(entry.name);
       const initialTooLarge = editorPreview && file.content.length > LIVE_PREVIEW_LIMIT;
       editorPreviewSource = editorPreview && !initialTooLarge ? file.content : '';
       editorPreviewStale = initialTooLarge;
@@ -7607,6 +7629,20 @@
     ></div>
   {/if}
 
+  {#if largeTextViewer}
+    {#await import('./lib/components/LargeTextViewer.svelte') then module}
+      {@const LargeTextViewer = module.default}
+      <LargeTextViewer
+        rootId={largeTextViewer.rootId}
+        path={largeTextViewer.path}
+        name={largeTextViewer.name}
+        size={largeTextViewer.size}
+        encoding={largeTextViewer.encoding}
+        onClose={() => (largeTextViewer = null)}
+      />
+    {/await}
+  {/if}
+
   {#if editorOpen}
     <div
       class="editor-overlay"
@@ -7643,13 +7679,16 @@
                     : t($language, '文件本身不可写')}>{t($language, '只读')}</span
             >
           {/if}
+          {#if editorMode === 'light'}
+            <span class="editor-readonly">{t($language, '轻量编辑模式')}</span>
+          {/if}
           {#if editorPeerEditing}
             <span class="editor-peer" role="status">
               {t($language, '另一个标签页正在编辑')}
             </span>
           {/if}
           <div class="editor-actions">
-            {#if isMarkdown(editorName) && !editorReadOnly}
+            {#if editorMode === 'full' && isMarkdown(editorName) && !editorReadOnly}
               <button
                 type="button"
                 class="ghost"
@@ -7669,7 +7708,7 @@
             >
               {editorDocked ? t($language, '浮窗') : t($language, '停靠')}
             </button>
-            {#if editorDocked && isMarkdown(editorName)}
+            {#if editorDocked && editorMode === 'full' && isMarkdown(editorName)}
               <button
                 type="button"
                 class="ghost outline-toggle"
@@ -7736,7 +7775,7 @@
             {/if}
           </div>
 
-          {#if editorDocked && isMarkdown(editorName) && editorOutlineOpen}
+          {#if editorDocked && editorMode === 'full' && isMarkdown(editorName) && editorOutlineOpen}
             <button
               type="button"
               class="editor-outline-scrim"

@@ -106,6 +106,14 @@ pub fn run_wizard(yes: bool, force: bool, elevated: Option<&Path>) -> anyhow::Re
         .parse()
         .with_context(|| format!("无效的监听地址：{}", defaults.address))?;
     let listen = SocketAddr::new(ip, defaults.port);
+    if !listen.ip().is_loopback() {
+        println!(
+            "提示：当前使用明文 HTTP 监听 {listen}，局域网内登录密码和会话 Cookie 不会被加密。"
+        );
+        println!(
+            "局域网可信环境可以直接使用；不可信网络请使用 HTTPS 反向代理，并开启 security.cookie_secure。"
+        );
+    }
     if is_filehub(listen) {
         let url = local_url(listen);
         println!("端口 {} 上已经有 FileHub：{url}", defaults.port);

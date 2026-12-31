@@ -7,8 +7,18 @@ use crate::error::AppError;
 pub struct ResolvedPath {
     pub root: Root,
     pub relative: String,
+    /// Canonical content target. For a symlink leaf this follows the link when
+    /// the target exists; read/content operations use this path.
     pub absolute: PathBuf,
+    /// Directory-entry path whose leaf is never followed. Metadata mutations
+    /// (delete, rename, move, chmod-like operations) must use this path.
+    pub entry_path: PathBuf,
+    /// Write restriction for the content target (`absolute`).
     pub access_read_only: bool,
+    /// Write restriction for mutating the directory entry itself.
+    pub entry_read_only: bool,
+    pub leaf_symlink: bool,
+    pub used_trusted: bool,
 }
 
 pub async fn resolve(
@@ -84,22 +94,10 @@ fn resolve_sync(root: Root, path: &str, require_write: bool) -> Result<ResolvedP
     } else {
         root_path.join(&relative)
     };
-
-    let absolute = if candidate.exists() {
-        let canonical = std::fs::canonicalize(&candidate)
-            .map_err(|_| AppError::invalid_path("path cannot be resolved"))?;
-        if !crate::platform::path_within(&canonical, &root_path) {
-            return Err(AppError::invalid_path("path escapes the authorized root"));
-        }
-        canonical
+    let mut leaf_symlink = false;
+    let entry_path = if relative.is_empty() {
+        root_path.clone()
     } else {
-        // exists() follows symlinks, so a dangling symlink looks absent here.
-        // Never hand back a symlink leaf: callers may write through it.
-        if let Ok(metadata) = std::fs::symlink_metadata(&candidate)
-            && metadata.file_type().is_symlink()
-        {
-            return Err(AppError::invalid_path("path is a symbolic link"));
-        }
         let parent = candidate
             .parent()
             .ok_or_else(|| AppError::invalid_path("path has no parent"))?;
@@ -113,11 +111,34 @@ fn resolve_sync(root: Root, path: &str, require_write: bool) -> Result<ResolvedP
             None => parent,
         }
     };
+    if !relative.is_empty()
+        && let Ok(metadata) = std::fs::symlink_metadata(&entry_path)
+        && metadata.file_type().is_symlink()
+    {
+        leaf_symlink = true;
+    }
+    let absolute = if relative.is_empty() {
+        root_path.clone()
+    } else if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+        if !crate::platform::path_within(&canonical, &root_path) {
+            return Err(AppError::invalid_path("path escapes the authorized root"));
+        }
+        canonical
+    } else {
+        // Broken/looping leaf symlink or missing entry: keep the entry path so
+        // metadata operations can remove or create the entry itself; content
+        // reads fail later when they try to open it.
+        entry_path.clone()
+    };
 
     Ok(ResolvedPath {
         access_read_only: root.read_only,
+        entry_read_only: root.read_only,
         root,
         relative,
         absolute,
+        entry_path,
+        leaf_symlink,
+        used_trusted: false,
     })
 }

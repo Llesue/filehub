@@ -163,7 +163,7 @@ async fn mark_shared_entries(
         .filter(|grant| !grant.revoked)
         .map(|grant| std::path::PathBuf::from(&grant.real_path))
         .collect();
-    entries
+    let mut values: Vec<Value> = entries
         .into_iter()
         .map(|entry| {
             let mut value = serde_json::to_value(&entry).unwrap_or_else(|_| json!({}));
@@ -176,7 +176,38 @@ async fn mark_shared_entries(
             }
             value
         })
-        .collect()
+        .collect();
+    let candidates: Vec<(usize, std::path::PathBuf)> = values
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            if value.get("is_dir").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let mime = value.get("mime_type").and_then(Value::as_str).unwrap_or("");
+            if !mime.starts_with("image/") {
+                return None;
+            }
+            let name = value.get("name").and_then(Value::as_str)?;
+            Some((index, directory.join(name)))
+        })
+        .collect();
+    if !candidates.is_empty() {
+        let flags = tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .map(|(index, path)| (index, crate::properties::is_panorama_path(&path)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        for (index, panorama) in flags {
+            if let Some(value) = values.get_mut(index) {
+                value["panorama"] = json!(panorama);
+            }
+        }
+    }
+    values
 }
 
 fn map_indexed_entry(
@@ -999,12 +1030,19 @@ pub async fn download(
         .await;
     }
     let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
-    serve_file(&headers, &resolved.absolute, query.inline.unwrap_or(false)).await
+    serve_file(
+        &headers,
+        Some(std::path::Path::new(&resolved.root.real_path)),
+        &resolved.absolute,
+        query.inline.unwrap_or(false),
+    )
+    .await
 }
 
 /// Shared file response used by authenticated downloads and public shares.
 pub(crate) async fn serve_file(
     headers: &HeaderMap,
+    root: Option<&std::path::Path>,
     absolute: &std::path::Path,
     inline: bool,
 ) -> Result<Response, AppError> {
@@ -1021,9 +1059,14 @@ pub(crate) async fn serve_file(
         return Ok(StatusCode::NOT_MODIFIED.into_response());
     }
 
-    let mut file = tokio::fs::File::open(absolute)
-        .await
-        .map_err(fsops::io_error)?;
+    let open_root = root.map(|root| root.to_path_buf());
+    let open_path = absolute.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || {
+        fsops::open_read_file(open_root.as_deref(), &open_path)
+    })
+    .await
+    .map_err(|err| AppError::internal(anyhow::anyhow!("open task failed: {err}")))??;
+    let mut file = tokio::fs::File::from_std(file);
     let filename = absolute
         .file_name()
         .and_then(|name| name.to_str())
@@ -2206,7 +2249,11 @@ pub async fn complete_upload(
     } else {
         format!("{}/{}", upload.dir_path, upload.filename)
     };
-    let target = authz::resolve(&state, current.user.id, root.id, &target_relative, true).await?;
+    let target =
+        authz::resolve_entry(&state, current.user.id, root.id, &target_relative, true).await?;
+    if target.leaf_symlink {
+        return Err(AppError::conflict("upload target is a symbolic link"));
+    }
     let temp = PathBuf::from(&upload.temp_path);
     let conflict = state
         .db
@@ -2214,10 +2261,10 @@ pub async fn complete_upload(
         .await
         .map_err(AppError::internal)?
         .upload_conflict;
-    let original_target = target.absolute.clone();
-    let mut target_path = target.absolute.clone();
+    let original_target = target.entry_path.clone();
+    let mut target_path = target.entry_path.clone();
     let mut target_relative = target_relative;
-    let target_existed = target_path.exists();
+    let target_existed = std::fs::symlink_metadata(&target_path).is_ok();
     let old_size = if target_existed {
         tokio::fs::metadata(&target_path)
             .await
@@ -2498,17 +2545,24 @@ pub async fn delete_preview(
             "{:04}",
             u32::from_str_radix(&random[..8], 16).unwrap_or_default() % 10_000
         );
-        state.delete_tokens.lock().insert(
-            token.clone(),
-            DeletePreview {
-                user_id: current.user.id,
-                root_id: root.id,
-                items: items.clone(),
-                expires_at,
-                confirm_code: confirm_code.clone(),
-                requires_code,
-            },
-        );
+        {
+            let mut tokens = state.delete_tokens.lock();
+            tokens.retain(|_, preview| preview.expires_at > unix_now());
+            if tokens.len() >= 4096 {
+                return Err(AppError::TooManyRequests);
+            }
+            tokens.insert(
+                token.clone(),
+                DeletePreview {
+                    user_id: current.user.id,
+                    root_id: root.id,
+                    items: items.clone(),
+                    expires_at,
+                    confirm_code: confirm_code.clone(),
+                    requires_code,
+                },
+            );
+        }
         return Ok(Json(json!({
             "token": token,
             "expires_at": expires_at,
@@ -2517,7 +2571,7 @@ pub async fn delete_preview(
             "requires_code": requires_code,
         })));
     }
-    let resolved_paths = authz::resolve_many(
+    let resolved_paths = authz::resolve_many_entry(
         &state,
         current.user.id,
         root.id,
@@ -2538,12 +2592,15 @@ pub async fn delete_preview(
                 "the root directory cannot be deleted",
             ));
         }
-        if resolved.absolute.is_dir()
+        let metadata =
+            std::fs::symlink_metadata(&resolved.entry_path).map_err(|_| AppError::NotFound)?;
+        if metadata.is_dir()
+            && !metadata.file_type().is_symlink()
             && grants.iter().any(|grant| {
                 !grant.revoked
                     && crate::platform::path_within(
                         std::path::Path::new(&grant.real_path),
-                        &resolved.absolute,
+                        &resolved.entry_path,
                     )
             })
         {
@@ -2551,13 +2608,9 @@ pub async fn delete_preview(
                 "the directory contains a remote share; remove the share first".to_owned(),
             ));
         }
-        if !resolved.absolute.exists() {
-            return Err(AppError::NotFound);
-        }
-        let metadata = std::fs::symlink_metadata(&resolved.absolute).map_err(AppError::internal)?;
         items.push(DeleteItem {
             relative: resolved.relative,
-            is_dir: metadata.is_dir(),
+            is_dir: metadata.is_dir() && !metadata.file_type().is_symlink(),
             size: if metadata.is_file() {
                 metadata.len()
             } else {
@@ -2581,6 +2634,9 @@ pub async fn delete_preview(
     );
     let mut tokens = state.delete_tokens.lock();
     tokens.retain(|_, preview| preview.expires_at > unix_now());
+    if tokens.len() >= 4096 {
+        return Err(AppError::TooManyRequests);
+    }
     tokens.insert(
         token.clone(),
         DeletePreview {
@@ -2671,19 +2727,23 @@ pub async fn delete_confirm(
         return Ok(StatusCode::NO_CONTENT);
     }
     let phase = Instant::now();
-    let resolved_paths = authz::resolve_many(&state, current.user.id, root.id, paths, true).await?;
+    let resolved_paths =
+        authz::resolve_many_entry(&state, current.user.id, root.id, paths, true).await?;
     let grants = state
         .db
         .federation_list_grants(current.user.id)
         .await
         .map_err(AppError::internal)?;
     for resolved in &resolved_paths {
-        if resolved.absolute.is_dir()
+        if resolved.entry_path.is_dir()
+            && !std::fs::symlink_metadata(&resolved.entry_path)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false)
             && grants.iter().any(|grant| {
                 !grant.revoked
                     && crate::platform::path_within(
                         std::path::Path::new(&grant.real_path),
-                        &resolved.absolute,
+                        &resolved.entry_path,
                     )
             })
         {
@@ -2695,13 +2755,13 @@ pub async fn delete_confirm(
     resolve_ns += phase.elapsed().as_nanos();
     for resolved in resolved_paths {
         let relative = resolved.relative.clone();
-        let path = resolved.absolute.clone();
+        let path = resolved.entry_path.clone();
         let phase = Instant::now();
         tokio::task::spawn_blocking(move || fsops::remove_path(&path, &relative))
             .await
             .map_err(|err| AppError::internal(anyhow::anyhow!("delete task failed: {err}")))??;
         remove_ns += phase.elapsed().as_nanos();
-        cache_targets.push(resolved.absolute.clone());
+        cache_targets.push(resolved.entry_path.clone());
     }
     let phase = Instant::now();
     let note_targets = cache_targets.clone();
@@ -3598,19 +3658,25 @@ pub async fn rename(
         )
         .await;
     }
-    let source = authz::resolve(&state, current.user.id, root.id, &request.path, true).await?;
+    let source =
+        authz::resolve_entry(&state, current.user.id, root.id, &request.path, true).await?;
+    if source.relative.is_empty() {
+        return Err(AppError::invalid_path(
+            "the root directory cannot be renamed",
+        ));
+    }
     let (parent, _) = request.path.rsplit_once('/').unwrap_or(("", &request.path));
     let target_path = join_relative(parent, &new_name);
-    let target = authz::resolve(&state, current.user.id, root.id, &target_path, true).await?;
-    if target.absolute.exists() {
+    let target = authz::resolve_entry(&state, current.user.id, root.id, &target_path, true).await?;
+    if std::fs::symlink_metadata(&target.entry_path).is_ok() {
         return Err(AppError::conflict("target already exists"));
     }
-    let source_absolute = source.absolute.clone();
-    let target_absolute = target.absolute.clone();
+    let source_absolute = source.entry_path.clone();
+    let target_absolute = target.entry_path.clone();
     tokio::task::spawn_blocking(move || fsops::rename_path(&source_absolute, &target_absolute))
         .await
         .map_err(|err| AppError::internal(anyhow::anyhow!("rename task failed: {err}")))??;
-    let cache_targets = vec![source.absolute.clone(), target.absolute.clone()];
+    let cache_targets = vec![source.entry_path.clone(), target.entry_path.clone()];
     state
         .invalidate_paths_exact_with_usage(
             &cache_targets,
@@ -3619,11 +3685,11 @@ pub async fn rename(
         )
         .await;
     state.schedule_cache_cleanup(cache_targets);
-    state.gate.clear_subtree(&source.absolute);
-    if let Some(parent) = source.absolute.parent() {
+    state.gate.clear_subtree(&source.entry_path);
+    if let Some(parent) = source.entry_path.parent() {
         state.note_index_change(parent, crate::gate::ChangeReason::Rename);
     }
-    if let Some(parent) = target.absolute.parent() {
+    if let Some(parent) = target.entry_path.parent() {
         state.note_index_change(parent, crate::gate::ChangeReason::Rename);
     }
     audit(
@@ -3956,8 +4022,9 @@ async fn execute_transfer_job(
                 "the root directory cannot be transferred",
             ));
         }
-        sources
-            .push(authz::resolve(&state, user_id, source_root.id, path, payload.move_items).await?);
+        sources.push(
+            authz::resolve_entry(&state, user_id, source_root.id, path, payload.move_items).await?,
+        );
     }
 
     let total_items = sources.len();
@@ -3966,7 +4033,7 @@ async fn execute_transfer_job(
     let mut source_sizes = Vec::with_capacity(total_items);
     let mut total_bytes = 0_u64;
     for source in &sources {
-        let path = source.absolute.clone();
+        let path = source.entry_path.clone();
         let scan_cancel = cancel.clone();
         let size = tokio::task::spawn_blocking(move || {
             fsops::path_size_cancellable(&path, &scan_cancel, &mut |_| {})
@@ -3982,7 +4049,7 @@ async fn execute_transfer_job(
     if !payload.move_items {
         let mut wanted = 0_u64;
         for source in &sources {
-            let count = fsops::count_entries_limited(&source.absolute, 100_000);
+            let count = fsops::count_entries_limited(&source.entry_path, 100_000);
             source_entry_counts.push(count);
             wanted = wanted.saturating_add(count);
         }
@@ -4001,7 +4068,7 @@ async fn execute_transfer_job(
     let mut cache_targets = Vec::with_capacity(total_items.saturating_mul(2));
     for (index, source) in sources.iter().enumerate() {
         ctx.check_cancelled()?;
-        let source_again = authz::resolve(
+        let source_again = authz::resolve_entry(
             &state,
             user_id,
             source_root.id,
@@ -4011,7 +4078,7 @@ async fn execute_transfer_job(
         .await?;
         let dest_again =
             authz::resolve(&state, user_id, dest_root.id, &dest.relative, true).await?;
-        if source_again.absolute != source.absolute || dest_again.absolute != dest.absolute {
+        if source_again.entry_path != source.entry_path || dest_again.absolute != dest.absolute {
             failed += 1;
             results.push(json!({
                 "source": source.relative,
@@ -4020,7 +4087,7 @@ async fn execute_transfer_job(
             }));
             continue;
         }
-        let Some(name) = source.absolute.file_name() else {
+        let Some(name) = source.entry_path.file_name() else {
             failed += 1;
             results.push(json!({
                 "source": source.relative,
@@ -4030,7 +4097,7 @@ async fn execute_transfer_job(
             continue;
         };
         let candidate = dest.absolute.join(name);
-        if payload.move_items && source.absolute == candidate {
+        if payload.move_items && source.entry_path == candidate {
             results.push(json!({
                 "source": source.relative,
                 "target": source.relative,
@@ -4039,7 +4106,7 @@ async fn execute_transfer_job(
             continue;
         }
         let target = fsops::unique_target(&candidate);
-        let source_path = source.absolute.clone();
+        let source_path = source.entry_path.clone();
         let target_path = target.clone();
         let expected = source_sizes.get(index).copied().unwrap_or(0);
         ctx.file_started(
@@ -4115,7 +4182,7 @@ async fn execute_transfer_job(
                     .to_string();
                 cache_targets.push(target.clone());
                 if payload.move_items {
-                    cache_targets.push(source.absolute.clone());
+                    cache_targets.push(source.entry_path.clone());
                 }
                 results.push(json!({
                     "source": source.relative,

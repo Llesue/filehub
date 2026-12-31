@@ -1670,6 +1670,7 @@ pub async fn download(
         }
         return crate::files::serve_file(
             &headers,
+            Some(std::path::Path::new(&resolved.root.real_path)),
             &resolved.absolute,
             query.inline.unwrap_or(false),
         )
@@ -1729,7 +1730,13 @@ pub async fn download(
             .events
             .publish_share("share.downloaded", share.id, activity);
     }
-    crate::files::serve_file(&headers, &resolved.absolute, false).await
+    crate::files::serve_file(
+        &headers,
+        Some(std::path::Path::new(&resolved.root.real_path)),
+        &resolved.absolute,
+        false,
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1960,7 +1967,13 @@ async fn share_rtc_session(state: Arc<AppState>, share: Share, path: String, soc
     let Some((peer, mut data)) = crate::browser_rtc::negotiate(&mut signal, &stun).await else {
         return;
     };
-    let _ = crate::browser_rtc::browser_download(&mut data, &resolved.absolute, size).await;
+    let _ = crate::browser_rtc::browser_download(
+        &mut data,
+        std::path::Path::new(&resolved.root.real_path),
+        &resolved.absolute,
+        size,
+    )
+    .await;
     peer.close().await;
 }
 
@@ -1980,8 +1993,14 @@ pub async fn events(
     });
     let receiver = state.events.subscribe();
     let shutdown = state.shutdown.clone();
-    let stream =
-        futures_util::stream::unfold((receiver, deadline), move |(mut receiver, deadline)| {
+    let permit = state
+        .sse_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests)?;
+    let stream = futures_util::stream::unfold(
+        (receiver, deadline, permit),
+        move |(mut receiver, deadline, permit)| {
             let shutdown = shutdown.clone();
             async move {
                 loop {
@@ -2015,14 +2034,15 @@ pub async fn events(
                                 .id(event.id.to_string())
                                 .event(event.event)
                                 .data(data);
-                            return Some((Ok::<_, Infallible>(out), (receiver, deadline)));
+                            return Some((Ok::<_, Infallible>(out), (receiver, deadline, permit)));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                     }
                 }
             }
-        });
+        },
+    );
     let mut response = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
         .into_response();
@@ -2834,8 +2854,23 @@ async fn resolve_share_path(
     let resolved =
         crate::authz::resolve(state, share.creator_id, root.id, &combined, false).await?;
     let share_root = std::fs::canonicalize(&share.real_path).map_err(crate::fsops::io_error)?;
-    if !crate::platform::path_within(&resolved.absolute, &share_root) {
+    if !crate::platform::path_within(&resolved.absolute, &share_root)
+        || !crate::platform::path_within(&resolved.entry_path, &share_root)
+    {
         return Err(AppError::invalid_path("path escapes the shared directory"));
+    }
+    if !share_root_is_hidden(share) {
+        for candidate in [&resolved.absolute, &resolved.entry_path] {
+            let relative = candidate
+                .strip_prefix(&share_root)
+                .map_err(|_| AppError::invalid_path("path escapes the shared directory"))?;
+            if relative.components().any(|component| {
+                let part = component.as_os_str().to_string_lossy();
+                part.starts_with('.') && part != "." && part != ".."
+            }) {
+                return Err(AppError::NotFound);
+            }
+        }
     }
     Ok(resolved)
 }
@@ -2850,6 +2885,19 @@ async fn resolve_local_share_file(
     let resolved = crate::authz::resolve(state, share.creator_id, root.id, &base, false).await?;
     if resolved.absolute.is_dir() {
         return Err(AppError::NotFound);
+    }
+    if !share_root_is_hidden(share) {
+        let share_root = std::fs::canonicalize(&share.real_path).map_err(crate::fsops::io_error)?;
+        for candidate in [&resolved.absolute, &resolved.entry_path] {
+            if let Ok(relative) = candidate.strip_prefix(&share_root)
+                && relative.components().any(|component| {
+                    let part = component.as_os_str().to_string_lossy();
+                    part.starts_with('.') && part != "." && part != ".."
+                })
+            {
+                return Err(AppError::NotFound);
+            }
+        }
     }
     Ok(resolved)
 }

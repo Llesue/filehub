@@ -196,6 +196,7 @@ export interface Entry {
   created_at: number;
   mime_type: string;
   has_preview: boolean;
+  panorama?: boolean;
   shared?: boolean;
   symlink_state?: 'ok' | 'broken' | 'denied';
   symlink_target?: string | null;
@@ -491,6 +492,7 @@ export interface SearchEntry {
   created?: number;
   mime_type?: string;
   has_preview?: boolean;
+  panorama?: boolean;
   rank?: number;
   dir_size?: number | null;
   dir_size_source?: string | null;
@@ -1303,11 +1305,17 @@ export const api = {
   probeFile(
     root: number,
     path: string,
-  ): Promise<{ is_text: boolean; reason: string; size: number }> {
+  ): Promise<{
+    is_text: boolean;
+    reason: string;
+    size: number;
+    mode?: 'full' | 'light' | 'large';
+    encoding?: string | null;
+    bom?: boolean;
+    lossy?: boolean;
+  }> {
     const query = new URLSearchParams({ root: String(root), path });
-    return request<{ is_text: boolean; reason: string; size: number }>(
-      `/file/probe?${query.toString()}`,
-    );
+    return request(`/file/probe?${query.toString()}`);
   },
 
   dirVersion(root: number, path: string): Promise<{ mtime: number }> {
@@ -1319,6 +1327,33 @@ export const api = {
     const query = new URLSearchParams({ root: String(root), path });
     if (encoding) query.set('encoding', encoding);
     return request<FileContent>(`/file?${query.toString()}`);
+  },
+
+  getFileChunk(
+    root: number,
+    path: string,
+    offset: number,
+    limit: number,
+    encoding?: string,
+  ): Promise<{
+    offset: number;
+    next_offset: number;
+    eof: boolean;
+    encoding: string;
+    bom: boolean;
+    lossy: boolean;
+    base64: string;
+    etag: string;
+    size: number;
+  }> {
+    const query = new URLSearchParams({
+      root: String(root),
+      path,
+      offset: String(offset),
+      limit: String(limit),
+    });
+    if (encoding) query.set('encoding', encoding);
+    return request(`/file/chunk?${query.toString()}`);
   },
 
   saveFile(

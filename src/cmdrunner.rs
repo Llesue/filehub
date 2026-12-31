@@ -393,18 +393,17 @@ pub(crate) async fn execute(
         "touch" => {
             for path in args {
                 let resolved =
-                    authz::resolve(state, user_id, root.id, &join(&cwd, &path), true).await?;
-                match std::fs::symlink_metadata(&resolved.absolute) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        return Err(AppError::invalid_path(
-                            "touch does not follow symbolic links",
-                        ));
-                    }
-                    Ok(_) => continue,
-                    Err(_) => {}
+                    authz::resolve_entry(state, user_id, root.id, &join(&cwd, &path), true).await?;
+                if resolved.leaf_symlink {
+                    return Err(AppError::invalid_path(
+                        "touch does not follow symbolic links",
+                    ));
+                }
+                if std::fs::symlink_metadata(&resolved.entry_path).is_ok() {
+                    continue;
                 }
                 crate::usage::ensure_entry_capacity(state, &user, 1).await?;
-                let absolute = resolved.absolute.clone();
+                let absolute = resolved.entry_path.clone();
                 tokio::task::spawn_blocking(move || fsops::touch_file(&absolute))
                     .await
                     .map_err(|err| {
@@ -423,13 +422,13 @@ pub(crate) async fn execute(
             let mut items = Vec::with_capacity(paths.len());
             for path in &paths {
                 let resolved =
-                    authz::resolve(state, user_id, root.id, &join(&cwd, path), true).await?;
+                    authz::resolve_entry(state, user_id, root.id, &join(&cwd, path), true).await?;
                 if resolved.relative.is_empty() {
                     return Err(AppError::invalid_path(
                         "the root directory cannot be removed",
                     ));
                 }
-                let metadata = std::fs::symlink_metadata(&resolved.absolute)
+                let metadata = std::fs::symlink_metadata(&resolved.entry_path)
                     .map_err(|_| AppError::NotFound)?;
                 let is_dir = metadata.is_dir() && !metadata.file_type().is_symlink();
                 if is_dir && !recursive {
@@ -484,7 +483,12 @@ pub(crate) async fn execute(
                         u32::from_str_radix(&random[..8], 16).unwrap_or_default() % 10_000
                     );
                     let expires_at = crate::db::unix_now() + 60;
-                    state.cmd_confirmations.lock().insert(
+                    let mut pending = state.cmd_confirmations.lock();
+                    pending.retain(|_, entry| entry.expires_at > crate::db::unix_now());
+                    if pending.len() >= 4096 {
+                        return Err(AppError::TooManyRequests);
+                    }
+                    pending.insert(
                         key,
                         crate::state::CmdConfirmation {
                             user_id,
@@ -513,20 +517,20 @@ pub(crate) async fn execute(
             for (resolved, is_dir, _) in &items {
                 if *is_dir {
                     removed_entries = removed_entries.saturating_add(fsops::count_entries_limited(
-                        &resolved.absolute,
+                        &resolved.entry_path,
                         1_000_000,
                     ));
                 } else {
                     removed_entries = removed_entries.saturating_add(1);
                 }
-                let absolute = resolved.absolute.clone();
+                let absolute = resolved.entry_path.clone();
                 let relative = resolved.relative.clone();
                 tokio::task::spawn_blocking(move || fsops::remove_path(&absolute, &relative))
                     .await
                     .map_err(|err| {
                         AppError::internal(anyhow::anyhow!("rm task failed: {err}"))
                     })??;
-                cache_targets.push(resolved.absolute.clone());
+                cache_targets.push(resolved.entry_path.clone());
             }
             state
                 .invalidate_paths_exact(&cache_targets, Some(user_id))
@@ -569,10 +573,11 @@ pub(crate) async fn execute(
             let mut copied_bytes = 0_u64;
             for source in &sources {
                 let resolved =
-                    authz::resolve(state, user_id, root.id, &join(&cwd, source), false).await?;
-                wanted =
-                    wanted.saturating_add(fsops::count_entries_limited(&resolved.absolute, 10_000));
-                let size_path = resolved.absolute.clone();
+                    authz::resolve_entry(state, user_id, root.id, &join(&cwd, source), false)
+                        .await?;
+                wanted = wanted
+                    .saturating_add(fsops::count_entries_limited(&resolved.entry_path, 10_000));
+                let size_path = resolved.entry_path.clone();
                 copied_bytes = copied_bytes.saturating_add(
                     tokio::task::spawn_blocking(move || fsops::path_size(&size_path))
                         .await
@@ -596,7 +601,8 @@ pub(crate) async fn execute(
             }
             for source in sources {
                 let source =
-                    authz::resolve(state, user_id, root.id, &join(&cwd, &source), false).await?;
+                    authz::resolve_entry(state, user_id, root.id, &join(&cwd, &source), false)
+                        .await?;
                 if source.relative.is_empty() {
                     return Err(AppError::invalid_path(
                         "the root directory cannot be copied",
@@ -604,7 +610,7 @@ pub(crate) async fn execute(
                 }
                 let target_relative = if dest.absolute.is_dir() {
                     let name = source
-                        .absolute
+                        .entry_path
                         .file_name()
                         .and_then(|value| value.to_str())
                         .ok_or_else(|| AppError::invalid_path("invalid source name"))?;
@@ -613,8 +619,8 @@ pub(crate) async fn execute(
                     dest.relative.clone()
                 };
                 let target_resolved =
-                    authz::resolve(state, user_id, root.id, &target_relative, true).await?;
-                let target = target_resolved.absolute;
+                    authz::resolve_entry(state, user_id, root.id, &target_relative, true).await?;
+                let target = target_resolved.entry_path;
                 if let Ok(meta) = std::fs::symlink_metadata(&target)
                     && meta.file_type().is_symlink()
                 {
@@ -622,14 +628,17 @@ pub(crate) async fn execute(
                         "refusing to overwrite a symbolic link",
                     ));
                 }
-                if source.absolute.is_dir()
-                    && (target == source.absolute || target.starts_with(&source.absolute))
+                if source.entry_path.is_dir()
+                    && !std::fs::symlink_metadata(&source.entry_path)
+                        .map(|metadata| metadata.file_type().is_symlink())
+                        .unwrap_or(false)
+                    && (target == source.entry_path || target.starts_with(&source.entry_path))
                 {
                     return Err(AppError::invalid_path(
                         "cannot copy a directory into itself",
                     ));
                 }
-                let source_path = source.absolute.clone();
+                let source_path = source.entry_path.clone();
                 let target_for_usage = target.clone();
                 tokio::task::spawn_blocking(move || copy_path(&source_path, &target, recursive))
                     .await
@@ -686,13 +695,14 @@ pub(crate) async fn execute(
             }
             for source in sources {
                 let source =
-                    authz::resolve(state, user_id, root.id, &join(&cwd, &source), true).await?;
+                    authz::resolve_entry(state, user_id, root.id, &join(&cwd, &source), true)
+                        .await?;
                 if source.relative.is_empty() {
                     return Err(AppError::invalid_path("the root directory cannot be moved"));
                 }
                 let target_relative = if dest.absolute.is_dir() {
                     let name = source
-                        .absolute
+                        .entry_path
                         .file_name()
                         .and_then(|value| value.to_str())
                         .ok_or_else(|| AppError::invalid_path("invalid source name"))?;
@@ -701,8 +711,8 @@ pub(crate) async fn execute(
                     dest.relative.clone()
                 };
                 let target_resolved =
-                    authz::resolve(state, user_id, root.id, &target_relative, true).await?;
-                let target = target_resolved.absolute;
+                    authz::resolve_entry(state, user_id, root.id, &target_relative, true).await?;
+                let target = target_resolved.entry_path;
                 if let Ok(meta) = std::fs::symlink_metadata(&target)
                     && meta.file_type().is_symlink()
                 {
@@ -710,15 +720,18 @@ pub(crate) async fn execute(
                         "refusing to overwrite a symbolic link",
                     ));
                 }
-                if source.absolute.is_dir()
-                    && (target == source.absolute || target.starts_with(&source.absolute))
+                if source.entry_path.is_dir()
+                    && !std::fs::symlink_metadata(&source.entry_path)
+                        .map(|metadata| metadata.file_type().is_symlink())
+                        .unwrap_or(false)
+                    && (target == source.entry_path || target.starts_with(&source.entry_path))
                 {
                     return Err(AppError::invalid_path(
                         "cannot move a directory into itself",
                     ));
                 }
-                let source_path = source.absolute.clone();
-                let source_target_cache = source.absolute.clone();
+                let source_path = source.entry_path.clone();
+                let source_target_cache = source.entry_path.clone();
                 let target_for_cache = target.clone();
                 tokio::task::spawn_blocking(move || move_path(&source_path, &target))
                     .await
@@ -738,19 +751,47 @@ pub(crate) async fn execute(
             if args.len() != 2 {
                 return Err(AppError::bad_request("ln requires target and link name"));
             }
-            let target =
-                authz::resolve(state, user_id, root.id, &join(&cwd, &args[0]), false).await?;
-            if !target.absolute.exists() {
-                return Err(AppError::NotFound);
-            }
-            let link = authz::resolve(state, user_id, root.id, &join(&cwd, &args[1]), true).await?;
-            crate::usage::ensure_entry_capacity(state, &user, 1).await?;
-            let target_path = target.absolute.clone();
-            let link_path = link.absolute.clone();
             let symlink = flags.contains(&'s');
             if symlink && !state.settings().settings.symlinks.allow_create {
                 return Err(AppError::Forbidden);
             }
+            let link =
+                authz::resolve_entry(state, user_id, root.id, &join(&cwd, &args[1]), true).await?;
+            if link.leaf_symlink || std::fs::symlink_metadata(&link.entry_path).is_ok() {
+                return Err(AppError::conflict("link path already exists"));
+            }
+            let target_path = if symlink {
+                let target =
+                    authz::resolve(state, user_id, root.id, &join(&cwd, &args[0]), false).await?;
+                if !target.absolute.exists() {
+                    return Err(AppError::NotFound);
+                }
+                target.absolute
+            } else {
+                // A hard link shares the target inode. Never allow it to
+                // escape the current root or bypass a read-only root/trusted
+                // link policy.
+                let target =
+                    authz::resolve_entry(state, user_id, root.id, &join(&cwd, &args[0]), false)
+                        .await?;
+                if target.leaf_symlink
+                    || target.used_trusted
+                    || target.entry_read_only
+                    || target.access_read_only
+                {
+                    return Err(AppError::Forbidden);
+                }
+                let root_canonical = std::fs::canonicalize(&root.real_path)
+                    .map_err(|_| AppError::invalid_path("invalid root"))?;
+                if !crate::platform::path_within(&target.entry_path, &root_canonical)
+                    || !target.entry_path.is_file()
+                {
+                    return Err(AppError::Forbidden);
+                }
+                target.entry_path
+            };
+            crate::usage::ensure_entry_capacity(state, &user, 1).await?;
+            let link_path = link.entry_path.clone();
             tokio::task::spawn_blocking(move || {
                 if symlink {
                     crate::platform::create_symlink(&target_path, &link_path)
@@ -886,9 +927,13 @@ pub(crate) async fn execute(
                     (cwd.clone(), true)
                 } else {
                     let resolved =
-                        authz::resolve(state, user_id, root.id, &join(&cwd, &target), true).await?;
-                    let exists = std::fs::symlink_metadata(&resolved.absolute).is_ok();
-                    if exists && !resolved.absolute.is_dir() {
+                        authz::resolve_entry(state, user_id, root.id, &join(&cwd, &target), true)
+                            .await?;
+                    if resolved.leaf_symlink {
+                        return Err(AppError::invalid_path("unzip target is a symbolic link"));
+                    }
+                    let exists = std::fs::symlink_metadata(&resolved.entry_path).is_ok();
+                    if exists && !resolved.entry_path.is_dir() {
                         return Err(AppError::bad_request("target is a file, not a directory"));
                     }
                     (resolved.relative, exists)
@@ -913,14 +958,18 @@ pub(crate) async fn execute(
                 } else {
                     format!("{parent}/{stem}")
                 };
-                let resolved = authz::resolve(state, user_id, root.id, &target, true).await?;
+                let resolved = authz::resolve_entry(state, user_id, root.id, &target, true).await?;
+                if resolved.leaf_symlink {
+                    return Err(AppError::invalid_path("unzip target is a symbolic link"));
+                }
                 (resolved.relative, false)
             };
             if existing {
                 let archive_path = archive_resolved.absolute.clone();
-                let target_path = authz::resolve(state, user_id, root.id, &target_relative, true)
-                    .await?
-                    .absolute;
+                let target_path =
+                    authz::resolve_entry(state, user_id, root.id, &target_relative, true)
+                        .await?
+                        .entry_path;
                 tokio::task::spawn_blocking(move || {
                     crate::unzip::ensure_no_conflicts(&archive_path, &target_path)
                 })
@@ -1242,7 +1291,7 @@ async fn cross_root_transfer(
     let same_root = source_root_ids.contains(&dest_root_id);
     let mut resolved_sources = Vec::with_capacity(sources.len());
     for (root_id, path) in &sources {
-        let resolved = authz::resolve(state, user_id, *root_id, path, move_items).await?;
+        let resolved = authz::resolve_entry(state, user_id, *root_id, path, move_items).await?;
         if resolved.relative.is_empty() {
             return Err(AppError::invalid_path(if move_items {
                 "the root directory cannot be moved"
@@ -1250,14 +1299,18 @@ async fn cross_root_transfer(
                 "the root directory cannot be copied"
             }));
         }
-        if resolved.absolute.is_dir() && !recursive && !move_items {
+        let source_is_dir = resolved.entry_path.is_dir()
+            && !std::fs::symlink_metadata(&resolved.entry_path)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false);
+        if source_is_dir && !recursive && !move_items {
             return Err(AppError::bad_request("directory requires -r"));
         }
         let target = dest
             .absolute
-            .join(resolved.absolute.file_name().unwrap_or_default());
-        if resolved.absolute.is_dir()
-            && (target == resolved.absolute || target.starts_with(&resolved.absolute))
+            .join(resolved.entry_path.file_name().unwrap_or_default());
+        if source_is_dir
+            && (target == resolved.entry_path || target.starts_with(&resolved.entry_path))
         {
             return Err(AppError::invalid_path(if move_items {
                 "cannot move a directory into itself"
@@ -1269,10 +1322,10 @@ async fn cross_root_transfer(
     }
     if same_root {
         for resolved in &resolved_sources {
-            let source = resolved.absolute.clone();
+            let source = resolved.entry_path.clone();
             let target = dest
                 .absolute
-                .join(resolved.absolute.file_name().unwrap_or_default());
+                .join(resolved.entry_path.file_name().unwrap_or_default());
             if move_items {
                 tokio::task::spawn_blocking(move || move_path(&source, &target))
                     .await

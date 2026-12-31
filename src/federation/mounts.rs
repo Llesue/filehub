@@ -459,6 +459,7 @@ pub async fn probe(
     Json(request): Json<ProbeRequest>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
     require_outbound(&state, &current.user)?;
     if !state
         .public_rate
@@ -504,7 +505,14 @@ pub async fn preview(
     Json(request): Json<PreviewRequest>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
     require_outbound(&state, &current.user)?;
+    if !state
+        .public_rate
+        .allow(&format!("federation-preview:{}", current.user.id), 20, 60)
+    {
+        return Err(AppError::TooManyRequests);
+    }
     let url = ssrf::normalize_url(&request.url);
     let target = target_for(&state, &url).await?;
     let client = PeerClient::new(
@@ -2176,6 +2184,7 @@ pub async fn test(
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
     let current = auth::current_user(&state, &headers).await?;
+    auth::require_csrf(&current, &headers)?;
     let mount = state
         .db
         .federation_mount(id, current.user.id)

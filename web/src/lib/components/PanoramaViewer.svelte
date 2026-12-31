@@ -32,6 +32,15 @@ uniform float u_tanHalf;
 uniform float u_aspect;
 out vec4 out_color;
 const float PI = 3.141592653589793;
+vec2 uv_for(vec3 dir) {
+  return vec2(0.5 + atan(dir.x, -dir.z) / (2.0 * PI),
+              0.5 - asin(clamp(dir.y, -1.0, 1.0)) / PI);
+}
+vec2 wrapped_delta(vec2 delta) {
+  if (delta.x > 0.5) delta.x -= 1.0;
+  else if (delta.x < -0.5) delta.x += 1.0;
+  return delta;
+}
 void main() {
   vec3 dir = normalize(vec3(v_ndc.x * u_tanHalf * u_aspect, v_ndc.y * u_tanHalf, -1.0));
   float cp = cos(u_pitch);
@@ -40,9 +49,10 @@ void main() {
   float cy = cos(u_yaw);
   float sy = sin(u_yaw);
   dir = vec3(cy * dir.x + sy * dir.z, dir.y, -sy * dir.x + cy * dir.z);
-  float u = 0.5 + atan(dir.x, -dir.z) / (2.0 * PI);
-  float v = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / PI;
-  out_color = vec4(texture(u_texture, vec2(u, v)).rgb, 1.0);
+  vec2 uv = uv_for(dir);
+  vec2 dx = wrapped_delta(uv_for(normalize(dir + dFdx(dir))) - uv);
+  vec2 dy = wrapped_delta(uv_for(normalize(dir + dFdy(dir))) - uv);
+  out_color = vec4(textureGrad(u_texture, uv, dx, dy).rgb, 1.0);
 }
 `;
 

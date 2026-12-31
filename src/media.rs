@@ -327,7 +327,7 @@ pub async fn transcoded(
     if !target.is_file() {
         return Err(AppError::NotFound);
     }
-    crate::files::serve_file(&headers, &target, true).await
+    crate::files::serve_file(&headers, None, &target, true).await
 }
 
 #[derive(Debug, Deserialize)]

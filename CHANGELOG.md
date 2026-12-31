@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1.0 - 2027-01-01
+
+### Added
+
+- Large text files open read-only in a chunked viewer; files up to 8 MiB use a lightweight plain-text editor without live Markdown preview.
+- Complete uninstall support for Linux and Windows, keeping configuration and data unless explicitly purged.
+- Panorama thumbnails show a 360° badge.
+
+### Fixed
+
+- Deleting or renaming symlinks no longer affects their targets, and hard links cannot bypass read-only roots or trusted links.
+- Public shares cannot expose hidden files through symlinks.
+- The 360° panorama seam no longer shows a dashed line, and the lightbox background no longer shows occasional vertical artifacts.
+- Missing CSRF and token-scope checks were added to remote probe/preview/test and hash batch endpoints.
+- Setup warns when listening on plaintext HTTP outside loopback.
+
 ## v1.0.2 - 2026-12-29
 
 ### Fixed

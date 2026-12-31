@@ -313,6 +313,9 @@ impl Default for MediaSettings {
 pub struct EditorSettings {
     pub enabled: bool,
     pub max_file_bytes: u64,
+    /// Files up to this size open in lightweight plain-text edit mode; larger
+    /// text files open in the read-only chunked viewer.
+    pub large_edit_max_bytes: u64,
 }
 
 impl Default for EditorSettings {
@@ -320,6 +323,7 @@ impl Default for EditorSettings {
         Self {
             enabled: true,
             max_file_bytes: 2 * 1024 * 1024,
+            large_edit_max_bytes: 8 * 1024 * 1024,
         }
     }
 }

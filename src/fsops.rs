@@ -382,6 +382,51 @@ fn collect_one(
     Ok(())
 }
 
+/// Open a file for streaming/download with containment checks where the
+/// platform supports them. The final component is never followed as a symlink
+/// (the caller passes an already-resolved canonical target).
+pub(crate) fn open_read_file(root: Option<&Path>, path: &Path) -> Result<std::fs::File, AppError> {
+    #[cfg(target_os = "linux")]
+    if let Some(root) = root {
+        let canonical_root = std::fs::canonicalize(root).map_err(io_error)?;
+        if let Ok(relative) = path.strip_prefix(&canonical_root)
+            && !relative.as_os_str().is_empty()
+        {
+            use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2};
+            let root_fd = open(
+                &canonical_root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| io_error(std::io::Error::from_raw_os_error(error.raw_os_error())))?;
+            let fd = openat2(
+                &root_fd,
+                relative,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+            )
+            .map_err(|error| io_error(std::io::Error::from_raw_os_error(error.raw_os_error())))?;
+            return Ok(std::fs::File::from(fd));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|error| io_error(std::io::Error::from_raw_os_error(error.raw_os_error())))?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path).map_err(io_error)
+    }
+}
+
 pub fn remove_path(path: &Path, relative: &str) -> Result<(), AppError> {
     if relative.is_empty() {
         return Err(AppError::invalid_path(

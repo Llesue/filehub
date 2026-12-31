@@ -604,9 +604,7 @@ pub async fn post_hashes(
     if request.paths.is_empty() || request.paths.len() > 100 {
         return Err(AppError::bad_request("paths must contain 1 to 100 entries"));
     }
-    if current.auth_kind == auth::AuthKind::Session {
-        auth::require_csrf(&current, &headers)?;
-    }
+    auth::require_csrf(&current, &headers)?;
     let root = state
         .db
         .find_root(request.root, current.user.id)

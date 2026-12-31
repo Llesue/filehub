@@ -37,7 +37,45 @@ pub async fn resolve(
     let symlinks = state.settings().settings.symlinks.clone();
 
     tokio::task::spawn_blocking(move || {
-        resolve_sync(root, roots, path, require_write, &links, &symlinks)
+        resolve_sync(root, roots, path, require_write, &links, &symlinks, true)
+    })
+    .await
+    .map_err(|err| AppError::internal(anyhow::anyhow!("authorization task failed: {err}")))?
+}
+
+/// Resolve a directory entry without following a symlink leaf. Metadata
+/// operations (delete, rename, move, hard-link source) must use this so they
+/// act on the link itself rather than its target.
+pub async fn resolve_entry(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root_id: i64,
+    path: &str,
+    require_write: bool,
+) -> Result<ResolvedPath, AppError> {
+    let roots = state
+        .db
+        .list_roots(user_id)
+        .await
+        .map_err(AppError::internal)?;
+    let root = roots
+        .iter()
+        .find(|root| root.id == root_id)
+        .cloned()
+        .ok_or(AppError::NotFound)?;
+    if root.is_remote() {
+        return Err(AppError::RemoteUnsupported);
+    }
+    let links = state
+        .db
+        .list_trusted_links()
+        .await
+        .map_err(AppError::internal)?;
+    let path = path.to_owned();
+    let symlinks = state.settings().settings.symlinks.clone();
+
+    tokio::task::spawn_blocking(move || {
+        resolve_sync(root, roots, path, require_write, &links, &symlinks, false)
     })
     .await
     .map_err(|err| AppError::internal(anyhow::anyhow!("authorization task failed: {err}")))?
@@ -62,6 +100,30 @@ pub async fn resolve_many_results(
     root_id: i64,
     paths: Vec<String>,
     require_write: bool,
+) -> Result<Vec<Result<ResolvedPath, AppError>>, AppError> {
+    resolve_many_inner(state, user_id, root_id, paths, require_write, true).await
+}
+
+pub async fn resolve_many_entry(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root_id: i64,
+    paths: Vec<String>,
+    require_write: bool,
+) -> Result<Vec<ResolvedPath>, AppError> {
+    resolve_many_inner(state, user_id, root_id, paths, require_write, false)
+        .await?
+        .into_iter()
+        .collect()
+}
+
+async fn resolve_many_inner(
+    state: &Arc<AppState>,
+    user_id: i64,
+    root_id: i64,
+    paths: Vec<String>,
+    require_write: bool,
+    follow_leaf: bool,
 ) -> Result<Vec<Result<ResolvedPath, AppError>>, AppError> {
     let roots = state
         .db
@@ -93,6 +155,7 @@ pub async fn resolve_many_results(
                     require_write,
                     &links,
                     &symlinks,
+                    follow_leaf,
                 )
             })
             .collect()
@@ -108,6 +171,7 @@ fn resolve_sync(
     require_write: bool,
     links: &[TrustedLink],
     symlinks: &SymlinkSettings,
+    follow_leaf: bool,
 ) -> Result<ResolvedPath, AppError> {
     if path.len() > 4096 || path.contains('\0') || path.contains('\\') || path.starts_with('/') {
         return Err(AppError::invalid_path("invalid path"));
@@ -154,6 +218,9 @@ fn resolve_sync(
     let mut access_override: Option<bool> = None;
     let mut used_trusted = false;
     let mut hops = 0usize;
+    let mut entry_path = root_path.clone();
+    let mut leaf_symlink = false;
+    let mut leaf_entry_read_only = root.read_only;
 
     for (index, component) in components.iter().enumerate() {
         let next = current.join(component);
@@ -165,9 +232,29 @@ fn resolve_sync(
                 if hops > symlinks.max_hops {
                     return Err(AppError::invalid_path("too many symbolic link hops"));
                 }
+                if is_last {
+                    entry_path = next.clone();
+                    leaf_symlink = true;
+                    leaf_entry_read_only = access_ro_for(&roots, &root, &current, access_override);
+                    if !follow_leaf {
+                        // Metadata resolution: the leaf link itself is the
+                        // target; its destination is irrelevant.
+                        current = entry_path.clone();
+                        break;
+                    }
+                }
                 let link_path = next.to_string_lossy().to_string();
-                let target = std::fs::canonicalize(&next)
-                    .map_err(|_| AppError::invalid_path("broken symlink"))?;
+                let target = match std::fs::canonicalize(&next) {
+                    Ok(target) => target,
+                    Err(_) if is_last => {
+                        // A broken leaf symlink has no content target, but the
+                        // directory entry itself still exists and must be
+                        // removable/rename-able through entry_path.
+                        current = entry_path.clone();
+                        break;
+                    }
+                    Err(_) => return Err(AppError::invalid_path("broken symlink")),
+                };
                 let target_metadata = std::fs::metadata(&target)
                     .map_err(|_| AppError::invalid_path("symlink target is unavailable"))?;
 
@@ -221,7 +308,9 @@ fn resolve_sync(
         current = next;
     }
 
-    let absolute = if current.exists() {
+    let absolute = if !follow_leaf && leaf_symlink {
+        entry_path.clone()
+    } else if current.exists() {
         std::fs::canonicalize(&current)
             .map_err(|_| AppError::invalid_path("path cannot be resolved"))?
     } else {
@@ -235,6 +324,9 @@ fn resolve_sync(
             None => parent,
         }
     };
+    if !leaf_symlink {
+        entry_path = absolute.clone();
+    }
 
     let effective_root = roots
         .iter()
@@ -253,6 +345,15 @@ fn resolve_sync(
     if let Some(override_value) = access_override {
         access_read_only = override_value;
     }
+    if leaf_symlink && absolute == entry_path {
+        // Broken symlink has no content target; use the entry permission.
+        access_read_only = leaf_entry_read_only;
+    }
+    let entry_read_only = if leaf_symlink {
+        leaf_entry_read_only
+    } else {
+        access_read_only
+    };
 
     if require_write && access_read_only {
         return Err(AppError::Forbidden);
@@ -262,6 +363,27 @@ fn resolve_sync(
         root,
         relative,
         absolute,
+        entry_path,
         access_read_only,
+        entry_read_only,
+        leaf_symlink,
+        used_trusted,
     })
+}
+
+fn access_ro_for(
+    roots: &[Root],
+    fallback: &Root,
+    path: &Path,
+    override_value: Option<bool>,
+) -> bool {
+    if let Some(value) = override_value {
+        return value;
+    }
+    roots
+        .iter()
+        .filter(|candidate| crate::platform::path_within(path, Path::new(&candidate.real_path)))
+        .max_by_key(|candidate| candidate.real_path.len())
+        .map(|candidate| candidate.read_only)
+        .unwrap_or(fallback.read_only)
 }

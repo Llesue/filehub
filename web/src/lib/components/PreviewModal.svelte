@@ -1518,6 +1518,7 @@
     tileCompositor = null;
     tilesActive = false;
     tileRenderActive = false;
+    if (tileCanvas) tileCanvas.style.clipPath = '';
   }
 
   function fallbackFromVirtualTiles(): void {
@@ -1625,15 +1626,34 @@
         contentLeft = frameRect.left + (frameRect.width - contentWidth) / 2;
         contentTop = frameRect.top + (frameRect.height - contentHeight) / 2;
       }
+      const contentRect = {
+        x: contentLeft - stageRect.left,
+        y: contentTop - stageRect.top,
+        width: contentWidth,
+        height: contentHeight,
+      };
+      // The tile canvas covers the whole stage for simple NDC math, but must
+      // only be visible over the image itself. Clipping it to the content
+      // rect prevents transparent WebGPU canvas compositing artifacts from
+      // showing up as vertical lines in the lightbox background.
+      const clipLeft = Math.max(0, contentRect.x);
+      const clipTop = Math.max(0, contentRect.y);
+      const clipRight = Math.min(stageRect.width, contentRect.x + contentRect.width);
+      const clipBottom = Math.min(stageRect.height, contentRect.y + contentRect.height);
+      if (tileCanvas) {
+        if (clipRight > clipLeft && clipBottom > clipTop) {
+          tileCanvas.style.clipPath = `inset(${clipTop}px ${Math.max(
+            0,
+            stageRect.width - clipRight,
+          )}px ${Math.max(0, stageRect.height - clipBottom)}px ${clipLeft}px)`;
+        } else {
+          tileCanvas.style.clipPath = 'inset(50%)';
+        }
+      }
       const drawn = compositor.render({
         canvasWidth: stageRect.width,
         canvasHeight: stageRect.height,
-        rect: {
-          x: contentLeft - stageRect.left,
-          y: contentTop - stageRect.top,
-          width: contentWidth,
-          height: contentHeight,
-        },
+        rect: contentRect,
       });
       if (drawn && !tileRenderActive) tileRenderActive = true;
       if (zoomAnimating && tilesActive) requestTileRender();
@@ -2231,7 +2251,7 @@
     z-index: 80;
     display: flex;
     flex-direction: column;
-    background: rgb(8 8 10 / 90%);
+    background: rgb(8 8 10);
     color: var(--lightbox-fg);
   }
 

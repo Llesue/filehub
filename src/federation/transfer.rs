@@ -1938,9 +1938,9 @@ async fn delete_sources(
         return Ok(());
     }
     for path in paths {
-        let resolved = crate::authz::resolve(state, user_id, root.id, path, true).await?;
+        let resolved = crate::authz::resolve_entry(state, user_id, root.id, path, true).await?;
         tokio::task::spawn_blocking(move || {
-            crate::fsops::remove_path(&resolved.absolute, &resolved.relative)
+            crate::fsops::remove_path(&resolved.entry_path, &resolved.relative)
         })
         .await
         .map_err(|error| AppError::internal(anyhow::anyhow!("delete task failed: {error}")))??;
@@ -1963,8 +1963,11 @@ async fn set_destination_mtime(
             .map_err(|error| error.into_app())?;
         return Ok(());
     }
-    let resolved = crate::authz::resolve(state, user_id, root.id, relative, true).await?;
-    let path = resolved.absolute;
+    let resolved = crate::authz::resolve_entry(state, user_id, root.id, relative, true).await?;
+    if resolved.leaf_symlink {
+        return Ok(());
+    }
+    let path = resolved.entry_path;
     let modified = std::time::UNIX_EPOCH
         .checked_add(std::time::Duration::from_secs(modified as u64))
         .ok_or_else(|| AppError::bad_request("mtime is out of range"))?;

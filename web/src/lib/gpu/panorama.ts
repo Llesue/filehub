@@ -41,6 +41,23 @@ fn vs(@builtin(vertex_index) index: u32) -> VertexOut {
   return out;
 }
 
+fn uv_for(dir: vec3<f32>) -> vec2<f32> {
+  let PI = 3.141592653589793;
+  let uCoord = 0.5 + atan2(dir.x, -dir.z) / (2.0 * PI);
+  let vCoord = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / PI;
+  return vec2<f32>(uCoord, vCoord);
+}
+
+fn wrapped_delta(value: vec2<f32>) -> vec2<f32> {
+  var delta = value;
+  if (delta.x > 0.5) {
+    delta.x -= 1.0;
+  } else if (delta.x < -0.5) {
+    delta.x += 1.0;
+  }
+  return delta;
+}
+
 @fragment
 fn fs(input: VertexOut) -> @location(0) vec4<f32> {
   let dir0 = normalize(vec3<f32>(
@@ -62,10 +79,13 @@ fn fs(input: VertexOut) -> @location(0) vec4<f32> {
     dir1.y,
     -sy * dir1.x + cy * dir1.z
   );
-  let PI = 3.141592653589793;
-  let uCoord = 0.5 + atan2(dir.x, -dir.z) / (2.0 * PI);
-  let vCoord = 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / PI;
-  let sampled = textureSample(panoramaTexture, panoramaSampler, vec2<f32>(uCoord, vCoord));
+  let uv = uv_for(dir);
+  // atan2 has a jump at the equirectangular seam. Use wrapped finite
+  // difference directions instead of implicit screen-space derivatives so
+  // the seam does not select a broken mip level.
+  let dx = wrapped_delta(uv_for(normalize(dir + dpdx(dir))) - uv);
+  let dy = wrapped_delta(uv_for(normalize(dir + dpdy(dir))) - uv);
+  let sampled = textureSampleGrad(panoramaTexture, panoramaSampler, uv, dx, dy);
   return vec4<f32>(sampled.rgb, 1.0);
 }
 `;
@@ -198,7 +218,9 @@ export async function createWebGpuPanoramaEngine(
       mipmapFilter: 'linear',
     });
     const blitSampler = device.createSampler({
-      addressModeU: 'clamp-to-edge',
+      // Keep horizontal mip generation seam-aware so the wrap edge matches
+      // the equirectangular sampler.
+      addressModeU: 'repeat',
       addressModeV: 'clamp-to-edge',
       magFilter: 'linear',
       minFilter: 'linear',

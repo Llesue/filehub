@@ -173,6 +173,8 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,
     pub ip_limiter: RateLimiter,
     pub password_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Bounds concurrent long-lived SSE streams (authenticated and public).
+    pub sse_semaphore: Arc<Semaphore>,
     pub delete_tokens: Mutex<HashMap<String, DeletePreview>>,
     pub cmd_confirmations: Mutex<HashMap<String, CmdConfirmation>>,
     pub share_tickets: Mutex<HashMap<String, ShareTicket>>,
@@ -382,6 +384,7 @@ impl AppState {
             rate_limiter: RateLimiter::new(),
             ip_limiter: RateLimiter::with(30, Duration::from_secs(60), 4096),
             password_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            sse_semaphore: Arc::new(Semaphore::new(128)),
             delete_tokens: Mutex::new(HashMap::new()),
             cmd_confirmations: Mutex::new(HashMap::new()),
             share_tickets: Mutex::new(HashMap::new()),
@@ -437,8 +440,11 @@ impl AppState {
     }
 
     pub fn upload_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.upload_locks
-            .lock()
+        let mut locks = self.upload_locks.lock();
+        // Entries only kept by the map itself are idle and can be reclaimed.
+        // Active holders/waiters have strong_count > 1 and stay protected.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks
             .entry(key.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()

@@ -18,6 +18,7 @@ export interface BrowserItem {
   modified: number;
   mimeType?: string | null;
   hasPreview: boolean;
+  panorama?: boolean;
   hidden?: boolean;
   isSymlink?: boolean;
   symlinkState?: 'ok' | 'broken' | 'denied';

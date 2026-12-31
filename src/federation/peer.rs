@@ -1272,11 +1272,16 @@ async fn resolve_grant(
         if require_write && (root.read_only || grant.mode != "rw") {
             return Err(AppError::Forbidden);
         }
+        let read_only = root.read_only || grant.mode != "rw";
         return Ok(crate::pathresolver::ResolvedPath {
-            access_read_only: root.read_only || grant.mode != "rw",
+            access_read_only: read_only,
+            entry_read_only: read_only,
             root,
             relative: String::new(),
-            absolute: canonical,
+            absolute: canonical.clone(),
+            entry_path: canonical,
+            leaf_symlink: false,
+            used_trusted: false,
         });
     }
     if require_write && (root.read_only || grant.mode != "rw") {
@@ -2044,6 +2049,7 @@ pub async fn list(
         .map(decode_cursor)
         .transpose()?
         .unwrap_or(0);
+    let listing_base = resolved.absolute.clone();
     let entries = tokio::task::spawn_blocking(move || fsops::list_dir(&resolved, &sort, &order))
         .await
         .map_err(|error| AppError::internal(anyhow::Error::from(error)))??;
@@ -2065,11 +2071,24 @@ pub async fn list(
             && state.ffmpeg.is_some()
     };
     let total = entries.len();
-    let page: Vec<Value> = entries
-        .drain(..)
-        .skip(offset)
-        .take(limit)
+    let page_entries: Vec<_> = entries.drain(..).skip(offset).take(limit).collect();
+    let panorama_paths: Vec<(String, std::path::PathBuf)> = page_entries
+        .iter()
+        .filter(|entry| !entry.is_dir && entry.mime_type.starts_with("image/"))
+        .map(|entry| (entry.name.clone(), listing_base.join(&entry.name)))
+        .collect();
+    let panorama_flags = tokio::task::spawn_blocking(move || {
+        panorama_paths
+            .into_iter()
+            .filter_map(|(name, path)| crate::properties::is_panorama_path(&path).then_some(name))
+            .collect::<std::collections::HashSet<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let page: Vec<Value> = page_entries
+        .into_iter()
         .map(|entry| {
+            let panorama = panorama_flags.contains(&entry.name);
             json!({
                 "name": entry.name,
                 "hidden": entry.hidden,
@@ -2085,6 +2104,7 @@ pub async fn list(
                 "writable": entry.writable,
                 "can_delete": entry.can_delete,
                 "hardlink_count": entry.hardlink_count,
+                "panorama": panorama,
             })
         })
         .collect();
@@ -2466,7 +2486,13 @@ pub async fn download(
         .map(|metadata| metadata.len() as i64)
         .unwrap_or_default();
     let started = Instant::now();
-    let response = crate::files::serve_file(&headers, &resolved.absolute, inline).await;
+    let response = crate::files::serve_file(
+        &headers,
+        Some(std::path::Path::new(&resolved.root.real_path)),
+        &resolved.absolute,
+        inline,
+    )
+    .await;
     let _ = state
         .db
         .federation_log(
@@ -2537,7 +2563,7 @@ pub async fn mkdir(
                 );
             }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
-            let absolute = resolved.absolute.clone();
+            let absolute = resolved.entry_path.clone();
             let relative = request.path.clone();
             let started = Instant::now();
             let result = tokio::task::spawn_blocking(move || fsops::create_directory(&absolute))
@@ -2617,8 +2643,11 @@ pub async fn touch(
                 );
             }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
-            let absolute = resolved.absolute.clone();
-            if absolute.exists() {
+            if resolved.leaf_symlink {
+                return Err(AppError::Conflict("path already exists".to_owned()));
+            }
+            let absolute = resolved.entry_path.clone();
+            if std::fs::symlink_metadata(&absolute).is_ok() {
                 return Err(AppError::Conflict("path already exists".to_owned()));
             }
             let relative = request.path.clone();
@@ -2685,7 +2714,12 @@ pub async fn set_mtime(
                 return Ok(Json(value).into_response());
             }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
-            let absolute = resolved.absolute.clone();
+            if resolved.leaf_symlink {
+                return Err(AppError::invalid_path(
+                    "set-mtime does not follow symbolic links",
+                ));
+            }
+            let absolute = resolved.entry_path.clone();
             if mtime > 0 {
                 let modified = std::time::UNIX_EPOCH
                     .checked_add(Duration::from_secs(mtime as u64))
@@ -2769,16 +2803,16 @@ pub async fn rename(
             }
             let resolved = resolve_grant(&state, &grant, &request.path, true).await?;
             let target = resolved
-                .absolute
+                .entry_path
                 .parent()
                 .ok_or(AppError::bad_request("cannot rename root"))?
                 .join(&request.name);
-            if target.exists() {
+            if std::fs::symlink_metadata(&target).is_ok() {
                 return Err(AppError::Conflict("target already exists".to_owned()));
             }
             let relative = request.path.clone();
             let started = Instant::now();
-            let source = resolved.absolute.clone();
+            let source = resolved.entry_path.clone();
             let result = tokio::task::spawn_blocking(move || fsops::rename_path(&source, &target))
                 .await
                 .map_err(|error| AppError::internal(anyhow::Error::from(error)))?;
@@ -2889,7 +2923,7 @@ pub async fn delete(
                 }
                 match resolve_grant(&state, &grant, &path, true).await {
                     Ok(resolved) => {
-                        let absolute = resolved.absolute.clone();
+                        let absolute = resolved.entry_path.clone();
                         let relative = path.clone();
                         let started = Instant::now();
                         let result = tokio::task::spawn_blocking(move || {
@@ -3397,8 +3431,11 @@ pub async fn unzip(
     }
     let (target, existing) = if let Some(target) = request.target.clone() {
         let resolved = resolve_grant(&state, grant, &target, true).await?;
-        let exists = std::fs::symlink_metadata(&resolved.absolute).is_ok();
-        if exists && !resolved.absolute.is_dir() {
+        if resolved.leaf_symlink {
+            return Err(AppError::invalid_path("unzip target is a symbolic link"));
+        }
+        let exists = std::fs::symlink_metadata(&resolved.entry_path).is_ok();
+        if exists && !resolved.entry_path.is_dir() {
             return Err(AppError::bad_request("target is a file, not a directory"));
         }
         (resolved.relative, exists)
@@ -3423,12 +3460,17 @@ pub async fn unzip(
             format!("{parent}/{stem}")
         };
         let resolved = resolve_grant(&state, grant, &relative, true).await?;
-        let exists = std::fs::symlink_metadata(&resolved.absolute).is_ok();
+        if resolved.leaf_symlink {
+            return Err(AppError::invalid_path("unzip target is a symbolic link"));
+        }
+        let exists = std::fs::symlink_metadata(&resolved.entry_path).is_ok();
         (resolved.relative, exists)
     };
     if existing {
         let archive_path = archive.absolute.clone();
-        let target_path = resolve_grant(&state, grant, &target, true).await?.absolute;
+        let target_path = resolve_grant(&state, grant, &target, true)
+            .await?
+            .entry_path;
         tokio::task::spawn_blocking(move || {
             crate::unzip::ensure_no_conflicts(&archive_path, &target_path)
         })
@@ -3438,7 +3480,9 @@ pub async fn unzip(
         })??;
     }
     let archive_path = archive.absolute.clone();
-    let target_path = resolve_grant(&state, grant, &target, true).await?.absolute;
+    let target_path = resolve_grant(&state, grant, &target, true)
+        .await?
+        .entry_path;
     let limits = crate::unzip::UnzipLimits::from_settings(&state.settings().settings.downloads);
     let result = tokio::task::spawn_blocking(move || {
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -4372,7 +4416,7 @@ async fn transfer(
                 continue;
             }
         };
-        let Some(name) = source.absolute.file_name().map(|name| name.to_owned()) else {
+        let Some(name) = source.entry_path.file_name().map(|name| name.to_owned()) else {
             failed.push(json!({
                 "path": path,
                 "code": "BAD_REQUEST",
@@ -4381,11 +4425,11 @@ async fn transfer(
             continue;
         };
         let target = dest.absolute.join(&name);
-        if target == source.absolute {
+        if target == source.entry_path {
             done.push(json!({ "path": path, "skipped": true }));
             continue;
         }
-        if target.exists() {
+        if std::fs::symlink_metadata(&target).is_ok() {
             if !overwrite {
                 failed.push(json!({
                     "path": path,
@@ -4404,7 +4448,7 @@ async fn transfer(
                 continue;
             }
         }
-        let source_path = source.absolute.clone();
+        let source_path = source.entry_path.clone();
         let target_path = target.clone();
         let preserve_mtime = request.preserve_mtime;
         let result = tokio::task::spawn_blocking(move || {

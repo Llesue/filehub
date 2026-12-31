@@ -190,6 +190,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/search/all", get(crate::search::search_all))
         .route("/usage", get(crate::usage::usage))
         .route("/file/probe", get(crate::editor::probe))
+        .route("/file/chunk", get(crate::editor::chunk))
         .route("/file", get(crate::editor::read).put(crate::editor::save))
         .route("/edit/presence", post(crate::presence::update))
         .route("/thumb", get(crate::thumbs::thumb))
@@ -323,7 +324,12 @@ async fn events_stream(
     let admin = current.user.role == "admin";
     let receiver = state.events.subscribe();
     let shutdown = state.shutdown.clone();
-    let stream = futures_util::stream::unfold(receiver, move |mut receiver| {
+    let permit = state
+        .sse_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests)?;
+    let stream = futures_util::stream::unfold((receiver, permit), move |(mut receiver, permit)| {
         let shutdown = shutdown.clone();
         async move {
             loop {
@@ -342,13 +348,13 @@ async fn events_stream(
                             .id(event.id.to_string())
                             .event(event.event)
                             .data(data);
-                        return Some((Ok::<_, Infallible>(out), receiver));
+                        return Some((Ok::<_, Infallible>(out), (receiver, permit)));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         let out = SseEvent::default()
                             .event("resync")
                             .data(json!({ "missed": missed }).to_string());
-                        return Some((Ok::<_, Infallible>(out), receiver));
+                        return Some((Ok::<_, Infallible>(out), (receiver, permit)));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }
@@ -1679,8 +1685,13 @@ async fn image_rotate(
         _ => return Err(AppError::bad_request("direction must be cw or ccw")),
     };
     let resolved =
-        crate::authz::resolve(&state, current.user.id, root.id, &request.path, true).await?;
-    let path = resolved.absolute.clone();
+        crate::authz::resolve_entry(&state, current.user.id, root.id, &request.path, true).await?;
+    if resolved.leaf_symlink {
+        return Err(AppError::invalid_path(
+            "refusing to rotate through a symbolic link",
+        ));
+    }
+    let path = resolved.entry_path.clone();
     let relative = resolved.relative.clone();
     tokio::task::spawn_blocking(move || crate::rotate::rotate(&path, clockwise))
         .await

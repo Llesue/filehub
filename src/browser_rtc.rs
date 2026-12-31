@@ -247,12 +247,19 @@ async fn session(
         path = %path,
         "browser webrtc download granted"
     );
-    let _ = browser_download(&mut data, &resolved.absolute, size).await;
+    let _ = browser_download(
+        &mut data,
+        std::path::Path::new(&resolved.root.real_path),
+        &resolved.absolute,
+        size,
+    )
+    .await;
     peer.close().await;
 }
 
 pub(crate) async fn browser_download(
     data: &mut RtcLink,
+    root: &std::path::Path,
     absolute: &std::path::Path,
     size: u64,
 ) -> Result<(), AppError> {
@@ -270,9 +277,14 @@ pub(crate) async fn browser_download(
     if !send(data, json!({ "type": "open", "size": remaining })).await {
         return Ok(());
     }
-    let mut file = tokio::fs::File::open(absolute)
-        .await
-        .map_err(crate::fsops::io_error)?;
+    let open_root = root.to_path_buf();
+    let open_path = absolute.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || {
+        crate::fsops::open_read_file(Some(&open_root), &open_path)
+    })
+    .await
+    .map_err(|error| AppError::internal(anyhow::anyhow!("open task failed: {error}")))??;
+    let mut file = tokio::fs::File::from_std(file);
     if offset > 0 {
         file.seek(std::io::SeekFrom::Start(offset))
             .await

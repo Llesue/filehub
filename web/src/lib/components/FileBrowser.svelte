@@ -442,6 +442,13 @@
                 onerror={(event) => onThumbError(event, item)}
               />
             {/if}
+            {#if item.panorama}
+              <span
+                class="pano-badge"
+                aria-label={t($language, '360° 全景')}
+                title={t($language, '360° 全景')}>360°</span
+              >
+            {/if}
           </div>
           <span class="card-name">
             {#if item.sourceKind === 'remote' && item.sourceLabel}
@@ -575,6 +582,13 @@
                 fetchpriority="low"
                 onerror={(event) => onThumbError(event, item)}
               />
+            {/if}
+            {#if item.panorama}
+              <span
+                class="pano-badge"
+                aria-label={t($language, '360° 全景')}
+                title={t($language, '360° 全景')}>360°</span
+              >
             {/if}
           </div>
           <span class="tile-info">

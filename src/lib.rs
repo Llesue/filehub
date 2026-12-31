@@ -75,6 +75,7 @@ pub mod terminal_ws;
 pub mod thumbs;
 pub mod tiff_stream;
 pub mod tiles;
+pub mod uninstall;
 pub mod unzip;
 pub mod updates;
 pub mod usage;

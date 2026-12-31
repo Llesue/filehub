@@ -423,7 +423,13 @@ async fn run_unzip_job(
     if !archive.absolute.is_file() {
         return Err(AppError::bad_request("archive is not a file"));
     }
-    let target = crate::authz::resolve(&state, user_id, root.id, &target_relative, true).await?;
+    let target =
+        crate::authz::resolve_entry(&state, user_id, root.id, &target_relative, true).await?;
+    if target.leaf_symlink {
+        return Err(AppError::invalid_path(
+            "unzip target is a symbolic link".to_owned(),
+        ));
+    }
     let plan = {
         let archive = archive.absolute.clone();
         tokio::task::spawn_blocking(move || plan(&archive, limits))
@@ -432,7 +438,7 @@ async fn run_unzip_job(
     }?;
     crate::usage::ensure_entry_capacity(&state, &user, plan.entries as u64).await?;
     if let Some(quota_bytes) = user.quota_bytes
-        && crate::platform::path_within(&target.absolute, std::path::Path::new(&user.home_dir))
+        && crate::platform::path_within(&target.entry_path, std::path::Path::new(&user.home_dir))
     {
         let used = crate::usage::cached_or_scan(&state, &user).await?;
         if used.saturating_add(plan.bytes) > quota_bytes.max(0) as u64 {
@@ -442,7 +448,7 @@ async fn run_unzip_job(
 
     let archive_path = archive.absolute.clone();
     let (final_target, summary) = if existing {
-        let target_path = target.absolute.clone();
+        let target_path = target.entry_path.clone();
         let extract_target = target_path.clone();
         let archive_path = archive_path.clone();
         let cancel = ctx.token();
@@ -462,11 +468,11 @@ async fn run_unzip_job(
         (target_path, summary)
     } else {
         let parent = target
-            .absolute
+            .entry_path
             .parent()
             .ok_or_else(|| AppError::invalid_path("target has no parent"))?
             .to_path_buf();
-        let intended = crate::fsops::unique_target(&target.absolute);
+        let intended = crate::fsops::unique_target(&target.entry_path);
         let temp = parent.join(format!(
             ".filehub-unzip-{}.part",
             crate::auth::random_token(8)
@@ -592,9 +598,14 @@ pub async fn archive_unzip(
     }
     let (target, existing) = if let Some(target) = request.target {
         let resolved =
-            crate::authz::resolve(&state, current.user.id, root.id, &target, true).await?;
-        let exists = std::fs::symlink_metadata(&resolved.absolute).is_ok();
-        if exists && !resolved.absolute.is_dir() {
+            crate::authz::resolve_entry(&state, current.user.id, root.id, &target, true).await?;
+        if resolved.leaf_symlink {
+            return Err(AppError::invalid_path(
+                "unzip target is a symbolic link".to_owned(),
+            ));
+        }
+        let exists = std::fs::symlink_metadata(&resolved.entry_path).is_ok();
+        if exists && !resolved.entry_path.is_dir() {
             return Err(AppError::bad_request("target is a file, not a directory"));
         }
         (resolved.relative, exists)
@@ -619,15 +630,21 @@ pub async fn archive_unzip(
             format!("{parent}/{stem}")
         };
         let resolved =
-            crate::authz::resolve(&state, current.user.id, root.id, &relative, true).await?;
-        let exists = std::fs::symlink_metadata(&resolved.absolute).is_ok();
+            crate::authz::resolve_entry(&state, current.user.id, root.id, &relative, true).await?;
+        if resolved.leaf_symlink {
+            return Err(AppError::invalid_path(
+                "unzip target is a symbolic link".to_owned(),
+            ));
+        }
+        let exists = std::fs::symlink_metadata(&resolved.entry_path).is_ok();
         (resolved.relative, exists)
     };
     if existing {
         let archive_path = archive.absolute.clone();
-        let target_path = crate::authz::resolve(&state, current.user.id, root.id, &target, true)
-            .await?
-            .absolute;
+        let target_path =
+            crate::authz::resolve_entry(&state, current.user.id, root.id, &target, true)
+                .await?
+                .entry_path;
         tokio::task::spawn_blocking(move || ensure_no_conflicts(&archive_path, &target_path))
             .await
             .map_err(|err| {

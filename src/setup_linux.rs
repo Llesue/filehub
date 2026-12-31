@@ -127,6 +127,7 @@ pub fn run(yes: bool, force: bool, config_override: Option<&Path>) -> anyhow::Re
     } else {
         ask(systemd, config_path)?
     };
+    warn_plaintext_http(answers.listen);
 
     if answers.install_service && !service::port_available(answers.listen) {
         bail!(
@@ -398,6 +399,16 @@ fn print_token_from_config(config_path: &Path) -> anyhow::Result<()> {
         .unwrap_or_else(|| PathBuf::from(service::DEFAULT_DATA));
     print_token(&data_dir);
     Ok(())
+}
+
+fn warn_plaintext_http(listen: SocketAddr) {
+    if listen.ip().is_loopback() {
+        return;
+    }
+    println!("提示：当前使用明文 HTTP 监听 {listen}，局域网内登录密码和会话 Cookie 不会被加密。");
+    println!(
+        "局域网可信环境可以直接使用；不可信网络请使用 HTTPS 反向代理，并开启 security.cookie_secure。"
+    );
 }
 
 fn print_address(listen: SocketAddr) {

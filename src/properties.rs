@@ -387,6 +387,35 @@ fn animated_image(path: &Path, extension: &str) -> bool {
     }
 }
 
+/// Lightweight header-only 2:1 panorama check used by directory thumbnails.
+pub(crate) fn is_panorama_path(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(
+        extension.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "avif" | "bmp"
+    ) {
+        return false;
+    }
+    let Ok(reader) = image::ImageReader::open(path) else {
+        return false;
+    };
+    let Ok(reader) = reader.with_guessed_format() else {
+        return false;
+    };
+    let Ok((width, height)) = reader.into_dimensions() else {
+        return false;
+    };
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let ratio = f64::from(width) / f64::from(height);
+    (1.94..=2.06).contains(&ratio)
+}
+
 fn mark_panorama(image: &mut Value) {
     let Some(width) = image.get("width").and_then(Value::as_u64) else {
         return;

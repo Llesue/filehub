@@ -6,6 +6,7 @@ use tokio::io::AsyncReadExt;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, header};
+use base64::Engine as _;
 use encoding_rs::{
     BIG5, EUC_KR, Encoding, GB18030, GBK, ISO_8859_15, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE,
     WINDOWS_1250, WINDOWS_1251, WINDOWS_1252,
@@ -571,7 +572,11 @@ async fn read_text_bounded(
     max_bytes: u64,
     too_large: &'static str,
 ) -> Result<Vec<u8>, AppError> {
-    let file = tokio::fs::File::open(path).await.map_err(fsops::io_error)?;
+    let open_path = path.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || fsops::open_read_file(None, &open_path))
+        .await
+        .map_err(|err| AppError::internal(anyhow::anyhow!("open task failed: {err}")))??;
+    let file = tokio::fs::File::from_std(file);
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -672,18 +677,28 @@ pub async fn probe(
             .await
             .map_err(|error| error.into_app())?;
         let size = stat.get("size").and_then(Value::as_u64).unwrap_or(0);
-        if size > settings.settings.editor.max_file_bytes {
+        let light_limit = settings
+            .settings
+            .editor
+            .large_edit_max_bytes
+            .max(settings.settings.editor.max_file_bytes);
+        if size > light_limit {
             return Ok(Json(too_large_json(size)));
         }
         let (bytes, _) = client
-            .read_bytes(
-                mount.grant_id,
-                &query.path,
-                settings.settings.editor.max_file_bytes,
-            )
+            .read_bytes(mount.grant_id, &query.path, light_limit)
             .await
             .map_err(|error| error.into_app())?;
-        return Ok(Json(probe_text(bytes, size).await?));
+        let mut value = probe_text(bytes, size).await?;
+        let mode = if size <= settings.settings.editor.max_file_bytes {
+            "full"
+        } else {
+            "light"
+        };
+        if let Some(object) = value.as_object_mut() {
+            object.insert("mode".to_owned(), json!(mode));
+        }
+        return Ok(Json(value));
     }
     let resolved = authz::resolve(&state, current.user.id, query.root, &query.path, false).await?;
     let info = tokio::task::spawn_blocking({
@@ -692,12 +707,43 @@ pub async fn probe(
     })
     .await
     .map_err(|err| AppError::internal(anyhow::anyhow!("editor metadata task failed: {err}")))??;
-    if info.size > settings.settings.editor.max_file_bytes {
+    let light_limit = settings
+        .settings
+        .editor
+        .large_edit_max_bytes
+        .max(settings.settings.editor.max_file_bytes);
+    if info.size > light_limit {
+        let sample_path = resolved.absolute.clone();
+        let sample = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+            let mut file = fsops::open_read_file(None, &sample_path)?;
+            let mut bytes = vec![0_u8; 64 * 1024];
+            let read = std::io::Read::read(&mut file, &mut bytes).map_err(fsops::io_error)?;
+            bytes.truncate(read);
+            Ok(bytes)
+        })
+        .await
+        .map_err(|err| AppError::internal(anyhow::anyhow!("editor probe task failed: {err}")))??;
+        let mut value = probe_text(sample, info.size).await?;
+        if value.get("is_text").and_then(Value::as_bool) == Some(true) {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("reason".to_owned(), json!("large"));
+                object.insert("mode".to_owned(), json!("large"));
+            }
+            return Ok(Json(value));
+        }
         return Ok(Json(too_large_json(info.size)));
     }
-    let bytes =
-        read_text_limited(&resolved.absolute, settings.settings.editor.max_file_bytes).await?;
-    Ok(Json(probe_text(bytes, info.size).await?))
+    let bytes = read_text_limited(&resolved.absolute, light_limit).await?;
+    let mut value = probe_text(bytes, info.size).await?;
+    let mode = if info.size <= settings.settings.editor.max_file_bytes {
+        "full"
+    } else {
+        "light"
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("mode".to_owned(), json!(mode));
+    }
+    Ok(Json(value))
 }
 
 pub async fn read(
@@ -729,15 +775,16 @@ pub async fn read(
             .await
             .map_err(|error| error.into_app())?;
         let size = stat.get("size").and_then(Value::as_u64).unwrap_or(0);
-        if size > settings.settings.editor.max_file_bytes {
+        let light_limit = settings
+            .settings
+            .editor
+            .large_edit_max_bytes
+            .max(settings.settings.editor.max_file_bytes);
+        if size > light_limit {
             return Err(AppError::too_large("file exceeds the editor size limit"));
         }
         let (bytes, etag) = client
-            .read_bytes(
-                mount.grant_id,
-                &query.path,
-                settings.settings.editor.max_file_bytes,
-            )
+            .read_bytes(mount.grant_id, &query.path, light_limit)
             .await
             .map_err(|error| error.into_app())?;
         let decoded = decode_for_read(bytes, query.encoding.clone()).await?;
@@ -775,12 +822,16 @@ pub async fn read(
     .await
     .map_err(|err| AppError::internal(anyhow::anyhow!("editor metadata task failed: {err}")))??;
 
-    if info.size > settings.settings.editor.max_file_bytes {
+    let light_limit = settings
+        .settings
+        .editor
+        .large_edit_max_bytes
+        .max(settings.settings.editor.max_file_bytes);
+    if info.size > light_limit {
         return Err(AppError::too_large("file exceeds the editor size limit"));
     }
 
-    let bytes =
-        read_text_limited(&resolved.absolute, settings.settings.editor.max_file_bytes).await?;
+    let bytes = read_text_limited(&resolved.absolute, light_limit).await?;
     let decoded = decode_for_read(bytes, query.encoding.clone()).await?;
     let line_ending = detect_line_ending(&decoded.content);
     let (writable, read_only_reason) = writability(&resolved.absolute);
@@ -829,7 +880,12 @@ pub async fn save(
     if !settings.settings.editor.enabled || !preferences.editor_enabled {
         return Err(AppError::NotFound);
     }
-    if request.content.len() as u64 > settings.settings.editor.max_file_bytes {
+    let light_limit = settings
+        .settings
+        .editor
+        .large_edit_max_bytes
+        .max(settings.settings.editor.max_file_bytes);
+    if request.content.len() as u64 > light_limit {
         return Err(AppError::too_large("content exceeds the editor size limit"));
     }
 
@@ -846,7 +902,7 @@ pub async fn save(
     };
     let bytes = encode_text(&request.content, encoding, request.bom)
         .ok_or(AppError::EncodingUnrepresentable)?;
-    if bytes.len() as u64 > settings.settings.editor.max_file_bytes {
+    if bytes.len() as u64 > light_limit {
         return Err(AppError::too_large("content exceeds the editor size limit"));
     }
 
@@ -971,6 +1027,110 @@ pub async fn save(
     Ok(Json(json!({
         "etag": new_info.etag,
         "size": new_info.size,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChunkQuery {
+    root: i64,
+    path: String,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    encoding: Option<String>,
+}
+
+/// Read a bounded byte window from a large text file without loading the
+/// whole file into memory.
+pub async fn chunk(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ChunkQuery>,
+) -> Result<Json<Value>, AppError> {
+    let current = auth::current_user(&state, &headers).await?;
+    let settings = state.settings();
+    let preferences = state
+        .db
+        .get_user_preferences(current.user.id)
+        .await
+        .map_err(AppError::internal)?;
+    if !settings.settings.editor.enabled || !preferences.editor_enabled {
+        return Err(AppError::NotFound);
+    }
+    let root = state
+        .db
+        .find_root(query.root, current.user.id)
+        .await
+        .map_err(AppError::internal)?
+        .ok_or(AppError::NotFound)?;
+    if root.is_remote() {
+        return Err(AppError::RemoteUnsupported);
+    }
+    let resolved = authz::resolve(&state, current.user.id, root.id, &query.path, false).await?;
+    let info_path = resolved.absolute.clone();
+    let info = tokio::task::spawn_blocking(move || fsops::file_info(&info_path))
+        .await
+        .map_err(|err| {
+            AppError::internal(anyhow::anyhow!("editor metadata task failed: {err}"))
+        })??;
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(256 * 1024).clamp(1, 1024 * 1024) as usize;
+    let (bytes, next_offset) = if offset >= info.size {
+        Ok::<_, AppError>((Vec::new(), info.size))
+    } else {
+        let root_path = std::path::PathBuf::from(&resolved.root.real_path);
+        let absolute = resolved.absolute.clone();
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u64), AppError> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = fsops::open_read_file(Some(&root_path), &absolute)?;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(fsops::io_error)?;
+            let mut bytes = vec![0_u8; limit];
+            let mut filled = 0usize;
+            while filled < limit {
+                let read = file.read(&mut bytes[filled..]).map_err(fsops::io_error)?;
+                if read == 0 {
+                    break;
+                }
+                filled += read;
+            }
+            bytes.truncate(filled);
+            let eof = offset.saturating_add(bytes.len() as u64) >= info.size;
+            if !eof {
+                if let Some(last_newline) = bytes.iter().rposition(|byte| *byte == b'\n') {
+                    bytes.truncate(last_newline + 1);
+                } else {
+                    loop {
+                        match std::str::from_utf8(&bytes) {
+                            Ok(_) => break,
+                            Err(error) if error.error_len().is_none() => {
+                                let valid = error.valid_up_to();
+                                bytes.truncate(valid);
+                                break;
+                            }
+                            Err(_) if !bytes.is_empty() => {
+                                bytes.pop();
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            let next = offset.saturating_add(bytes.len() as u64);
+            Ok((bytes, next))
+        })
+        .await
+        .map_err(|err| AppError::internal(anyhow::anyhow!("editor chunk task failed: {err}")))?
+    }?;
+    Ok(Json(json!({
+        "offset": offset,
+        "next_offset": next_offset,
+        "eof": next_offset >= info.size,
+        "encoding": query.encoding.unwrap_or_else(|| "utf-8".to_owned()),
+        "bom": false,
+        "lossy": false,
+        "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        "etag": info.etag,
+        "size": info.size,
     })))
 }
 
